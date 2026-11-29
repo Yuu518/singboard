@@ -1757,160 +1757,165 @@ class _CatalogPageState extends State<CatalogPage> {
             onTap: () => toggleGroup(gName),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
-              child: Row(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Flexible(
-                              child: Text(
-                                gName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.ink,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '$countText${selectable ? '' : ' · 自动'}',
-                              style: TextStyle(fontSize: 12, color: c.muted),
-                            ),
-                            const SizedBox(width: 4),
-                            AnimatedRotation(turns: isOpen ? .25 : 0, duration: const Duration(milliseconds: 200), child: PanelIcon('chevron', size: 14, color: c.muted)),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Row(
-                          children: [
-                            PanelIcon('arrow-right', size: 14, color: c.muted),
-                            const SizedBox(width: 4),
-                            Flexible(
-                              child: Text(
-                                now,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 14, color: c.muted),
-                              ),
-                            ),
-                            if (showNowBadge) ...[
-                              const SizedBox(width: 6),
-                              _buildLatencyBadge(
-                                nowDelay,
-                                nowTesting,
-                                nowBg,
-                                nowFg,
-                                verticalPadding: 2,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ],
-                            if (undoSwitch != null && undoSwitch!.$1 == gName) ...[
-                              const SizedBox(width: 6),
-                              GestureDetector(
-                                onTap: () => selectNode(
-                                  group,
-                                  undoSwitch!.$2,
-                                  undoable: false,
-                                ),
-                                child: Text(
-                                  '撤销',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.selectionInk,
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    gName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.ink,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
-                          ],
-                        ),
-                        if (!isOpen && nodes.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final node in nodes)
-                                _buildDot(
-                                  _delayOf(node),
-                                  node['name'] == now,
-                                  c,
-                                  testing: _isNodeTesting(node['name'].toString()),
-                                  onTap: selectable
-                                      ? () => selectNode(group, node['name'].toString())
-                                      : null,
+                                const SizedBox(width: 6),
+                                Text(
+                                  '$countText${selectable ? '' : ' · 自动'}',
+                                  style: TextStyle(fontSize: 12, color: c.muted),
                                 ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      if (groupProgress != null)
-                        _buildActionPill(
-                          icon: SizedBox.square(
-                            dimension: 11,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.6,
-                              color: c.selectionInk,
-                            ),
-                          ),
-                          label: '${groupProgress.$1}/${groupProgress.$2}',
-                          c: c,
-                          active: true,
-                          disabled: true,
-                        )
-                      else
-                        _buildActionPill(
-                          icon: PanelIcon(
-                            'bolt',
-                            size: 13,
-                            color: c.ink.withValues(alpha: 0.78),
-                          ),
-                          label: '测速',
-                          c: c,
-                          tooltip: '延迟测试',
-                          onTap: () => testGroup(group),
-                        ),
-                      const SizedBox(height: 4),
-                      Visibility(
-                        visible: hasSpeed,
-                        maintainSize: true,
-                        maintainAnimation: true,
-                        maintainState: true,
-                        child: Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: DefaultTextStyle(
-                            style: DefaultTextStyle.of(context).style.copyWith(
-                              fontSize: 12,
-                              height: 16 / 12,
-                              color: c.muted,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text('↓${_formatSpeedCompact(dlSpd)}'),
-                                const SizedBox(height: 2),
-                                Text('↑${_formatSpeedCompact(ulSpd)}'),
+                                const SizedBox(width: 4),
+                                AnimatedRotation(turns: isOpen ? .25 : 0, duration: const Duration(milliseconds: 200), child: PanelIcon('chevron', size: 14, color: c.muted)),
                               ],
                             ),
-                          ),
+                            const SizedBox(height: 6),
+                            Row(
+                              children: [
+                                PanelIcon('arrow-right', size: 14, color: c.muted),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    now,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 14, color: c.muted),
+                                  ),
+                                ),
+                                if (showNowBadge) ...[
+                                  const SizedBox(width: 6),
+                                  _buildLatencyBadge(
+                                    nowDelay,
+                                    nowTesting,
+                                    nowBg,
+                                    nowFg,
+                                    verticalPadding: 2,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ],
+                                if (undoSwitch != null && undoSwitch!.$1 == gName) ...[
+                                  const SizedBox(width: 6),
+                                  GestureDetector(
+                                    onTap: () => selectNode(
+                                      group,
+                                      undoSwitch!.$2,
+                                      undoable: false,
+                                    ),
+                                    child: Text(
+                                      '撤销',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: c.selectionInk,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
                         ),
+                      ),
+                      const SizedBox(width: 8),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          if (groupProgress != null)
+                            _buildActionPill(
+                              icon: SizedBox.square(
+                                dimension: 11,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.6,
+                                  color: c.selectionInk,
+                                ),
+                              ),
+                              label: '${groupProgress.$1}/${groupProgress.$2}',
+                              c: c,
+                              active: true,
+                              disabled: true,
+                            )
+                          else
+                            _buildActionPill(
+                              icon: PanelIcon(
+                                'bolt',
+                                size: 13,
+                                color: c.ink.withValues(alpha: 0.78),
+                              ),
+                              label: '测速',
+                              c: c,
+                              tooltip: '延迟测试',
+                              onTap: () => testGroup(group),
+                            ),
+                          const SizedBox(height: 4),
+                          Visibility(
+                            visible: hasSpeed,
+                            maintainSize: true,
+                            maintainAnimation: true,
+                            maintainState: true,
+                            child: Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: DefaultTextStyle(
+                                style: DefaultTextStyle.of(context).style.copyWith(
+                                  fontSize: 12,
+                                  height: 16 / 12,
+                                  color: c.muted,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Text('↓${_formatSpeedCompact(dlSpd)}'),
+                                    const SizedBox(height: 2),
+                                    Text('↑${_formatSpeedCompact(ulSpd)}'),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
+                  if (!isOpen && nodes.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final node in nodes)
+                          _buildDot(
+                            _delayOf(node),
+                            node['name'] == now,
+                            c,
+                            testing: _isNodeTesting(node['name'].toString()),
+                            onTap: selectable
+                                ? () => selectNode(group, node['name'].toString())
+                                : null,
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1924,7 +1929,7 @@ class _CatalogPageState extends State<CatalogPage> {
                   final scale = ts.scale(14) / 14;
                   final minColW = 128 * (1 + (scale - 1).clamp(0.0, 1.25) * 0.35);
                   final cols = ((constraints.maxWidth + 8) / (minColW + 8)).floor().clamp(1, 1000);
-                  final tileHeight = (20.0 + 4.0 + ts.scale(14) * 1.25 * 2 + ts.scale(12) * 1.4 + 3.0).ceilToDouble();
+                  final tileHeight = (20.0 + 4.0 + ts.scale(14) * 1.25 * 2 + ts.scale(12) * 1.4 + 6.0).ceilToDouble();
                   var selectedKeyAssigned = false;
                   Widget buildTile(Item node) {
                     final nName = node['name'].toString();
@@ -1993,7 +1998,8 @@ class _CatalogPageState extends State<CatalogPage> {
                                     ),
                                   ),
                                 ),
-                                if (showLat)
+                                if (showLat) ...[
+                                  const SizedBox(width: 6),
                                   GestureDetector(
                                     onTap: testing
                                         ? null
@@ -2010,6 +2016,7 @@ class _CatalogPageState extends State<CatalogPage> {
                                       fontWeight: FontWeight.w500,
                                     ),
                                   ),
+                                ],
                               ],
                             ),
                           ],
@@ -2128,14 +2135,14 @@ class _CatalogPageState extends State<CatalogPage> {
             }),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
-              child: Row(
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: Row(
                           children: [
                             Flexible(
                               child: Text(
@@ -2153,106 +2160,106 @@ class _CatalogPageState extends State<CatalogPage> {
                             AnimatedRotation(turns: open ? .25 : 0, duration: const Duration(milliseconds: 200), child: PanelIcon('chevron', size: 14, color: c.muted)),
                           ],
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          '${nodes.length} 个节点 ($tested 已测试)',
-                          style: TextStyle(fontSize: 12, color: c.muted),
-                        ),
-                        if (total > 0) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            '${formatBytes(used)} / ${formatBytes(total)} (${((used / total) * 100).toStringAsFixed(2)}%)',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: c.muted,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ],
-                        if (updated.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            '更新于 $updated',
-                            style: TextStyle(fontSize: 12, color: c.muted),
-                          ),
-                        ],
-                        if (!open && nodes.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final node in nodes)
-                                _buildDot(
-                                  _delayOf(node),
-                                  false,
-                                  c,
-                                  testing: _isNodeTesting(node['name'].toString()),
+                      ),
+                      const SizedBox(width: 8),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (providerProgress != null)
+                            _buildActionPill(
+                              icon: SizedBox.square(
+                                dimension: 11,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.6,
+                                  color: c.selectionInk,
                                 ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (providerProgress != null)
-                        _buildActionPill(
-                          icon: SizedBox.square(
-                            dimension: 11,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.6,
-                              color: c.selectionInk,
-                            ),
-                          ),
-                          label: '${providerProgress.$1}/${providerProgress.$2}',
-                          c: c,
-                          active: true,
-                          disabled: true,
-                        )
-                      else
-                        _buildActionPill(
-                          icon: PanelIcon(
-                            'bolt',
-                            size: 13,
-                            color: c.ink.withValues(alpha: 0.78),
-                          ),
-                          label: '测速',
-                          c: c,
-                          tooltip: '健康检查',
-                          onTap: () => testProvider(item),
-                        ),
-                      if (vehicle.toLowerCase() != 'inline') ...[
-                        const SizedBox(width: 6),
-                        Builder(
-                          builder: (_) {
-                            final itemUpdating = updatingProviders.contains(name);
-                            final disabled =
-                                itemUpdating || updatingAllProviders != null;
-                            return _buildActionPill(
-                              icon: SpinningPanelIcon(
-                                'refresh',
-                                size: 13,
-                                color: itemUpdating
-                                    ? c.selectionInk
-                                    : c.ink.withValues(alpha: 0.78),
-                                spinning: itemUpdating,
                               ),
-                              label: itemUpdating ? '更新中' : '更新',
+                              label: '${providerProgress.$1}/${providerProgress.$2}',
                               c: c,
-                              active: itemUpdating,
-                              disabled: disabled,
-                              tooltip: itemUpdating ? '正在更新' : '更新',
-                              onTap: () => updateProvider(item),
-                            );
-                          },
-                        ),
-                      ],
+                              active: true,
+                              disabled: true,
+                            )
+                          else
+                            _buildActionPill(
+                              icon: PanelIcon(
+                                'bolt',
+                                size: 13,
+                                color: c.ink.withValues(alpha: 0.78),
+                              ),
+                              label: '测速',
+                              c: c,
+                              tooltip: '健康检查',
+                              onTap: () => testProvider(item),
+                            ),
+                          if (vehicle.toLowerCase() != 'inline') ...[
+                            const SizedBox(width: 6),
+                            Builder(
+                              builder: (_) {
+                                final itemUpdating = updatingProviders.contains(name);
+                                final disabled =
+                                    itemUpdating || updatingAllProviders != null;
+                                return _buildActionPill(
+                                  icon: SpinningPanelIcon(
+                                    'refresh',
+                                    size: 13,
+                                    color: itemUpdating
+                                        ? c.selectionInk
+                                        : c.ink.withValues(alpha: 0.78),
+                                    spinning: itemUpdating,
+                                  ),
+                                  label: itemUpdating ? '更新中' : '更新',
+                                  c: c,
+                                  active: itemUpdating,
+                                  disabled: disabled,
+                                  tooltip: itemUpdating ? '正在更新' : '更新',
+                                  onTap: () => updateProvider(item),
+                                );
+                              },
+                            ),
+                          ],
+                        ],
+                      ),
                     ],
                   ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${nodes.length} 个节点 ($tested 已测试)',
+                    style: TextStyle(fontSize: 12, color: c.muted),
+                  ),
+                  if (total > 0) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '${formatBytes(used)} / ${formatBytes(total)} (${((used / total) * 100).toStringAsFixed(2)}%)',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.muted,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                  if (updated.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '更新于 $updated',
+                      style: TextStyle(fontSize: 12, color: c.muted),
+                    ),
+                  ],
+                  if (!open && nodes.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final node in nodes)
+                          _buildDot(
+                            _delayOf(node),
+                            false,
+                            c,
+                            testing: _isNodeTesting(node['name'].toString()),
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -2266,7 +2273,7 @@ class _CatalogPageState extends State<CatalogPage> {
                   final scale = ts.scale(14) / 14;
                   final minColW = 128 * (1 + (scale - 1).clamp(0.0, 1.25) * 0.35);
                   final cols = ((constraints.maxWidth + 8) / (minColW + 8)).floor().clamp(1, 1000);
-                  final tileHeight = (20.0 + 4.0 + ts.scale(14) * 1.25 * 2 + ts.scale(12) * 1.4 + 3.0).ceilToDouble();
+                  final tileHeight = (20.0 + 4.0 + ts.scale(14) * 1.25 * 2 + ts.scale(12) * 1.4 + 6.0).ceilToDouble();
                   Widget buildTile(Item node) {
                     final nName = node['name'].toString();
                     final delay = _delayOf(node);
@@ -2315,6 +2322,7 @@ class _CatalogPageState extends State<CatalogPage> {
                                       style: TextStyle(fontSize: 12, color: c.muted),
                                     ),
                                   ),
+                                  const SizedBox(width: 6),
                                   _buildLatencyBadge(
                                     delay,
                                     testing,

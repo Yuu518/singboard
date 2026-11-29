@@ -601,7 +601,7 @@ impl Workspace {
         let tile_line_h = (18. * text_scale).ceil();
         let tile_title_h = tile_line_h * 2.;
         let tile_bottom_h = (16. * text_scale + 2.).ceil();
-        let tile_h = 20. + 4. + tile_title_h + tile_bottom_h;
+        let tile_h = 22. + 4. + tile_title_h + tile_bottom_h;
         let row_stride = tile_h + 8.;
 
         let has_providers = !self.providers.is_empty() || self.show_providers;
@@ -878,116 +878,37 @@ impl Workspace {
                         .overflow_hidden()
                         .flex()
                         .flex_col();
-                    let mut head_left = div()
-                        .id(("pp-toggle", pi))
-                        .cursor_pointer()
+                    let title_left = div()
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.toggle_proxy(true, toggle_name.clone(), w, cx)
-                        }))
+                        .items_center()
+                        .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(crate::emoji::text(name.clone())),
-                                )
-                                .child(div().text_xs().text_color(palette.muted()).child(format!(
+                                .min_w_0()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .truncate()
+                                .child(crate::emoji::text(name.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(palette.muted())
+                                .child(format!(
                                     "{} 个节点 ({tested} 已测试)",
                                     proxies_arr.len()
-                                )))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.muted())
-                                        .child(chevron(chev_prog, palette)),
-                                ),
-                        );
-                    if let Some(exp) = expire.filter(|_| total_bytes > 0) {
-                        head_left = head_left.child(
+                                )),
+                        )
+                        .child(
                             div()
+                                .flex_none()
                                 .text_xs()
                                 .text_color(palette.muted())
-                                .child(format!("到期: {}", format_expire(exp))),
+                                .child(chevron(chev_prog, palette)),
                         );
-                    }
-                    if let Some(u) = usage {
-                        head_left =
-                            head_left.child(div().text_xs().text_color(palette.muted()).child(u));
-                    }
-                    if !updated.is_empty() {
-                        head_left = head_left.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted())
-                                .child(format!("更新于 {updated}")),
-                        );
-                    }
-                    if fraction < 1. && !proxies_arr.is_empty() {
-                        let dots_per_row = (((width - 170.).max(80.) + 6.) / 20.).floor().max(1.) as usize;
-                        let dot_rows = proxies_arr.len().div_ceil(dots_per_row);
-                        let dots_full_h = dot_rows as f32 * 20. - 2.;
-                        let mut dots = div().flex_none().w_full().flex().flex_wrap().gap(px(6.)).pt(px(4.));
-                        for (ni, node) in proxies_arr.iter().enumerate() {
-                            let n_name = node["name"].as_str().unwrap_or("");
-                            let delay = node["history"]
-                                .as_array()
-                                .and_then(|h| h.last())
-                                .and_then(|v| v["delay"].as_u64());
-                            let node_testing = self.proxy_ui.is_node_testing(n_name);
-                            let fill = dot_color(delay, palette);
-                            let (dot_op, dot_scale) = dot_motion(elapsed, open, ni);
-                            dots = dots.child(
-                                div()
-                                    .size(px(14.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .size(px(14. * dot_scale.max(0.2)))
-                                            .opacity(dot_op)
-                                            .rounded_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when_some(fill, |d, c| d.bg(c))
-                                            .when(fill.is_none(), |d| {
-                                                d.border_1().border_color(if node_testing {
-                                                    palette.accent()
-                                                } else {
-                                                    palette.line()
-                                                })
-                                            })
-                                            .when(delay == Some(0), |d| {
-                                                d.child(
-                                                    svg()
-                                                        .path("x-small")
-                                                        .size(px(8. * dot_scale.max(0.2)))
-                                                        .text_color(rgb(0xffffff)),
-                                                )
-                                            }),
-                                    ),
-                            );
-                        }
-                        let dots_box = div()
-                            .w_full()
-                            .when(fraction > 0., |el| {
-                                el.h(px(dots_full_h * (1. - fraction))).overflow_hidden()
-                            })
-                            .child(dots);
-                        head_left = head_left.child(dots_box);
-                    }
                     let checking = self.proxy_ui.testing_providers.get(name).copied();
                     let hc_btn = if let Some((done, total)) = checking {
                         super::settings::card_action_pill(
@@ -1055,17 +976,104 @@ impl Workspace {
                             }),
                         );
                     }
-                    card = card.child(
-                        div()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(head_left)
-                            .child(actions),
-                    );
+                    let mut head = div()
+                        .id(("pp-toggle", pi))
+                        .cursor_pointer()
+                        .px_5()
+                        .py_4()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.toggle_proxy(true, toggle_name.clone(), w, cx)
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(title_left)
+                                .child(actions),
+                        );
+                    if let Some(exp) = expire.filter(|_| total_bytes > 0) {
+                        head = head.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted())
+                                .child(format!("到期: {}", format_expire(exp))),
+                        );
+                    }
+                    if let Some(u) = usage {
+                        head =
+                            head.child(div().text_xs().text_color(palette.muted()).child(u));
+                    }
+                    if !updated.is_empty() {
+                        head = head.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted())
+                                .child(format!("更新于 {updated}")),
+                        );
+                    }
+                    if fraction < 1. && !proxies_arr.is_empty() {
+                        let dots_per_row = (((width - 82.).max(80.) + 6.) / 20.).floor().max(1.) as usize;
+                        let dot_rows = proxies_arr.len().div_ceil(dots_per_row);
+                        let dots_full_h = dot_rows as f32 * 20. - 2.;
+                        let mut dots = div().flex_none().w_full().flex().flex_wrap().gap(px(6.)).pt(px(4.));
+                        for (ni, node) in proxies_arr.iter().enumerate() {
+                            let n_name = node["name"].as_str().unwrap_or("");
+                            let delay = node["history"]
+                                .as_array()
+                                .and_then(|h| h.last())
+                                .and_then(|v| v["delay"].as_u64());
+                            let node_testing = self.proxy_ui.is_node_testing(n_name);
+                            let fill = dot_color(delay, palette);
+                            let (dot_op, dot_scale) = dot_motion(elapsed, open, ni);
+                            dots = dots.child(
+                                div()
+                                    .size(px(14.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(14. * dot_scale.max(0.2)))
+                                            .opacity(dot_op)
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when_some(fill, |d, c| d.bg(c))
+                                            .when(fill.is_none(), |d| {
+                                                d.border_1().border_color(if node_testing {
+                                                    palette.accent()
+                                                } else {
+                                                    palette.line()
+                                                })
+                                            })
+                                            .when(delay == Some(0), |d| {
+                                                d.child(
+                                                    svg()
+                                                        .path("x-small")
+                                                        .size(px(8. * dot_scale.max(0.2)))
+                                                        .text_color(rgb(0xffffff)),
+                                                )
+                                            }),
+                                    ),
+                            );
+                        }
+                        let dots_box = div()
+                            .w_full()
+                            .when(fraction > 0., |el| {
+                                el.h(px(dots_full_h * (1. - fraction))).overflow_hidden()
+                            })
+                            .child(dots);
+                        head = head.child(dots_box);
+                    }
+                    card = card.child(head);
                     if fraction > 0. && !proxies_arr.is_empty() {
                         let total_rows = proxies_arr.len().div_ceil(cols);
                         let full_height = total_rows as f32 * row_stride + 8.;
@@ -1149,6 +1157,8 @@ impl Workspace {
                                         .overflow_hidden()
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .h(px(tile_title_h))
                                                 .flex_none()
                                                 .overflow_hidden()
@@ -1304,9 +1314,10 @@ impl Workspace {
                     svg()
                         .path("arrow-right")
                         .size(px(14.))
+                        .flex_none()
                         .text_color(palette.muted()),
                 )
-                .child(div().truncate().child(crate::emoji::text(g.now.clone())));
+                .child(div().min_w_0().truncate().child(crate::emoji::text(g.now.clone())));
             if show_now_badge {
                 current = current.child(latency_badge(
                     SharedString::from(format!("now-delay-spin-{gi}")),
@@ -1324,6 +1335,7 @@ impl Workspace {
                 current = current.child(
                     div()
                         .id(("undo-node", gi))
+                        .flex_none()
                         .cursor_pointer()
                         .px_2()
                         .py(px(1.))
@@ -1346,7 +1358,7 @@ impl Workspace {
                 );
             }
 
-            let mut header_left = div()
+            let header_left = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -1363,6 +1375,7 @@ impl Workspace {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_base()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
@@ -1389,8 +1402,86 @@ impl Workspace {
                         .child(current),
                 );
 
+            let group_test = g.name.clone();
+            let group_progress = self.proxy_ui.testing_groups.get(&g.name).copied();
+            let group_test_btn = if let Some((done, total)) = group_progress {
+                super::settings::card_action_pill(
+                    ("group-test", gi),
+                    super::settings::loading_spinner(
+                        SharedString::from(format!("group-test-spin-{gi}")),
+                        px(12.),
+                        palette.accent(),
+                    ),
+                    format!("{done}/{total}"),
+                    true,
+                    true,
+                    palette,
+                )
+                .aria_label("正在测速")
+            } else {
+                super::settings::card_action_pill(
+                    ("group-test", gi),
+                    svg()
+                        .path("bolt")
+                        .size(px(13.))
+                        .text_color(palette.ink().opacity(0.78))
+                        .into_any_element(),
+                    "测速",
+                    false,
+                    false,
+                    palette,
+                )
+                .aria_label("延迟测试")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.test_group(group_test.clone(), cx);
+                }))
+            };
+            let header_right = div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.))
+                .child(group_test_btn)
+                .child(
+                    div()
+                        .min_w(crate::theme::text_px(80.))
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .pr_1()
+                        .text_xs()
+                        .line_height(crate::theme::text_px(16.))
+                        .whitespace_nowrap()
+                        .text_color(palette.muted())
+                        .when(!has_speed, |el| el.opacity(0.))
+                        .child(format!("↓{}", format_speed_compact(dl_spd)))
+                        .child(format!("↑{}", format_speed_compact(ul_spd))),
+                );
+
+            let mut card_head = div()
+                .id(("expand", gi))
+                .cursor_pointer()
+                .px_5()
+                .py_4()
+                .flex()
+                .flex_col()
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.toggle_proxy(false, id.clone(), w, cx)
+                }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(header_left)
+                        .child(header_right),
+                );
             if fraction < 1. && !nodes.is_empty() {
-                let dots_per_row = (((width - 140.).max(80.) + 6.) / 20.).floor().max(1.) as usize;
+                let dots_per_row = (((width - 82.).max(80.) + 6.) / 20.).floor().max(1.) as usize;
                 let dot_rows = nodes.len().div_ceil(dots_per_row);
                 let dots_full_h = dot_rows as f32 * 20. + 2.;
                 let mut dots = div().flex_none().w_full().flex().gap(px(6.)).flex_wrap().pt(px(8.));
@@ -1461,83 +1552,9 @@ impl Workspace {
                         el.h(px(dots_full_h * (1. - fraction))).overflow_hidden()
                     })
                     .child(dots);
-                header_left = header_left.child(dots_box);
+                card_head = card_head.child(dots_box);
             }
-
-            let group_test = g.name.clone();
-            let group_progress = self.proxy_ui.testing_groups.get(&g.name).copied();
-            let group_test_btn = if let Some((done, total)) = group_progress {
-                super::settings::card_action_pill(
-                    ("group-test", gi),
-                    super::settings::loading_spinner(
-                        SharedString::from(format!("group-test-spin-{gi}")),
-                        px(12.),
-                        palette.accent(),
-                    ),
-                    format!("{done}/{total}"),
-                    true,
-                    true,
-                    palette,
-                )
-                .aria_label("正在测速")
-            } else {
-                super::settings::card_action_pill(
-                    ("group-test", gi),
-                    svg()
-                        .path("bolt")
-                        .size(px(13.))
-                        .text_color(palette.ink().opacity(0.78))
-                        .into_any_element(),
-                    "测速",
-                    false,
-                    false,
-                    palette,
-                )
-                .aria_label("延迟测试")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.test_group(group_test.clone(), cx);
-                }))
-            };
-            let header_right = div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(4.))
-                .child(group_test_btn)
-                .child(
-                    div()
-                        .min_w(crate::theme::text_px(80.))
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .pr_1()
-                        .text_xs()
-                        .line_height(crate::theme::text_px(16.))
-                        .whitespace_nowrap()
-                        .text_color(palette.muted())
-                        .when(!has_speed, |el| el.opacity(0.))
-                        .child(format!("↓{}", format_speed_compact(dl_spd)))
-                        .child(format!("↑{}", format_speed_compact(ul_spd))),
-                );
-
-            card = card.child(
-                div()
-                    .id(("expand", gi))
-                    .cursor_pointer()
-                    .px_5()
-                    .py_4()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.toggle_proxy(false, id.clone(), w, cx)
-                    }))
-                    .child(header_left)
-                    .child(header_right),
-            );
+            card = card.child(card_head);
 
             if fraction > 0. && !nodes.is_empty() {
                 let total_rows = nodes.len().div_ceil(cols);
@@ -1631,6 +1648,8 @@ impl Workspace {
                             })
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .h(px(tile_title_h))
                                     .flex_none()
                                     .overflow_hidden()
