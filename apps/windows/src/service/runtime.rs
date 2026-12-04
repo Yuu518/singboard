@@ -1,5 +1,5 @@
-pub use super::snapshot::{Snapshot, capture, unique_name};
-use super::snapshot::{capture_update, normalized_source_path, require_regular_source};
+pub use super::snapshot::{Snapshot, SnapshotPlan, remove_all_runtimes, unique_name};
+use super::snapshot::{normalized_source_path, require_regular_source};
 use super::{helper, install, protected, scm};
 use singboard_service::control::CoreLifecycleState;
 use std::path::Path;
@@ -32,15 +32,7 @@ pub fn apply_update(
         return Err("所选核心路径与已安装服务的源路径不一致，请先重新安装服务".into());
     }
     let target = target.to_path_buf();
-    let previous = if current.is_protected() {
-        current.clone()
-    } else {
-        capture(
-            &current.source_core,
-            &current.source_config,
-            &current.working_dir,
-        )?
-    };
+    let update_plan = SnapshotPlan::for_update(&current, files)?;
     let daemon_live = install::daemon_status(service);
     let was_running = match &daemon_live {
         Some(live) => matches!(
@@ -52,35 +44,33 @@ pub fn apply_update(
     progress("replace");
     let daemon_ready =
         daemon_live.is_some() && helper::sync_needed(service)? == helper::SyncNeed::UpToDate;
-    if daemon_ready {
+    let previous = if daemon_ready {
         if was_running {
             let _ = install::stop_core_via_daemon(service)?;
         }
-        previous.publish(service)?;
+        current
     } else {
+        let baseline_plan = current.plan_refresh_config()?;
         if matches!(status.state.as_str(), "running" | "starting" | "stopping") {
             scm::stop_service(service)?;
         }
-        if let Err(error) = super::managed::configure(service, &previous, user_sid, false, None) {
+        if let Err(error) =
+            super::managed::configure(service, &baseline_plan, user_sid, false, None)
+        {
             if was_running {
                 let _ = install::start_core_via_daemon(service);
             }
             return Err(error);
         }
-    }
-    let next = match capture_update(&previous, files) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            if was_running {
-                let _ = install::start_core_via_daemon(service);
-            }
-            return Err(error);
-        }
+        Snapshot::read(service)?
     };
     let mut source_files = None;
+    let mut applied_runtime = None;
     let result = (|| {
         source_files = Some(super::source_files::SourceFiles::replace(&target, files)?);
-        next.publish(service)?;
+        let applied = update_plan.apply(Some(&previous))?;
+        applied.snapshot().publish(service)?;
+        applied_runtime = Some(applied);
         if was_running {
             progress("restart");
             install::start_core_via_daemon(service)?;
@@ -99,12 +89,20 @@ pub fn apply_update(
             if let Some(source_files) = source_files.take() {
                 source_files.commit();
             }
+            if let Some(applied_runtime) = applied_runtime.take() {
+                applied_runtime.abandon_cleanup();
+            }
             errors.push(format!("停止更新后的核心失败: {error}"));
             return Err(errors.join("; "));
         }
         if let Some(source_files) = source_files.take() {
             if let Err(error) = source_files.rollback() {
                 errors.push(format!("恢复源核心文件失败: {error}"));
+            }
+        }
+        if let Some(applied_runtime) = applied_runtime.take() {
+            if let Err(error) = applied_runtime.rollback() {
+                errors.push(format!("恢复服务运行文件失败: {error}"));
             }
         }
         let rollback = previous.publish(service).and_then(|_| {
@@ -116,14 +114,14 @@ pub fn apply_update(
         });
         if let Err(error) = rollback {
             errors.push(format!("恢复服务运行副本失败: {error}"));
-        } else {
-            next.discard_replaced_by(&previous);
         }
         return Err(errors.join("; "));
     }
     if let Some(source_files) = source_files {
         source_files.commit();
     }
-    previous.discard_replaced_by(&next);
+    if let Some(applied_runtime) = applied_runtime {
+        applied_runtime.commit();
+    }
     Ok(was_running)
 }

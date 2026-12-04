@@ -55,15 +55,7 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
         return Err("服务安装状态已变化，请重新打开面板后重试迁移".into());
     }
     let previous = runtime::Snapshot::read(old_name)?;
-    let source_config = if previous.config != previous.source_config
-        && !previous.source_config.exists()
-        && previous.config.is_file()
-    {
-        &previous.config
-    } else {
-        &previous.source_config
-    };
-    let snapshot = runtime::capture(&previous.source_core, source_config, &previous.working_dir)?;
+    let plan = previous.plan_refresh_config()?;
     let old_status = scm::query_service_status(old_name)?;
     let was_daemon_running = matches!(old_status.state.as_str(), "running" | "starting");
     let was_core_running = if old_status.state == "running" {
@@ -83,7 +75,11 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
     });
     scm::stop_service(old_name)?;
     let mut created = false;
+    let mut applied = None;
     let install = (|| {
+        let tx = plan.apply(None)?;
+        let snapshot = tx.snapshot().clone();
+        applied = Some(tx);
         let deployed = helper::deploy_helper()?;
         let bin = elevation::quote_arg(&deployed.to_string_lossy());
         scm::install_service(SERVICE_NAME, &bin, SERVICE_NAME)?;
@@ -108,12 +104,20 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
                 errors.push(format!("撤销新服务失败: {e}"));
             }
         }
+        if let Some(tx) = applied.take() {
+            if let Err(e) = tx.rollback() {
+                errors.push(format!("恢复服务运行文件失败: {e}"));
+            }
+        }
         if was_daemon_running && safe_to_restore {
             if let Err(e) = scm::start_service(old_name) {
                 errors.push(format!("恢复旧服务失败: {e}"));
             }
         }
         return Err(errors.join("; "));
+    }
+    if let Some(tx) = applied {
+        tx.commit();
     }
     // The old host and task stay available until the replacement has started.
     // A cleanup failure must not stop the successfully migrated service.
@@ -149,8 +153,8 @@ pub fn start_with_snapshot(
         }
     }
     let current = runtime::Snapshot::read(service)?;
-    let snapshot = current.refresh_config()?;
-    configure(service, &snapshot, user_sid, true, None)
+    let plan = current.plan_refresh_config()?;
+    configure(service, &plan, user_sid, true, None)
 }
 
 pub fn cleanup_legacy_files(data_dir: &Path) -> Result<(), String> {

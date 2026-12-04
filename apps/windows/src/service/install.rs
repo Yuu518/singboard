@@ -122,7 +122,7 @@ pub(super) fn set_autostart_via_daemon(
 
 pub fn configure(
     service: &str,
-    snapshot: &runtime::Snapshot,
+    plan: &runtime::SnapshotPlan,
     user_sid: &str,
     start_core: bool,
     autostart_override: Option<AutostartConfig>,
@@ -159,7 +159,11 @@ pub fn configure(
         scm::stop_service(service)?;
     }
     let mut created = false;
+    let mut applied = None;
     let result = (|| {
+        let tx = plan.apply(previous.as_ref())?;
+        let snapshot = tx.snapshot().clone();
+        applied = Some(tx);
         let deployed = helper::deploy_helper()?;
         let image = elevation::quote_arg(&deployed.to_string_lossy());
         if installed {
@@ -185,6 +189,9 @@ pub fn configure(
         if let Some(previous) = &previous {
             let rollback = (|| {
                 scm::stop_service(service)?;
+                if let Some(tx) = applied.take() {
+                    tx.rollback()?;
+                }
                 previous.publish(service)?;
                 if let Some(image) = &previous_image {
                     scm::update_service_bin_path(service, image)?;
@@ -196,18 +203,23 @@ pub fn configure(
             })();
             if let Err(error) = rollback {
                 errors.push(format!("恢复旧服务失败: {error}"));
-            } else {
-                snapshot.discard_replaced_by(previous);
             }
-        } else if created {
-            if let Err(error) = scm::uninstall_service(service) {
-                errors.push(format!("撤销服务安装失败: {error}"));
+        } else {
+            if created {
+                if let Err(error) = scm::uninstall_service(service) {
+                    errors.push(format!("撤销服务安装失败: {error}"));
+                }
+            }
+            if let Some(tx) = applied.take() {
+                if let Err(error) = tx.rollback() {
+                    errors.push(format!("恢复服务运行文件失败: {error}"));
+                }
             }
         }
         return Err(errors.join("; "));
     }
-    if let Some(previous) = previous {
-        previous.discard_replaced_by(snapshot);
+    if let Some(tx) = applied {
+        tx.commit();
     }
     Ok(())
 }

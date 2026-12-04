@@ -356,10 +356,10 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
                     super::managed::migrate(&data_dir, &old_name, &user_sid)?;
                 }
             }
-            let snapshot = runtime::capture(&core, &config, &working_dir.to_string_lossy())?;
+            let plan = runtime::SnapshotPlan::capture(&core, &config, &working_dir.to_string_lossy())?;
             super::managed::configure(
                 &service,
-                &snapshot,
+                &plan,
                 &user_sid,
                 false,
                 Some(singboard_service::params::AutostartConfig {
@@ -373,11 +373,10 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
                 return Err("请先同步旧版服务组件".into());
             }
             let current = runtime::Snapshot::read(&service)?;
-            let snapshot = current.refresh_with_config(&config)?;
-            super::managed::configure(&service, &snapshot, &user_sid, false, None)?;
+            let plan = current.plan_refresh_with_config(&config)?;
+            super::managed::configure(&service, &plan, &user_sid, false, None)?;
         }
         Operation::Uninstall { service } => {
-            let snapshot = runtime::Snapshot::read(&service).ok();
             scm::delete_startup_task(&service)?;
             scm::uninstall_service(&service)?;
             let protected = super::protected::Directory::open(false).ok();
@@ -395,18 +394,12 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            if let Some(snapshot) = snapshot {
-                let replacement = runtime::Snapshot {
-                    core: std::path::PathBuf::new(),
-                    ..snapshot.clone()
-                };
-                snapshot.discard_replaced_by(&replacement);
-            }
+            runtime::remove_all_runtimes();
             super::managed::cleanup_legacy_files(&data_dir)?;
         }
         Operation::Sync { service } => {
-            let snapshot = runtime::Snapshot::read(&service)?.refresh_config()?;
-            super::managed::configure(&service, &snapshot, &user_sid, false, None)?;
+            let plan = runtime::Snapshot::read(&service)?.plan_refresh_config()?;
+            super::managed::configure(&service, &plan, &user_sid, false, None)?;
             super::managed::cleanup_legacy_files(&data_dir)?;
             return Ok(Value::String("updated".into()));
         }

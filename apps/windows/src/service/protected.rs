@@ -311,6 +311,29 @@ impl Directory {
         validate_handle(&handle, true)
     }
 
+    pub fn open_or_create_child(&self, name: &str) -> Result<Self, String> {
+        if !safe_name(name) {
+            return Err("无效的服务运行目录名称".into());
+        }
+        let path = self.path.join(name);
+        let descriptor = Descriptor::new(DIRECTORY_SECURITY)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let wide = singboard_service::ipc::wide(&path.to_string_lossy());
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &attributes) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(183) {
+                return Err(format!("创建受保护服务运行目录失败: {error}"));
+            }
+        }
+        let directory = Self::pin(&path)?;
+        directory.validate()?;
+        Ok(directory)
+    }
+
     pub fn create_child(&self, name: &str) -> Result<Self, String> {
         if !safe_name(name) {
             return Err("无效的服务运行目录名称".into());

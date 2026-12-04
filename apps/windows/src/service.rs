@@ -37,10 +37,10 @@ pub fn install(core: &Path, config: &Path) -> Result<(), String> {
     let config = config.canonicalize().map_err(|e| e.to_string())?;
     let working_dir = config.parent().ok_or("配置目录无效")?;
     let sid = singboard_service::ipc::current_user_sid().map_err(|e| e.to_string())?;
-    let snapshot = runtime::capture(&core, &config, &working_dir.to_string_lossy())?;
+    let plan = runtime::SnapshotPlan::capture(&core, &config, &working_dir.to_string_lossy())?;
     install::configure(
         name,
-        &snapshot,
+        &plan,
         &sid,
         false,
         Some(AutostartConfig {
