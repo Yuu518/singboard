@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -43,6 +43,12 @@ const STARTUP_ATTEMPT_TIMEOUTS: [u64; 3] = [12, 18, 25];
 const STARTUP_RETRY_DELAY_SECONDS: u64 = 2;
 const STARTUP_SETTLE_MS: u64 = 250;
 const STARTUP_FALLBACK_ALIVE_MS: u64 = 1500;
+const STARTUP_PROBE_CONNECT_MS: u64 = 250;
+const STARTUP_PROBE_IO_MS: u64 = 1000;
+const POST_START_CHECK_OFFSETS_SECS: [u64; 3] = [2, 5, 10];
+const POST_START_MAX_SELF_HEALS: usize = 2;
+const POST_START_PROBE_CONNECT_MS: u64 = 500;
+const POST_START_PROBE_IO_MS: u64 = 2500;
 const CACHE_LOCK_WAIT_SECONDS: u64 = 2;
 const NETWORK_READY_MAX_WAIT_SECONDS: u64 = 30;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -282,9 +288,24 @@ fn read_stderr_output(child: &CoreProcess) -> Option<String> {
     child.stderr.wait_and_snapshot(Duration::from_secs(2))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    ClashHttp,
+    ServiceApiH2c,
+    ServiceApiTls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStatus {
+    Ready,
+    TcpRefused,
+    AppUnresponsive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeTarget {
     label: String,
+    kind: ProbeKind,
     addrs: Vec<SocketAddr>,
 }
 
@@ -436,6 +457,7 @@ fn parse_startup_probes(config_text: &str, work_dir: &Path) -> StartupProbes {
     {
         endpoints.push(ProbeTarget {
             label: "clash-api".into(),
+            kind: ProbeKind::ClashHttp,
             addrs,
         });
     }
@@ -451,10 +473,16 @@ fn parse_startup_probes(config_text: &str, work_dir: &Path) -> StartupProbes {
             continue;
         };
         let host = item["listen"].as_str().unwrap_or("");
+        let kind = if item["tls"]["enabled"].as_bool() == Some(true) {
+            ProbeKind::ServiceApiTls
+        } else {
+            ProbeKind::ServiceApiH2c
+        };
         if let Some(addrs) = loopback_addrs_for_host_port(host, port) {
             if !endpoints.iter().any(|existing| existing.addrs == addrs) {
                 endpoints.push(ProbeTarget {
                     label: "sing-box-api".into(),
+                    kind,
                     addrs,
                 });
             }
@@ -488,26 +516,176 @@ fn load_startup_probes(config_path: &str, work_dir: &Path) -> StartupProbes {
     parse_startup_probes(&text, work_dir)
 }
 
-fn probe_target_ready(target: &ProbeTarget) -> bool {
+const H2C_PREFACE_AND_SETTINGS: &[u8] =
+    b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+
+const TLS_MINIMAL_CLIENT_HELLO: [u8; 52] = [
+    0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0x53, 0x53, 0x53, 0x53, 0x53,
+    0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53,
+    0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x53, 0x00, 0x00, 0x04, 0xc0, 0x2f,
+    0x13, 0x01, 0x01, 0x00,
+];
+
+fn read_at_least(stream: &mut TcpStream, buf: &mut [u8], min_bytes: usize) -> Option<usize> {
+    let mut total = 0;
+    while total < min_bytes {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => return None,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+fn probe_addr_app(
+    addr: SocketAddr,
+    kind: ProbeKind,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> ProbeStatus {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
+        return ProbeStatus::TcpRefused;
+    };
+    let _ = stream.set_nodelay(true);
+    if stream.set_read_timeout(Some(io_timeout)).is_err()
+        || stream.set_write_timeout(Some(io_timeout)).is_err()
+    {
+        return ProbeStatus::AppUnresponsive;
+    }
+    match kind {
+        ProbeKind::ClashHttp => {
+            if stream
+                .write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .is_err()
+            {
+                return ProbeStatus::AppUnresponsive;
+            }
+            let mut buf = [0u8; 64];
+            if read_at_least(&mut stream, &mut buf, 5)
+                .is_some_and(|n| buf[..n].starts_with(b"HTTP/"))
+            {
+                ProbeStatus::Ready
+            } else {
+                ProbeStatus::AppUnresponsive
+            }
+        }
+        ProbeKind::ServiceApiH2c => {
+            if stream.write_all(H2C_PREFACE_AND_SETTINGS).is_err() {
+                return ProbeStatus::AppUnresponsive;
+            }
+            let mut buf = [0u8; 9];
+            if read_at_least(&mut stream, &mut buf, 9)
+                .is_some_and(|n| n >= 9 && matches!(buf[3], 0x04 | 0x07))
+            {
+                ProbeStatus::Ready
+            } else {
+                ProbeStatus::AppUnresponsive
+            }
+        }
+        ProbeKind::ServiceApiTls => {
+            if stream.write_all(&TLS_MINIMAL_CLIENT_HELLO).is_err() {
+                return ProbeStatus::AppUnresponsive;
+            }
+            let mut buf = [0u8; 5];
+            if read_at_least(&mut stream, &mut buf, 5)
+                .is_some_and(|n| n >= 5 && matches!(buf[0], 0x15 | 0x16) && buf[1] == 0x03)
+            {
+                ProbeStatus::Ready
+            } else {
+                ProbeStatus::AppUnresponsive
+            }
+        }
+    }
+}
+
+fn probe_target_status(
+    target: &ProbeTarget,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> ProbeStatus {
+    let mut saw_unresponsive = false;
+    for &addr in &target.addrs {
+        match probe_addr_app(addr, target.kind, connect_timeout, io_timeout) {
+            ProbeStatus::Ready => return ProbeStatus::Ready,
+            ProbeStatus::AppUnresponsive => saw_unresponsive = true,
+            ProbeStatus::TcpRefused => {}
+        }
+    }
+    if saw_unresponsive {
+        ProbeStatus::AppUnresponsive
+    } else {
+        ProbeStatus::TcpRefused
+    }
+}
+
+fn tcp_port_occupied(target: &ProbeTarget) -> bool {
     target
         .addrs
         .iter()
-        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(250)).is_ok())
+        .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(150)).is_ok())
 }
 
-fn format_probe_targets(targets: &[&ProbeTarget]) -> String {
+fn check_probes_unready<'a>(
+    targets: &'a [ProbeTarget],
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Vec<(&'a ProbeTarget, ProbeStatus)> {
     targets
         .iter()
-        .map(|target| {
+        .filter_map(|target| {
+            let status = probe_target_status(target, connect_timeout, io_timeout);
+            (status != ProbeStatus::Ready).then_some((target, status))
+        })
+        .collect()
+}
+
+fn format_unready_targets(targets: &[(&ProbeTarget, ProbeStatus)]) -> String {
+    targets
+        .iter()
+        .map(|(target, status)| {
             let addr = target
                 .addrs
                 .first()
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            format!("{} ({addr})", target.label)
+            let state = match status {
+                ProbeStatus::AppUnresponsive => "TCP已连通但应用层无响应",
+                ProbeStatus::TcpRefused => "端口未监听",
+                ProbeStatus::Ready => "已就绪",
+            };
+            format!("{} ({addr}) [{state}]", target.label)
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn process_cpu_time_ms(child: &CoreProcess) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetProcessTimes(
+            child.child.as_raw_handle() as HANDLE,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))) / 10_000)
 }
 
 fn is_fatal_startup_error(stderr: &str) -> bool {
@@ -582,6 +760,8 @@ fn wait_for_core_ready(
     let started_at = Instant::now();
     let deadline = started_at + timeout;
     let mut ready_seen_at: Option<Instant> = None;
+    let connect_timeout = Duration::from_millis(STARTUP_PROBE_CONNECT_MS);
+    let io_timeout = Duration::from_millis(STARTUP_PROBE_IO_MS);
 
     loop {
         if is_cancelled() {
@@ -596,7 +776,7 @@ fn wait_for_core_ready(
         let ready_now = if active_probes.is_empty() {
             started_at.elapsed() >= fallback_alive
         } else {
-            active_probes.iter().all(probe_target_ready)
+            check_probes_unready(active_probes, connect_timeout, io_timeout).is_empty()
         };
 
         if ready_now {
@@ -614,24 +794,29 @@ fn wait_for_core_ready(
         }
 
         if Instant::now() >= deadline {
-            let unready: Vec<&ProbeTarget> = active_probes
-                .iter()
-                .filter(|target| !probe_target_ready(target))
-                .collect();
+            let cpu_before = process_cpu_time_ms(child);
+            let unready = check_probes_unready(active_probes, connect_timeout, io_timeout);
+            let cpu_after = process_cpu_time_ms(child);
+            let cpu_note = match (cpu_before, cpu_after) {
+                (Some(before), Some(after)) => {
+                    format!("，cpu_delta={}ms", after.saturating_sub(before))
+                }
+                _ => String::new(),
+            };
             let live_tail = child.stderr.snapshot();
             let missing = if unready.is_empty() {
                 String::new()
             } else {
-                format!("，未就绪端点: {}", format_probe_targets(&unready))
+                format!("，未就绪端点: {}", format_unready_targets(&unready))
             };
             let detail = if live_tail.is_empty() {
                 format!(
-                    "sing-box 启动超过 {} 秒仍未就绪{missing}",
+                    "startup 超时 ({}s){missing}{cpu_note}",
                     timeout.as_secs()
                 )
             } else {
                 format!(
-                    "sing-box 启动超过 {} 秒仍未就绪{missing}\n{live_tail}",
+                    "startup 超时 ({}s){missing}{cpu_note}\n{live_tail}",
                     timeout.as_secs()
                 )
             };
@@ -657,6 +842,7 @@ fn terminate_core_immediately(mut child: CoreProcess) -> Result<(), String> {
 enum StartResult {
     Ready {
         child: CoreProcess,
+        active_probes: Vec<ProbeTarget>,
         retry_warning: Option<String>,
     },
     Stopped,
@@ -694,7 +880,7 @@ fn start_core_with_retries(
         let active_probes: Vec<ProbeTarget> = probes
             .endpoints
             .iter()
-            .filter(|target| !probe_target_ready(target))
+            .filter(|target| !tcp_port_occupied(target))
             .cloned()
             .collect();
 
@@ -709,6 +895,7 @@ fn start_core_with_retries(
             ReadyOutcome::Ready => {
                 return Ok(StartResult::Ready {
                     child,
+                    active_probes,
                     retry_warning,
                 });
             }
@@ -1227,6 +1414,15 @@ trait SupervisorBackend: Send + 'static {
     fn startup_timeouts(&self) -> Vec<Duration>;
     fn retry_delay(&self) -> Duration;
     fn fallback_alive(&self) -> Duration;
+    fn post_start_check_offsets(&self) -> Vec<Duration> {
+        POST_START_CHECK_OFFSETS_SECS
+            .iter()
+            .map(|&secs| Duration::from_secs(secs))
+            .collect()
+    }
+    fn post_start_probe_timeout(&self) -> Duration {
+        Duration::from_millis(POST_START_PROBE_IO_MS)
+    }
 }
 
 struct WindowsServiceBackend {
@@ -1334,6 +1530,13 @@ fn spawn_supervisor(
     (handle, thread)
 }
 
+struct PostStartMonitor {
+    started_at: Instant,
+    probes: Vec<ProbeTarget>,
+    next_check_index: usize,
+    self_heals_used: usize,
+}
+
 fn run_supervisor_loop(
     rx: mpsc::Receiver<SupervisorCommand>,
     state: Arc<Mutex<SharedDaemonState>>,
@@ -1343,6 +1546,7 @@ fn run_supervisor_loop(
     mut backend: Box<dyn SupervisorBackend>,
 ) {
     let mut child: Option<CoreProcess> = None;
+    let mut monitor: Option<PostStartMonitor> = None;
 
     let set_stopped = |state: &Arc<Mutex<SharedDaemonState>>, error: Option<String>| {
         let mut guard = state.lock().unwrap();
@@ -1357,8 +1561,10 @@ fn run_supervisor_loop(
     };
 
     let stop_running = |child: &mut Option<CoreProcess>,
+                        monitor: &mut Option<PostStartMonitor>,
                         state: &Arc<Mutex<SharedDaemonState>>|
      -> Result<(), String> {
+        *monitor = None;
         let Some(process) = child.take() else {
             return Ok(());
         };
@@ -1383,10 +1589,12 @@ fn run_supervisor_loop(
     };
 
     let start_now = |child: &mut Option<CoreProcess>,
+                     monitor: &mut Option<PostStartMonitor>,
                      state: &Arc<Mutex<SharedDaemonState>>,
                      backend: &mut Box<dyn SupervisorBackend>,
                      refreshed_config: Option<Vec<u8>>,
                      new_source: Option<&Path>,
+                     self_heals_used: usize,
                      cancel_op: &Arc<AtomicBool>,
                      shutting_down: &Arc<AtomicBool>|
      -> Result<DaemonStatus, String> {
@@ -1397,6 +1605,7 @@ fn run_supervisor_loop(
         if child.is_some() {
             return Ok(state.lock().unwrap().snapshot());
         }
+        *monitor = None;
         backend.clear_error_log();
         {
             let mut guard = state.lock().unwrap();
@@ -1433,10 +1642,20 @@ fn run_supervisor_loop(
         match outcome {
             Ok(StartResult::Ready {
                 child: running,
+                active_probes,
                 retry_warning,
             }) => {
                 let pid = running.child.id();
                 *child = Some(running);
+                let check_offsets = backend.post_start_check_offsets();
+                if !active_probes.is_empty() && !check_offsets.is_empty() {
+                    *monitor = Some(PostStartMonitor {
+                        started_at: Instant::now(),
+                        probes: active_probes,
+                        next_check_index: 0,
+                        self_heals_used,
+                    });
+                }
                 let mut guard = state.lock().unwrap();
                 guard.core_state = CoreLifecycleState::Running;
                 guard.core_pid = Some(pid);
@@ -1459,12 +1678,24 @@ fn run_supervisor_loop(
 
     loop {
         let cmd = if child.is_some() {
-            match rx.recv_timeout(Duration::from_millis(500)) {
+            let offsets = backend.post_start_check_offsets();
+            let poll_wait = monitor
+                .as_ref()
+                .and_then(|m| offsets.get(m.next_check_index).map(|&due| (m.started_at, due)))
+                .map(|(started_at, due)| {
+                    due.saturating_sub(started_at.elapsed())
+                        .min(Duration::from_millis(500))
+                })
+                .unwrap_or_else(|| Duration::from_millis(500));
+            match rx.recv_timeout(poll_wait) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut exited = false;
                     if let Some(running) = child.as_mut() {
                         match running.child.try_wait() {
                             Ok(Some(status)) => {
+                                exited = true;
+                                monitor = None;
                                 let finished = child.take().unwrap();
                                 let detail = read_stderr_output(&finished).unwrap_or_else(|| {
                                     format!("sing-box 异常退出 ({status})，未捕获到错误输出")
@@ -1474,10 +1705,115 @@ fn run_supervisor_loop(
                             }
                             Ok(None) => {}
                             Err(error) => {
+                                exited = true;
+                                monitor = None;
                                 let _ = child.take().map(terminate_core_immediately);
                                 let detail = format!("检查 sing-box 进程状态失败: {error}");
                                 backend.write_error_log(&detail);
                                 set_stopped(&state, Some(detail));
+                            }
+                        }
+                    }
+                    if !exited
+                        && !cancel_op.load(Ordering::SeqCst)
+                        && !shutting_down.load(Ordering::SeqCst)
+                    {
+                        let due_offset = monitor.as_ref().and_then(|m| {
+                            offsets
+                                .get(m.next_check_index)
+                                .copied()
+                                .filter(|&due| m.started_at.elapsed() >= due)
+                        });
+                        if let Some(due) = due_offset {
+                            let connect_timeout = Duration::from_millis(POST_START_PROBE_CONNECT_MS);
+                            let io_timeout = backend.post_start_probe_timeout();
+                            let probes = monitor.as_ref().unwrap().probes.clone();
+                            let first_unready =
+                                check_probes_unready(&probes, connect_timeout, io_timeout);
+                            if first_unready.is_empty() {
+                                if let Some(m) = monitor.as_mut() {
+                                    m.next_check_index += 1;
+                                    if m.next_check_index >= offsets.len() {
+                                        monitor = None;
+                                    }
+                                }
+                            } else if !cancel_op.load(Ordering::SeqCst)
+                                && !shutting_down.load(Ordering::SeqCst)
+                            {
+                                let cpu_before = child.as_ref().and_then(process_cpu_time_ms);
+                                let second_unready =
+                                    check_probes_unready(&probes, connect_timeout, io_timeout);
+                                let cpu_after = child.as_ref().and_then(process_cpu_time_ms);
+                                if second_unready.is_empty() {
+                                    if let Some(m) = monitor.as_mut() {
+                                        m.next_check_index += 1;
+                                        if m.next_check_index >= offsets.len() {
+                                            monitor = None;
+                                        }
+                                    }
+                                } else if !cancel_op.load(Ordering::SeqCst)
+                                    && !shutting_down.load(Ordering::SeqCst)
+                                {
+                                    let heals_used = monitor.as_ref().unwrap().self_heals_used;
+                                    let cpu_note = match (cpu_before, cpu_after) {
+                                        (Some(before), Some(after)) => {
+                                            format!("，cpu_delta={}ms", after.saturating_sub(before))
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    let stderr_tail = child
+                                        .as_ref()
+                                        .map(|p| p.stderr.snapshot())
+                                        .unwrap_or_default();
+                                    let summary = format!(
+                                        "post-start {}s 复检连续2次失败，未就绪端点: {}{cpu_note}",
+                                        due.as_secs(),
+                                        format_unready_targets(&second_unready)
+                                    );
+                                    let diag = if stderr_tail.is_empty() {
+                                        summary.clone()
+                                    } else {
+                                        format!("{summary}\n{stderr_tail}")
+                                    };
+                                    let heal_attempt = heals_used + 1;
+                                    backend.write_retry_log(
+                                        heal_attempt,
+                                        POST_START_MAX_SELF_HEALS,
+                                        &diag,
+                                    );
+                                    monitor = None;
+                                    if let Some(frozen) = child.take() {
+                                        let _ = terminate_core_immediately(frozen);
+                                    }
+                                    if heals_used < POST_START_MAX_SELF_HEALS {
+                                        if start_now(
+                                            &mut child,
+                                            &mut monitor,
+                                            &state,
+                                            &mut backend,
+                                            None,
+                                            None,
+                                            heal_attempt,
+                                            &cancel_op,
+                                            &shutting_down,
+                                        )
+                                        .is_ok()
+                                            && child.is_some()
+                                        {
+                                            let mut guard = state.lock().unwrap();
+                                            guard.last_startup_warning = Some(format!(
+                                                "启动后复检发现核心无响应，已自动自愈重启 ({heal_attempt}/{POST_START_MAX_SELF_HEALS}): {summary}"
+                                            ));
+                                        }
+                                    } else {
+                                        let final_err = format!(
+                                            "核心启动后连续自愈 {} 次仍无响应，已强杀释放网络: {diag}",
+                                            POST_START_MAX_SELF_HEALS
+                                        );
+                                        backend.write_error_log(&final_err);
+                                        set_stopped(&state, Some(final_err));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1530,10 +1866,12 @@ fn run_supervisor_loop(
                 }
                 let _ = start_now(
                     &mut child,
+                    &mut monitor,
                     &state,
                     &mut backend,
                     None,
                     None,
+                    0,
                     &cancel_op,
                     &shutting_down,
                 );
@@ -1548,10 +1886,12 @@ fn run_supervisor_loop(
                 }
                 let res = start_now(
                     &mut child,
+                    &mut monitor,
                     &state,
                     &mut backend,
                     refreshed_config,
                     None,
+                    0,
                     &cancel_op,
                     &shutting_down,
                 );
@@ -1559,7 +1899,7 @@ fn run_supervisor_loop(
             }
             SupervisorCommand::StopCore { reply } => {
                 cancel_op.store(false, Ordering::SeqCst);
-                let res = stop_running(&mut child, &state).map(|_| {
+                let res = stop_running(&mut child, &mut monitor, &state).map(|_| {
                     let mut guard = state.lock().unwrap();
                     if guard.core_state == CoreLifecycleState::Failed {
                         guard.core_state = CoreLifecycleState::Stopped;
@@ -1573,16 +1913,18 @@ fn run_supervisor_loop(
                 refreshed_config,
                 reply,
             } => {
-                if let Err(err) = stop_running(&mut child, &state) {
+                if let Err(err) = stop_running(&mut child, &mut monitor, &state) {
                     let _ = reply.send(Err(err));
                     continue;
                 }
                 let res = start_now(
                     &mut child,
+                    &mut monitor,
                     &state,
                     &mut backend,
                     refreshed_config,
                     None,
+                    0,
                     &cancel_op,
                     &shutting_down,
                 );
@@ -1595,16 +1937,18 @@ fn run_supervisor_loop(
             } => {
                 let was_running = child.is_some();
                 if was_running {
-                    if let Err(err) = stop_running(&mut child, &state) {
+                    if let Err(err) = stop_running(&mut child, &mut monitor, &state) {
                         let _ = reply.send(Err(err));
                         continue;
                     }
                     let res = start_now(
                         &mut child,
+                        &mut monitor,
                         &state,
                         &mut backend,
                         Some(config_bytes),
                         Some(&source_path),
+                        0,
                         &cancel_op,
                         &shutting_down,
                     );
@@ -1631,7 +1975,7 @@ fn run_supervisor_loop(
                 let _ = reply.send(res);
             }
             SupervisorCommand::Shutdown { reply } => {
-                let _ = stop_running(&mut child, &state);
+                let _ = stop_running(&mut child, &mut monitor, &state);
                 let _ = reply.send(());
                 break;
             }
@@ -2051,6 +2395,7 @@ mod tests {
             },
             "services": [
                 { "type": "api", "listen": "0.0.0.0", "listen_port": 9999 },
+                { "type": "api", "listen": "127.0.0.1", "listen_port": 9443, "tls": { "enabled": true } },
                 { "type": "api", "listen": "192.168.1.5", "listen_port": 8888 },
                 { "type": "resolved", "listen": "127.0.0.1", "listen_port": 53 },
             ],
@@ -2061,11 +2406,18 @@ mod tests {
             vec![
                 ProbeTarget {
                     label: "clash-api".into(),
+                    kind: ProbeKind::ClashHttp,
                     addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090)],
                 },
                 ProbeTarget {
                     label: "sing-box-api".into(),
+                    kind: ProbeKind::ServiceApiH2c,
                     addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9999)],
+                },
+                ProbeTarget {
+                    label: "sing-box-api".into(),
+                    kind: ProbeKind::ServiceApiTls,
+                    addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443)],
                 },
             ]
         );
@@ -2073,6 +2425,140 @@ mod tests {
             probes.cache_db,
             Some(PathBuf::from(r"D:\Tools\sing-box").join("./src/cache.db"))
         );
+
+        let clash_only = parse_startup_probes(
+            r#"{ "experimental": { "clash_api": { "external_controller": "127.0.0.1:9090" } } }"#,
+            Path::new(r"D:\Tools\sing-box"),
+        );
+        assert_eq!(clash_only.endpoints.len(), 1);
+        assert_eq!(clash_only.endpoints[0].kind, ProbeKind::ClashHttp);
+    }
+
+    fn spawn_mock_probe_server(
+        listener: std::net::TcpListener,
+        kind: ProbeKind,
+        frozen: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        http_status: &'static str,
+    ) -> std::thread::JoinHandle<()> {
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut held_frozen = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if frozen.load(Ordering::SeqCst) {
+                            held_frozen.push(stream);
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf = [0u8; 128];
+                        let _ = stream.read(&mut buf);
+                        match kind {
+                            ProbeKind::ClashHttp => {
+                                let resp = format!(
+                                    "HTTP/1.1 {http_status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                            ProbeKind::ServiceApiH2c => {
+                                let _ = stream.write_all(&[0, 0, 0, 0x04, 0, 0, 0, 0, 0]);
+                            }
+                            ProbeKind::ServiceApiTls => {
+                                let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_frozen);
+        })
+    }
+
+    #[test]
+    fn app_layer_probes_distinguish_live_servers_from_frozen_tcp_listeners() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let frozen_http = Arc::new(AtomicBool::new(false));
+        let l_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_http = l_http.local_addr().unwrap();
+        let t_http = spawn_mock_probe_server(
+            l_http,
+            ProbeKind::ClashHttp,
+            frozen_http.clone(),
+            stop.clone(),
+            "401 Unauthorized",
+        );
+
+        let frozen_h2c = Arc::new(AtomicBool::new(false));
+        let l_h2c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_h2c = l_h2c.local_addr().unwrap();
+        let t_h2c = spawn_mock_probe_server(
+            l_h2c,
+            ProbeKind::ServiceApiH2c,
+            frozen_h2c.clone(),
+            stop.clone(),
+            "200 OK",
+        );
+
+        let frozen_tls = Arc::new(AtomicBool::new(false));
+        let l_tls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_tls = l_tls.local_addr().unwrap();
+        let t_tls = spawn_mock_probe_server(
+            l_tls,
+            ProbeKind::ServiceApiTls,
+            frozen_tls.clone(),
+            stop.clone(),
+            "200 OK",
+        );
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let ct = Duration::from_millis(200);
+        let io = Duration::from_millis(250);
+        assert_eq!(
+            probe_addr_app(addr_http, ProbeKind::ClashHttp, ct, io),
+            ProbeStatus::Ready
+        );
+        assert_eq!(
+            probe_addr_app(addr_h2c, ProbeKind::ServiceApiH2c, ct, io),
+            ProbeStatus::Ready
+        );
+        assert_eq!(
+            probe_addr_app(addr_tls, ProbeKind::ServiceApiTls, ct, io),
+            ProbeStatus::Ready
+        );
+        assert_eq!(
+            probe_addr_app(closed_addr, ProbeKind::ClashHttp, ct, io),
+            ProbeStatus::TcpRefused
+        );
+
+        frozen_http.store(true, Ordering::SeqCst);
+        frozen_h2c.store(true, Ordering::SeqCst);
+        frozen_tls.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            probe_addr_app(addr_http, ProbeKind::ClashHttp, ct, io),
+            ProbeStatus::AppUnresponsive
+        );
+        assert_eq!(
+            probe_addr_app(addr_h2c, ProbeKind::ServiceApiH2c, ct, io),
+            ProbeStatus::AppUnresponsive
+        );
+        assert_eq!(
+            probe_addr_app(addr_tls, ProbeKind::ServiceApiTls, ct, io),
+            ProbeStatus::AppUnresponsive
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        t_http.join().unwrap();
+        t_h2c.join().unwrap();
+        t_tls.join().unwrap();
     }
 
     #[test]
@@ -2083,6 +2569,45 @@ mod tests {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "DEBUG[0000] startup stalled after tun init");
         let _ = stderr.flush();
+        if let Ok(addr_str) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR") {
+            let freeze_after_ms = std::env::var("SINGBOARD_SUPERVISOR_MOCK_FREEZE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            let freeze_flag = std::env::var("SINGBOARD_SUPERVISOR_MOCK_FREEZE_FILE").ok();
+            let listener = std::net::TcpListener::bind(&addr_str).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let started = Instant::now();
+            let mut first_req_at: Option<Instant> = None;
+            let mut held_frozen = Vec::new();
+            while started.elapsed() < Duration::from_secs(30) {
+                let is_frozen = freeze_after_ms.is_some_and(|ms| {
+                    first_req_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+                }) || freeze_flag
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).exists());
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        first_req_at.get_or_insert_with(Instant::now);
+                        if is_frozen {
+                            held_frozen.push(stream);
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf = [0u8; 128];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_frozen);
+            return;
+        }
         std::thread::sleep(Duration::from_secs(30));
     }
 
@@ -2104,10 +2629,12 @@ mod tests {
             endpoints: vec![
                 ProbeTarget {
                     label: "clash-api".into(),
+                    kind: ProbeKind::ClashHttp,
                     addrs: vec![clash_addr],
                 },
                 ProbeTarget {
                     label: "sing-box-api".into(),
+                    kind: ProbeKind::ServiceApiH2c,
                     addrs: vec![api_addr],
                 },
             ],
@@ -2117,7 +2644,10 @@ mod tests {
         let attempts = AtomicUsize::new(0);
         let retries = AtomicUsize::new(0);
         let mut first_handle: Option<OwnedHandle> = None;
-        let mut live_listeners: Vec<std::net::TcpListener> = Vec::new();
+        let stop_servers = Arc::new(AtomicBool::new(false));
+        let frozen_servers = Arc::new(AtomicBool::new(true));
+        let mut server_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        let mut retry_details: Vec<String> = Vec::new();
 
         let result = start_core_with_retries(
             &probes,
@@ -2140,15 +2670,31 @@ mod tests {
                 let core = CoreProcess::spawn(&mut command)?;
                 if n == 0 {
                     first_handle = Some(core.child.as_handle().try_clone_to_owned().unwrap());
+                    let l1 = std::net::TcpListener::bind(clash_addr).unwrap();
+                    let l2 = std::net::TcpListener::bind(api_addr).unwrap();
+                    server_threads.push(spawn_mock_probe_server(
+                        l1,
+                        ProbeKind::ClashHttp,
+                        frozen_servers.clone(),
+                        stop_servers.clone(),
+                        "200 OK",
+                    ));
+                    server_threads.push(spawn_mock_probe_server(
+                        l2,
+                        ProbeKind::ServiceApiH2c,
+                        frozen_servers.clone(),
+                        stop_servers.clone(),
+                        "200 OK",
+                    ));
                 } else {
-                    live_listeners.push(std::net::TcpListener::bind(clash_addr).unwrap());
-                    live_listeners.push(std::net::TcpListener::bind(api_addr).unwrap());
+                    frozen_servers.store(false, Ordering::SeqCst);
                 }
                 Ok(core)
             },
-            |attempt, total, _| {
+            |attempt, total, detail| {
                 assert_eq!(attempt, 1);
                 assert_eq!(total, 2);
+                retry_details.push(detail.to_string());
                 retries.fetch_add(1, Ordering::SeqCst);
             },
         )
@@ -2156,6 +2702,11 @@ mod tests {
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(retries.load(Ordering::SeqCst), 1);
+        assert!(
+            retry_details[0].contains("TCP已连通但应用层无响应"),
+            "detail={}",
+            retry_details[0]
+        );
         let first = first_handle.expect("first attempt handle captured");
         assert_eq!(
             unsafe { WaitForSingleObject(first.as_raw_handle(), 0) },
@@ -2164,12 +2715,18 @@ mod tests {
         match result {
             StartResult::Ready {
                 child,
+                active_probes,
                 retry_warning,
             } => {
                 assert!(retry_warning.is_some());
+                assert!(active_probes.is_empty() || active_probes.len() == 2);
                 terminate_core_immediately(child).unwrap();
             }
             StartResult::Stopped => panic!("expected Ready after retry"),
+        }
+        stop_servers.store(true, Ordering::SeqCst);
+        for t in server_threads {
+            t.join().unwrap();
         }
     }
 
@@ -2265,6 +2822,27 @@ mod tests {
         errors: Arc<Mutex<Vec<String>>>,
         autostart_saved: Arc<Mutex<Vec<(bool, u32)>>>,
         crash_after_ms: Option<u64>,
+        probes: StartupProbes,
+        post_start_offsets: Vec<Duration>,
+        post_start_timeout: Duration,
+        extra_env: Option<Arc<dyn Fn(usize) -> Vec<(String, String)> + Send + Sync>>,
+    }
+
+    impl Default for MockBackend {
+        fn default() -> Self {
+            Self {
+                spawns: Arc::new(AtomicUsize::new(0)),
+                refreshes: Arc::new(AtomicUsize::new(0)),
+                retries: Arc::new(Mutex::new(Vec::new())),
+                errors: Arc::new(Mutex::new(Vec::new())),
+                autostart_saved: Arc::new(Mutex::new(Vec::new())),
+                crash_after_ms: None,
+                probes: StartupProbes::default(),
+                post_start_offsets: Vec::new(),
+                post_start_timeout: Duration::from_millis(250),
+                extra_env: None,
+            }
+        }
     }
 
     impl SupervisorBackend for MockBackend {
@@ -2276,7 +2854,10 @@ mod tests {
                     .to_string(),
                 "mock.json".into(),
                 std::env::temp_dir(),
-                StartupProbes::default(),
+                StartupProbes {
+                    endpoints: self.probes.endpoints.clone(),
+                    cache_db: self.probes.cache_db.clone(),
+                },
             ))
         }
 
@@ -2316,7 +2897,7 @@ mod tests {
             _config_path: &str,
             _work_dir: &Path,
         ) -> Result<CoreProcess, String> {
-            self.spawns.fetch_add(1, Ordering::SeqCst);
+            let n = self.spawns.fetch_add(1, Ordering::SeqCst);
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -2329,6 +2910,11 @@ mod tests {
                 .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
             if let Some(ms) = self.crash_after_ms {
                 command.env("SINGBOARD_SUPERVISOR_MOCK_CRASH_MS", ms.to_string());
+            }
+            if let Some(hook) = &self.extra_env {
+                for (k, v) in hook(n) {
+                    command.env(k, v);
+                }
             }
             CoreProcess::spawn(&mut command)
         }
@@ -2348,6 +2934,14 @@ mod tests {
         fn fallback_alive(&self) -> Duration {
             Duration::from_millis(120)
         }
+
+        fn post_start_check_offsets(&self) -> Vec<Duration> {
+            self.post_start_offsets.clone()
+        }
+
+        fn post_start_probe_timeout(&self) -> Duration {
+            self.post_start_timeout
+        }
     }
 
     #[test]
@@ -2363,6 +2957,45 @@ mod tests {
                 let _ = stderr.flush();
                 std::process::exit(2);
             }
+        }
+        if let Ok(addr_str) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR") {
+            let freeze_after_ms = std::env::var("SINGBOARD_SUPERVISOR_MOCK_FREEZE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            let freeze_flag = std::env::var("SINGBOARD_SUPERVISOR_MOCK_FREEZE_FILE").ok();
+            let listener = std::net::TcpListener::bind(&addr_str).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let started = Instant::now();
+            let mut first_req_at: Option<Instant> = None;
+            let mut held_frozen = Vec::new();
+            while started.elapsed() < Duration::from_secs(30) {
+                let is_frozen = freeze_after_ms.is_some_and(|ms| {
+                    first_req_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(ms))
+                }) || freeze_flag
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).exists());
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        first_req_at.get_or_insert_with(Instant::now);
+                        if is_frozen {
+                            held_frozen.push(stream);
+                            continue;
+                        }
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf = [0u8; 128];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_frozen);
+            return;
         }
         std::thread::sleep(Duration::from_secs(30));
     }
@@ -2380,7 +3013,7 @@ mod tests {
             retries,
             errors: errors.clone(),
             autostart_saved: autostart_saved.clone(),
-            crash_after_ms: None,
+            ..Default::default()
         });
         let (handle, thread) = spawn_supervisor(
             AutostartConfig {
@@ -2466,11 +3099,9 @@ mod tests {
         let errors = Arc::new(Mutex::new(Vec::new()));
         let backend = Box::new(MockBackend {
             spawns: spawns.clone(),
-            refreshes: Arc::new(AtomicUsize::new(0)),
-            retries: Arc::new(Mutex::new(Vec::new())),
             errors: errors.clone(),
-            autostart_saved: Arc::new(Mutex::new(Vec::new())),
             crash_after_ms: Some(350),
+            ..Default::default()
         });
         let (handle, thread) = spawn_supervisor(
             AutostartConfig {
@@ -2506,6 +3137,185 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!errors.lock().unwrap().is_empty());
+
+        let shutdown_rx = handle.request_shutdown().unwrap();
+        shutdown_rx.blocking_recv().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn supervisor_post_start_recheck_self_heals_frozen_core() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let freeze_file = std::env::temp_dir().join(format!(
+            "singboard-self-heal-freeze-{}.flag",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&freeze_file);
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let retries = Arc::new(Mutex::new(Vec::new()));
+        let addr_str = addr.to_string();
+        let freeze_path_str = freeze_file.to_string_lossy().to_string();
+        let backend = Box::new(MockBackend {
+            spawns: spawns.clone(),
+            retries: retries.clone(),
+            probes: StartupProbes {
+                endpoints: vec![ProbeTarget {
+                    label: "clash-api".into(),
+                    kind: ProbeKind::ClashHttp,
+                    addrs: vec![addr],
+                }],
+                cache_db: None,
+            },
+            post_start_offsets: vec![Duration::from_millis(180), Duration::from_millis(360)],
+            post_start_timeout: Duration::from_millis(200),
+            extra_env: Some(Arc::new(move |n| {
+                let mut vars = vec![(
+                    "SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR".into(),
+                    addr_str.clone(),
+                )];
+                if n == 0 {
+                    vars.push((
+                        "SINGBOARD_SUPERVISOR_MOCK_FREEZE_FILE".into(),
+                        freeze_path_str.clone(),
+                    ));
+                }
+                vars
+            })),
+            ..Default::default()
+        });
+
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: false,
+                delay_seconds: 0,
+            },
+            backend,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                refreshed_config: None,
+                reply: tx,
+            })
+            .unwrap();
+        let started = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
+        let first_pid = started.core_pid.unwrap();
+
+        fs::write(&freeze_file, b"freeze").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let live = handle.status();
+            if live.core_state == CoreLifecycleState::Running
+                && live.core_pid.is_some_and(|pid| pid != first_pid)
+            {
+                assert!(live.last_startup_warning.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "post-start self-heal did not recover in time"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        let retry_entries = retries.lock().unwrap();
+        assert!(
+            retry_entries
+                .iter()
+                .any(|entry| entry.contains("TCP已连通但应用层无响应") && entry.contains("cpu_delta=")),
+            "retries={retry_entries:?}"
+        );
+        drop(retry_entries);
+
+        let shutdown_rx = handle.request_shutdown().unwrap();
+        shutdown_rx.blocking_recv().unwrap();
+        thread.join().unwrap();
+        let _ = fs::remove_file(&freeze_file);
+    }
+
+    #[test]
+    fn supervisor_post_start_recheck_fails_cleanly_after_max_self_heals() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let retries = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let addr_str = addr.to_string();
+        let backend = Box::new(MockBackend {
+            spawns: spawns.clone(),
+            retries: retries.clone(),
+            errors: errors.clone(),
+            probes: StartupProbes {
+                endpoints: vec![ProbeTarget {
+                    label: "clash-api".into(),
+                    kind: ProbeKind::ClashHttp,
+                    addrs: vec![addr],
+                }],
+                cache_db: None,
+            },
+            post_start_offsets: vec![Duration::from_millis(550)],
+            post_start_timeout: Duration::from_millis(180),
+            extra_env: Some(Arc::new(move |_| {
+                vec![
+                    (
+                        "SINGBOARD_SUPERVISOR_MOCK_HTTP_ADDR".into(),
+                        addr_str.clone(),
+                    ),
+                    ("SINGBOARD_SUPERVISOR_MOCK_FREEZE_MS".into(), "450".into()),
+                ]
+            })),
+            ..Default::default()
+        });
+
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: false,
+                delay_seconds: 0,
+            },
+            backend,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                refreshed_config: None,
+                reply: tx,
+            })
+            .unwrap();
+        let started = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let live = handle.status();
+            if live.core_state == CoreLifecycleState::Failed {
+                assert!(live.core_pid.is_none());
+                assert!(
+                    live.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("连续自愈 2 次仍无响应"))
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not reach Failed after max self-heals"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), POST_START_MAX_SELF_HEALS + 1);
         assert!(!errors.lock().unwrap().is_empty());
 
         let shutdown_rx = handle.request_shutdown().unwrap();
