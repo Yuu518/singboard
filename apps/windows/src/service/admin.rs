@@ -46,12 +46,10 @@ pub enum Operation {
     Migrate {
         service: String,
     },
-    CreateTask {
+    SetAutostart {
         service: String,
+        enabled: bool,
         delay: u32,
-    },
-    DeleteTask {
-        service: String,
     },
     UpdateCore {
         service: String,
@@ -264,8 +262,7 @@ fn validate(request: &Request) -> Result<(), String> {
         | Operation::Uninstall { service }
         | Operation::Sync { service }
         | Operation::Migrate { service }
-        | Operation::CreateTask { service, .. }
-        | Operation::DeleteTask { service } => Some(service),
+        | Operation::SetAutostart { service, .. } => Some(service),
         Operation::UseConfig { service, config } => {
             absolute(config)?;
             Some(service)
@@ -339,7 +336,11 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
         Operation::Start { service } => {
             super::managed::start_with_snapshot(&data_dir, &service, &user_sid, false)?
         }
-        Operation::Stop { service } => scm::stop_service(&service)?,
+        Operation::Stop { service } => {
+            if !super::install::stop_core_via_daemon(&service)? {
+                scm::stop_service(&service)?;
+            }
+        }
         Operation::Restart { service } => {
             super::managed::start_with_snapshot(&data_dir, &service, &user_sid, true)?
         }
@@ -356,8 +357,16 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
                 }
             }
             let snapshot = runtime::capture(&core, &config, &working_dir.to_string_lossy())?;
-            super::managed::configure(&service, &snapshot, &user_sid, false)?;
-            scm::create_startup_task(&service, delay, &user_sid)?;
+            super::managed::configure(
+                &service,
+                &snapshot,
+                &user_sid,
+                false,
+                Some(singboard_service::params::AutostartConfig {
+                    enabled: true,
+                    delay_seconds: delay,
+                }),
+            )?;
         }
         Operation::UseConfig { service, config } => {
             if service != super::SERVICE_NAME {
@@ -365,7 +374,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             }
             let current = runtime::Snapshot::read(&service)?;
             let snapshot = current.refresh_with_config(&config)?;
-            super::managed::configure(&service, &snapshot, &user_sid, false)?;
+            super::managed::configure(&service, &snapshot, &user_sid, false, None)?;
         }
         Operation::Uninstall { service } => {
             let snapshot = runtime::Snapshot::read(&service).ok();
@@ -397,7 +406,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
         }
         Operation::Sync { service } => {
             let snapshot = runtime::Snapshot::read(&service)?.refresh_config()?;
-            super::managed::configure(&service, &snapshot, &user_sid, false)?;
+            super::managed::configure(&service, &snapshot, &user_sid, false, None)?;
             super::managed::cleanup_legacy_files(&data_dir)?;
             return Ok(Value::String("updated".into()));
         }
@@ -405,10 +414,15 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             super::managed::migrate(&data_dir, &service, &user_sid)?;
             return Ok(Value::String("migrated".into()));
         }
-        Operation::CreateTask { service, delay } => {
-            scm::create_startup_task(&service, delay, &user_sid)?
+        Operation::SetAutostart {
+            service,
+            enabled,
+            delay,
+        } => {
+            singboard_service::params::write_autostart_config(&service, enabled, delay)?;
+            let _ = scm::delete_startup_task(&service);
+            let _ = super::install::set_autostart_via_daemon(&service, enabled, delay);
         }
-        Operation::DeleteTask { service } => scm::delete_startup_task(&service)?,
         Operation::UpdateCore {
             service,
             staging,

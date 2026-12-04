@@ -6,6 +6,8 @@ mod elevation {
 pub mod admin;
 mod managed;
 use singboard_service::SERVICE_NAME;
+use singboard_service::control::{self, ClientError, CoreLifecycleState};
+use singboard_service::params::{self, AutostartConfig, DEFAULT_AUTOSTART_DELAY_SECONDS};
 pub(crate) mod helper;
 mod install;
 mod protected;
@@ -36,7 +38,16 @@ pub fn install(core: &Path, config: &Path) -> Result<(), String> {
     let working_dir = config.parent().ok_or("配置目录无效")?;
     let sid = singboard_service::ipc::current_user_sid().map_err(|e| e.to_string())?;
     let snapshot = runtime::capture(&core, &config, &working_dir.to_string_lossy())?;
-    install::configure(name, &snapshot, &sid, false)
+    install::configure(
+        name,
+        &snapshot,
+        &sid,
+        false,
+        Some(AutostartConfig {
+            enabled: true,
+            delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
+        }),
+    )
 }
 
 pub fn data_dir() -> Result<std::path::PathBuf, String> {
@@ -49,6 +60,12 @@ pub fn service_name() -> Result<String, String> {
     managed::current_service_name(&data_dir()?)
 }
 
+pub fn autostart_enabled(service_name: &str) -> bool {
+    params::read_autostart_config(service_name)
+        .map(|cfg| cfg.enabled)
+        .unwrap_or_else(|| scm::startup_task_exists(service_name))
+}
+
 pub struct Status {
     pub name: String,
     pub state: String,
@@ -59,7 +76,7 @@ pub struct Status {
 pub fn status() -> Result<Status, String> {
     let name = service_name()?;
     let status = scm::query_service_status(&name)?;
-    let autostart = status.state != "not_installed" && scm::startup_task_exists(&name);
+    let autostart = status.state != "not_installed" && autostart_enabled(&name);
     Ok(Status {
         name,
         state: status.state,
@@ -116,14 +133,78 @@ pub async fn request(operation: admin::Operation) -> Result<(), String> {
     request_value(operation).await.map(|_| ())
 }
 
+async fn query_running_daemon() -> Result<(String, Option<u32>, String), String> {
+    tokio::task::spawn_blocking(|| {
+        let name = service_name()?;
+        let status = scm::query_service_status(&name)?;
+        let pid = if status.state == "running" {
+            status.pid
+        } else {
+            None
+        };
+        Ok::<_, String>((name, pid, status.state))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub async fn control(action: &'static str) -> Result<(), String> {
-    let service = service_name()?;
+    let (service, daemon_pid, _) = query_running_daemon().await?;
+    if let Some(pid) = daemon_pid {
+        let res = match action {
+            "start" => control::start_core(&service, pid).await,
+            "stop" => control::stop_core(&service, pid).await,
+            _ => control::restart_core(&service, pid).await,
+        };
+        match res {
+            Ok(_) => return Ok(()),
+            Err(ClientError::Unavailable(_)) => {}
+            Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
+        }
+    }
     let operation = match action {
         "start" => admin::Operation::Start { service },
         "stop" => admin::Operation::Stop { service },
         _ => admin::Operation::Restart { service },
     };
     request(operation).await
+}
+
+pub async fn use_config(config: &Path) -> Result<(), String> {
+    let (service, daemon_pid, scm_state) = query_running_daemon().await?;
+    if scm_state == "not_installed" {
+        return Ok(());
+    }
+    if let Some(pid) = daemon_pid {
+        let path_str = config.to_string_lossy().to_string();
+        match control::use_config(&service, pid, &path_str).await {
+            Ok(_) => return Ok(()),
+            Err(ClientError::Unavailable(_)) => {}
+            Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
+        }
+    }
+    request(admin::Operation::UseConfig {
+        service,
+        config: config.to_path_buf(),
+    })
+    .await
+}
+
+pub async fn set_autostart(enabled: bool, delay: u32) -> Result<(), String> {
+    let (service, daemon_pid, _) = query_running_daemon().await?;
+    if let Some(pid) = daemon_pid {
+        match control::set_autostart(&service, pid, enabled, delay).await {
+            Ok(_) => return Ok(()),
+            Err(ClientError::Unavailable(_)) => {}
+            Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
+        }
+    }
+    request(admin::Operation::SetAutostart {
+        service,
+        enabled,
+        delay,
+    })
+    .await
 }
 
 pub async fn request_value(operation: admin::Operation) -> Result<serde_json::Value, String> {
@@ -186,13 +267,39 @@ pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>)
     .map_err(|err| err.to_string())??;
     if status.state == "running" {
         if let Some(pid) = status.pid {
-            let uptime = singboard_service::telemetry::query(&name, pid).await;
-            let service = name.clone();
-            status = tokio::task::spawn_blocking(move || scm::query_service_status(&service))
-                .await
-                .map_err(|err| err.to_string())??;
-            if status.pid == Some(pid) && status.state == "running" {
-                status.uptime_seconds = uptime;
+            match control::get_status(&name, pid).await {
+                Ok(live) => {
+                    return Ok(match live.core_state {
+                        CoreLifecycleState::Stopped => (CoreState::Stopped, None, None),
+                        CoreLifecycleState::Starting => (CoreState::Starting, None, None),
+                        CoreLifecycleState::Running => {
+                            (CoreState::Running, live.uptime_seconds, None)
+                        }
+                        CoreLifecycleState::Stopping => {
+                            (CoreState::Stopping, live.uptime_seconds, None)
+                        }
+                        CoreLifecycleState::Failed => {
+                            let err = live
+                                .last_error
+                                .as_deref()
+                                .and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()))
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| "核心运行异常退出".into());
+                            (CoreState::Failed(1), None, Some(err))
+                        }
+                    });
+                }
+                Err(ClientError::Unavailable(_)) => {
+                    let uptime = singboard_service::telemetry::query(&name, pid).await;
+                    let service = name.clone();
+                    status = tokio::task::spawn_blocking(move || scm::query_service_status(&service))
+                        .await
+                        .map_err(|err| err.to_string())??;
+                    if status.pid == Some(pid) && status.state == "running" {
+                        status.uptime_seconds = uptime;
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -207,9 +314,15 @@ pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>)
     };
     let error = if let CoreState::Failed(code) = state {
         let log = tokio::task::spawn_blocking(move || scm::read_service_error_log(&name))
-            .await.ok().and_then(Result::ok);
-        Some(log.as_deref().and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()))
-            .map(str::to_owned).unwrap_or_else(|| format!("服务退出码 {code}")))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        Some(
+            log.as_deref()
+                .and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("服务退出码 {code}")),
+        )
     } else {
         None
     };

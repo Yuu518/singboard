@@ -95,18 +95,13 @@ pub fn valid_sid(sid: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
 }
 
-pub fn server(name: &str, sid: &str, read_only: bool) -> io::Result<NamedPipeServer> {
-    if !valid_sid(sid) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid user SID",
-        ));
-    }
-    let sddl = if read_only {
-        wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})"))
-    } else {
-        wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)")
-    };
+fn server_with_sddl(
+    name: &str,
+    sddl: &str,
+    access_inbound: bool,
+    first_instance: bool,
+) -> io::Result<NamedPipeServer> {
+    let sddl = wide(sddl);
     let mut descriptor = std::ptr::null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -126,9 +121,9 @@ pub fn server(name: &str, sid: &str, read_only: bool) -> io::Result<NamedPipeSer
     };
     let result = unsafe {
         ServerOptions::new()
-            .first_pipe_instance(true)
+            .first_pipe_instance(first_instance)
             .reject_remote_clients(true)
-            .access_inbound(!read_only)
+            .access_inbound(access_inbound)
             .access_outbound(true)
             .create_with_security_attributes_raw(name, &mut attributes as *mut _ as _)
     };
@@ -136,6 +131,61 @@ pub fn server(name: &str, sid: &str, read_only: bool) -> io::Result<NamedPipeSer
         LocalFree(descriptor);
     }
     result
+}
+
+pub fn server(name: &str, sid: &str, read_only: bool) -> io::Result<NamedPipeServer> {
+    if !valid_sid(sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid user SID",
+        ));
+    }
+    let sddl = if read_only {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;{sid})")
+    } else {
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_string()
+    };
+    server_with_sddl(name, &sddl, !read_only, true)
+}
+
+pub fn panel_control_server(
+    name: &str,
+    sid: &str,
+    first_instance: bool,
+) -> io::Result<NamedPipeServer> {
+    if !valid_sid(sid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid user SID",
+        ));
+    }
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})");
+    server_with_sddl(name, &sddl, true, first_instance)
+}
+
+struct RevertGuard;
+
+impl Drop for RevertGuard {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+    }
+}
+
+pub fn impersonate_pipe_client<T>(
+    pipe: &impl AsRawHandle,
+    action: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let raw = pipe.as_raw_handle() as HANDLE;
+    if unsafe { ImpersonateNamedPipeClient(raw) } == 0 {
+        return Err(format!(
+            "模拟面板用户权限失败: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let _guard = RevertGuard;
+    action()
 }
 
 pub fn server_pid(pipe: &impl AsRawHandle) -> io::Result<u32> {

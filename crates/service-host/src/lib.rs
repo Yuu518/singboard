@@ -1,3 +1,4 @@
+pub mod control;
 pub mod ipc;
 pub mod params;
 pub mod telemetry;

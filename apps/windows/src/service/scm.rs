@@ -44,10 +44,6 @@ fn schtasks_exe() -> std::path::PathBuf {
     system_root().join(r"System32\schtasks.exe")
 }
 
-fn sc_exe() -> std::path::PathBuf {
-    system_root().join(r"System32\sc.exe")
-}
-
 fn to_wide_multi(strings: &[&str]) -> Vec<u16> {
     let mut result = Vec::new();
     for s in strings {
@@ -320,8 +316,44 @@ pub fn restart_service(service_name: &str) -> Result<(), String> {
     start_service(service_name)
 }
 
-pub fn update_service_bin_path(service_name: &str, bin_path: &str) -> Result<(), String> {
+unsafe fn apply_service_config(svc: ScHandle, bin_path: &str) -> Result<(), String> {
     let wide_bin = to_wide(bin_path);
+    let dependency_multi = to_wide_multi(&["Tcpip"]);
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            SERVICE_AUTO_START,
+            SERVICE_NO_CHANGE,
+            wide_bin.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            dependency_multi.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "ChangeServiceConfig failed: error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let mut delayed = SERVICE_DELAYED_AUTO_START_INFO {
+        fDelayedAutostart: 0,
+    };
+    let _ = unsafe {
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            &mut delayed as *mut _ as *mut _,
+        )
+    };
+    Ok(())
+}
+
+pub fn update_service_bin_path(service_name: &str, bin_path: &str) -> Result<(), String> {
     unsafe {
         let scm = open_scm(SC_MANAGER_CONNECT)?;
         let svc = match open_service_handle(scm, service_name, SERVICE_CHANGE_CONFIG) {
@@ -332,30 +364,12 @@ pub fn update_service_bin_path(service_name: &str, bin_path: &str) -> Result<(),
             }
         };
 
-        let ok = ChangeServiceConfigW(
-            svc,
-            SERVICE_NO_CHANGE,
-            SERVICE_NO_CHANGE,
-            SERVICE_NO_CHANGE,
-            wide_bin.as_ptr(),
-            ptr::null(),
-            ptr::null_mut(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-        );
+        let result = apply_service_config(svc, bin_path);
 
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
 
-        if ok == 0 {
-            return Err(format!(
-                "ChangeServiceConfig failed: error {}",
-                GetLastError()
-            ));
-        }
-        Ok(())
+        result
     }
 }
 
@@ -367,7 +381,7 @@ pub fn install_service(
     let wide_name = to_wide(service_name);
     let wide_display = to_wide(display_name);
     let wide_bin = to_wide(bin_path);
-    let dependency_multi = to_wide_multi(&["Tcpip", "NlaSvc"]);
+    let dependency_multi = to_wide_multi(&["Tcpip"]);
 
     unsafe {
         let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
@@ -378,7 +392,7 @@ pub fn install_service(
             wide_display.as_ptr(),
             SERVICE_ALL_ACCESS,
             SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_DEMAND_START,
+            SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
             wide_bin.as_ptr(),
             ptr::null(),
@@ -398,26 +412,9 @@ pub fn install_service(
                 let svc2 = OpenServiceW(scm2, wide_name2.as_ptr(), SERVICE_CHANGE_CONFIG);
                 let updated = if !svc2.is_null() {
                     // 服务已存在时同步更新其二进制路径，确保重装能切换到新的宿主程序
-                    let ok = ChangeServiceConfigW(
-                        svc2,
-                        SERVICE_NO_CHANGE,
-                        SERVICE_DEMAND_START,
-                        SERVICE_NO_CHANGE,
-                        wide_bin.as_ptr(),
-                        ptr::null(),
-                        ptr::null_mut(),
-                        ptr::null(),
-                        ptr::null(),
-                        ptr::null(),
-                        ptr::null(),
-                    );
-                    let error = GetLastError();
+                    let result = apply_service_config(svc2, bin_path);
                     CloseServiceHandle(svc2);
-                    if ok == 0 {
-                        Err(format!("ChangeServiceConfig failed: error {error}"))
-                    } else {
-                        Ok(())
-                    }
+                    result
                 } else {
                     Err(format!("OpenService failed: error {}", GetLastError()))
                 };
@@ -444,6 +441,15 @@ pub fn install_service(
             }
             return Err(format!("CreateService failed: error {}", err));
         }
+
+        let mut delayed = SERVICE_DELAYED_AUTO_START_INFO {
+            fDelayedAutostart: 0,
+        };
+        ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            &mut delayed as *mut _ as *mut _,
+        );
 
         let desc_text = to_wide("Proxy service managed by singboard");
         let mut desc = SERVICE_DESCRIPTIONW {
@@ -517,95 +523,6 @@ pub fn uninstall_service(service_name: &str) -> Result<(), String> {
         }
         Ok(())
     }
-}
-
-pub fn create_startup_task(
-    service_name: &str,
-    startup_delay_seconds: u32,
-    user_sid: &str,
-) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    let task_name = format!("singboard-autostart-{}", service_name);
-    let action_args = format!("start {}", super::elevation::quote_arg(service_name));
-    let delay = startup_delay_seconds.min(3600);
-    let delay_duration = format!("PT{}S", delay);
-    let sc_path = sc_exe().to_string_lossy().to_string();
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$OutputEncoding=[System.Text.Encoding]::UTF8;\
-         $u={user};\
-         $a=New-ScheduledTaskAction -Execute {sc_bin} -Argument {args};\
-         $t=New-ScheduledTaskTrigger -AtLogOn -User $u;\
-         $t.Delay={delay};\
-         $s=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit 0 -Compatibility Vista -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1);\
-         $s.Hidden=$true;\
-         $s.DisallowStartIfOnBatteries=$false;\
-         $s.StopIfGoingOnBatteries=$false;\
-         $p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount;\
-         Register-ScheduledTask -TaskName {name} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null;\
-         $created=Get-ScheduledTask -TaskName {name};\
-         $actual=[string]$created.Triggers[0].Delay;\
-         if ($actual -ne {delay}) {{ throw \"计划任务延迟保存不一致: expected {delay_text}, actual $actual\" }}",
-        sc_bin = ps_single_quoted(&sc_path),
-        args = ps_single_quoted(&action_args),
-        name = ps_single_quoted(&task_name),
-        delay = ps_single_quoted(&delay_duration),
-        delay_text = delay_duration,
-        user = ps_single_quoted(user_sid),
-    );
-
-    let output = std::process::Command::new(powershell_exe())
-        .args(["-NonInteractive", "-NoProfile", "-Command", &script])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("执行 PowerShell 失败: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("exit code {:?}", output.status.code())
-        };
-        return Err(format!("创建任务计划失败: {}", detail));
-    }
-    Ok(())
-}
-
-// Preserve the old trigger, delay, enabled state and principal when renaming.
-pub fn copy_startup_task(old_name: &str, new_name: &str) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt;
-    let old_task = format!("singboard-autostart-{old_name}");
-    let new_task = format!("singboard-autostart-{new_name}");
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$OutputEncoding=[System.Text.Encoding]::UTF8;\
-         $ErrorActionPreference='Stop';\
-         $task=Get-ScheduledTask -TaskName {old} -ErrorAction SilentlyContinue;\
-         if ($null -eq $task) {{ Write-Output 'absent'; exit 0 }};\
-         [xml]$xml=Export-ScheduledTask -TaskName {old};\
-         if (@($xml.Task.Actions.Exec).Count -ne 1 -or [IO.Path]::GetFileName([string]$xml.Task.Actions.Exec.Command) -ne 'sc.exe') {{ throw 'Unexpected service startup task action' }};\
-         $xml.Task.Actions.Exec.Arguments={args};\
-         Register-ScheduledTask -TaskName {new} -Xml $xml.OuterXml -Force | Out-Null;\
-         Write-Output 'copied'",
-        old = ps_single_quoted(&old_task),
-        new = ps_single_quoted(&new_task),
-        args = ps_single_quoted(&format!("start {}", super::elevation::quote_arg(new_name))),
-    );
-    let output = std::process::Command::new(powershell_exe())
-        .args(["-NonInteractive", "-NoProfile", "-Command", &script])
-        .creation_flags(0x08000000)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "迁移自启任务失败: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim() == "copied")
 }
 
 pub fn delete_startup_task(service_name: &str) -> Result<(), String> {

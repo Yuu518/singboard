@@ -173,11 +173,7 @@ async fn sync_service_config(path: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    crate::service::request(crate::service::admin::Operation::UseConfig {
-        service: status.name,
-        config: path.to_path_buf(),
-    })
-    .await
+    crate::service::use_config(path).await
 }
 
 fn resolve_local_input(raw: &str, working_dir: &str) -> Result<PathBuf, String> {

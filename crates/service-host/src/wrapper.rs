@@ -4,33 +4,50 @@ use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::oneshot;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
 
-use crate::params::{is_reparse_point, read_service_params, resolve_service_error_log_path};
+use crate::control::{
+    self, CONTROL_PROTOCOL_VERSION, ControlRequest, ControlResponse, CoreLifecycleState,
+    DaemonStatus,
+};
+use crate::ipc;
+use crate::params::{
+    AutostartConfig, DEFAULT_AUTOSTART_DELAY_SECONDS, MAX_AUTOSTART_DELAY_SECONDS,
+    is_reparse_point, read_autostart_config, read_panel_sid, read_service_params,
+    read_service_sources, resolve_service_error_log_path, resolve_service_retry_log_path,
+    take_skip_initial_autostart, write_autostart_config, write_service_config_paths,
+};
 
 static SERVICE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static NEXT_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
+const RETRY_LOG_MAX_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const GRACEFUL_STOP_SECONDS: u64 = 5;
-const STARTUP_ATTEMPT_TIMEOUTS: [u64; 3] = [15, 20, 25];
+const STARTUP_ATTEMPT_TIMEOUTS: [u64; 3] = [12, 18, 25];
 const STARTUP_RETRY_DELAY_SECONDS: u64 = 2;
 const STARTUP_SETTLE_MS: u64 = 250;
 const STARTUP_FALLBACK_ALIVE_MS: u64 = 1500;
 const CACHE_LOCK_WAIT_SECONDS: u64 = 2;
+const NETWORK_READY_MAX_WAIT_SECONDS: u64 = 30;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CONFIG_SECURITY: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00120080;;;BU)";
 
 struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
 
@@ -249,12 +266,12 @@ fn make_pending_status(checkpoint: u32, wait_hint_secs: u64) -> ServiceStatus {
     }
 }
 
-fn make_stopped_status() -> ServiceStatus {
+fn make_stopped_status(exit_code: u32) -> ServiceStatus {
     ServiceStatus {
         service_type: SERVICE_TYPE,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(1),
+        exit_code: ServiceExitCode::Win32(exit_code),
         checkpoint: 0,
         wait_hint: Duration::default(),
         process_id: None,
@@ -528,24 +545,18 @@ fn file_is_unlocked(path: &Path) -> bool {
 fn wait_for_file_unlocked(
     path: &Path,
     timeout: Duration,
-    rx: &mpsc::Receiver<()>,
-    mut on_tick: impl FnMut(),
+    is_cancelled: &impl Fn() -> bool,
 ) -> Result<bool, ()> {
     if file_is_unlocked(path) {
         return Ok(true);
     }
     let deadline = Instant::now() + timeout;
-    let mut last_tick = Instant::now();
     while Instant::now() < deadline {
-        if rx.try_recv().is_ok() {
+        if is_cancelled() {
             return Err(());
         }
         if file_is_unlocked(path) {
             return Ok(true);
-        }
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            on_tick();
-            last_tick = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -566,16 +577,14 @@ fn wait_for_core_ready(
     active_probes: &[ProbeTarget],
     fallback_alive: Duration,
     timeout: Duration,
-    rx: &mpsc::Receiver<()>,
-    mut on_tick: impl FnMut(),
+    is_cancelled: &impl Fn() -> bool,
 ) -> ReadyOutcome {
     let started_at = Instant::now();
     let deadline = started_at + timeout;
-    let mut last_tick = Instant::now();
     let mut ready_seen_at: Option<Instant> = None;
 
     loop {
-        if rx.try_recv().is_ok() {
+        if is_cancelled() {
             return ReadyOutcome::Stopped;
         }
         match child.child.try_wait() {
@@ -629,10 +638,6 @@ fn wait_for_core_ready(
             return ReadyOutcome::TimedOut(detail);
         }
 
-        if last_tick.elapsed() >= Duration::from_secs(1) {
-            on_tick();
-            last_tick = Instant::now();
-        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -650,7 +655,10 @@ fn terminate_core_immediately(mut child: CoreProcess) -> Result<(), String> {
 }
 
 enum StartResult {
-    Ready(CoreProcess),
+    Ready {
+        child: CoreProcess,
+        retry_warning: Option<String>,
+    },
     Stopped,
 }
 
@@ -659,20 +667,23 @@ fn start_core_with_retries(
     timeouts: &[Duration],
     retry_delay: Duration,
     fallback_alive: Duration,
-    rx: &mpsc::Receiver<()>,
+    is_cancelled: &impl Fn() -> bool,
     mut spawn_attempt: impl FnMut() -> Result<CoreProcess, String>,
-    mut on_tick: impl FnMut(u64),
+    mut on_retry: impl FnMut(usize, usize, &str),
 ) -> Result<StartResult, String> {
     let mut last_error: Option<String> = None;
+    let mut retry_warning: Option<String> = None;
+    let total = timeouts.len();
 
     for (index, &timeout) in timeouts.iter().enumerate() {
-        on_tick(timeout.as_secs().max(15));
+        if is_cancelled() {
+            return Ok(StartResult::Stopped);
+        }
         if let Some(cache_path) = probes.cache_db.as_deref() {
             if wait_for_file_unlocked(
                 cache_path,
                 Duration::from_secs(CACHE_LOCK_WAIT_SECONDS),
-                rx,
-                || on_tick(15),
+                is_cancelled,
             )
             .is_err()
             {
@@ -693,10 +704,14 @@ fn start_core_with_retries(
             &active_probes,
             fallback_alive,
             timeout,
-            rx,
-            || on_tick(15),
+            is_cancelled,
         ) {
-            ReadyOutcome::Ready => return Ok(StartResult::Ready(child)),
+            ReadyOutcome::Ready => {
+                return Ok(StartResult::Ready {
+                    child,
+                    retry_warning,
+                });
+            }
             ReadyOutcome::Stopped => {
                 let _ = terminate_core_immediately(child);
                 return Ok(StartResult::Stopped);
@@ -715,7 +730,9 @@ fn start_core_with_retries(
                     last_error = Some(stderr);
                 } else {
                     last_error = Some(match code {
-                        Some(code) => format!("sing-box 启动后立即退出 (退出码 {code})，未捕获到错误输出"),
+                        Some(code) => {
+                            format!("sing-box 启动后立即退出 (退出码 {code})，未捕获到错误输出")
+                        }
                         None => "sing-box 启动后立即退出，未捕获到错误输出".into(),
                     });
                 }
@@ -726,17 +743,22 @@ fn start_core_with_retries(
             }
         }
 
-        if index + 1 < timeouts.len() {
+        if let Some(detail) = last_error.as_deref() {
+            let attempt = index + 1;
+            on_retry(attempt, total, detail);
+            if index + 1 < total {
+                retry_warning = Some(format!(
+                    "第 {attempt}/{total} 次启动异常，已自动强杀重试: {}",
+                    detail.lines().next().unwrap_or(detail)
+                ));
+            }
+        }
+
+        if index + 1 < total {
             let retry_deadline = Instant::now() + retry_delay;
-            let mut last_tick = Instant::now();
-            on_tick(retry_delay.as_secs() + 15);
             while Instant::now() < retry_deadline {
-                if rx.try_recv().is_ok() {
+                if is_cancelled() {
                     return Ok(StartResult::Stopped);
-                }
-                if last_tick.elapsed() >= Duration::from_secs(1) {
-                    on_tick(15);
-                    last_tick = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -764,6 +786,206 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+fn read_regular_config_file(path: &Path) -> Result<Vec<u8>, String> {
+    if !path.is_absolute() || path.as_os_str().to_string_lossy().contains('\0') {
+        return Err("配置文件必须使用绝对路径".into());
+    }
+    if path_has_reparse_ancestor(path) || is_reparse_point(path) {
+        return Err("配置文件路径不能包含重解析点".into());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("无法访问配置文件: {e}"))?;
+    if !meta.is_file() || meta.file_attributes() & 0x0400 != 0 {
+        return Err("配置文件必须是常规文件".into());
+    }
+    if meta.len() > MAX_CONFIG_BYTES as u64 {
+        return Err("配置文件过大".into());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读取配置文件失败: {e}"))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err("配置文件过大".into());
+    }
+    let text = String::from_utf8(bytes.clone()).map_err(|_| "配置文件不是有效的 UTF-8 文本")?;
+    let stripped = strip_jsonc(&text);
+    serde_json::from_str::<serde_json::Value>(&stripped)
+        .map_err(|e| format!("配置文件 JSON 格式无效: {e}"))?;
+    Ok(bytes)
+}
+
+fn create_protected_config_file(dir: &Path, name: &str, bytes: &[u8], sddl: Option<&str>) -> Result<PathBuf, String> {
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::*;
+
+    let path = dir.join(name);
+    let wide = wide_path(&path);
+    let mut descriptor = std::ptr::null_mut();
+    let mut attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 0,
+    };
+    let attrs_ptr = if let Some(sddl) = sddl {
+        let wide_sddl = ipc::wide(sddl);
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(format!(
+                "构建受保护配置权限失败: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        attrs.lpSecurityDescriptor = descriptor;
+        &attrs as *const SECURITY_ATTRIBUTES
+    } else {
+        std::ptr::null()
+    };
+
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+            attrs_ptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if !descriptor.is_null() {
+        unsafe { LocalFree(descriptor) };
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "写入受保护配置副本失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { fs::File::from_raw_handle(handle) };
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("写入受保护配置副本失败: {e}"))?;
+    Ok(path)
+}
+
+fn unique_config_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "config-{}-{nanos}-{}.json",
+        std::process::id(),
+        NEXT_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn refresh_protected_config_in_place(
+    svc_name: &str,
+    bytes: &[u8],
+    new_source: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let (_, current_config_str, _) = read_service_params(svc_name)?;
+    let current_config = PathBuf::from(&current_config_str);
+    let runtime_dir = current_config
+        .parent()
+        .ok_or("服务运行配置目录无效")?;
+    if !runtime_dir.is_dir() || path_has_reparse_ancestor(runtime_dir) || is_reparse_point(runtime_dir) {
+        return Err("服务运行配置目录不安全或不存在".into());
+    }
+    let name = unique_config_name();
+    let next_config = create_protected_config_file(runtime_dir, &name, bytes, Some(CONFIG_SECURITY))?;
+    let source_str = new_source.map(|p| p.to_string_lossy().to_string());
+    if let Err(err) = write_service_config_paths(
+        svc_name,
+        &next_config.to_string_lossy(),
+        source_str.as_deref(),
+    ) {
+        let _ = fs::remove_file(&next_config);
+        return Err(err);
+    }
+    if current_config != next_config && current_config.parent() == Some(runtime_dir) {
+        let _ = fs::remove_file(&current_config);
+    }
+    Ok(next_config)
+}
+
+fn has_physical_default_route() -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfEntry2, GetIpForwardTable2, IF_TYPE_PROP_VIRTUAL,
+        IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_UNSPEC, &mut table) != 0 || table.is_null() {
+            return false;
+        }
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        let mut ready = false;
+        for row in rows {
+            if row.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            let mut if_row: MIB_IF_ROW2 = std::mem::zeroed();
+            if_row.InterfaceLuid = row.InterfaceLuid;
+            if GetIfEntry2(&mut if_row) != 0 {
+                continue;
+            }
+            if if_row.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            if if_row.Type == IF_TYPE_PROP_VIRTUAL || if_row.Type == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            ready = true;
+            break;
+        }
+        FreeMibTable(table as *const _);
+        ready
+    }
+}
+
+fn wait_for_network_ready(max_wait: Duration, is_cancelled: &impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if is_cancelled() {
+            return false;
+        }
+        if has_physical_default_route() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn sleep_cancelable(duration: Duration, is_cancelled: &impl Fn() -> bool) -> bool {
+    if duration.is_zero() {
+        return !is_cancelled();
+    }
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if is_cancelled() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    !is_cancelled()
+}
+
 fn remove_error_log(svc_name: &str) {
     let log_path = resolve_service_error_log_path(svc_name);
     if path_has_reparse_ancestor(&log_path) || is_reparse_point(&log_path) {
@@ -772,22 +994,21 @@ fn remove_error_log(svc_name: &str) {
     let _ = fs::remove_file(&log_path);
 }
 
-fn save_error_log(svc_name: &str, message: &str) {
+fn write_log_file_bounded(log_path: &Path, message: &str, append: bool) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::*;
 
-    let log_path = resolve_service_error_log_path(svc_name);
     let Some(parent) = log_path.parent() else {
         return;
     };
-    if path_has_reparse_ancestor(parent) || is_reparse_point(&log_path) {
+    if path_has_reparse_ancestor(parent) || is_reparse_point(log_path) {
         return;
     }
-    let wide = wide_path(&log_path);
+    let wide = wide_path(log_path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_GENERIC_WRITE,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             FILE_SHARE_READ,
             std::ptr::null(),
             OPEN_ALWAYS,
@@ -808,12 +1029,43 @@ fn save_error_log(svc_name: &str, message: &str) {
             std::mem::size_of_val(&info) as u32,
         )
     };
-    if ok == 0 || info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+    if ok == 0
+        || info.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
         return;
     }
     let mut file = fs::File::from(handle);
-    let _ = file.set_len(0);
-    let _ = file.write_all(message.as_bytes());
+    if append {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut existing = Vec::new();
+        let _ = file.read_to_end(&mut existing);
+        existing.extend_from_slice(message.as_bytes());
+        if existing.len() > RETRY_LOG_MAX_BYTES {
+            let cut = existing.len() - RETRY_LOG_MAX_BYTES;
+            existing.drain(..cut);
+        }
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.set_len(0);
+        let _ = file.write_all(&existing);
+    } else {
+        let _ = file.set_len(0);
+        let _ = file.write_all(message.as_bytes());
+    }
+}
+
+fn save_error_log(svc_name: &str, message: &str) {
+    let log_path = resolve_service_error_log_path(svc_name);
+    write_log_file_bounded(&log_path, message, false);
+}
+
+fn append_retry_log(svc_name: &str, attempt: usize, total: usize, detail: &str) {
+    let log_path = resolve_service_retry_log_path(svc_name);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let entry = format!("[{ts}] attempt {attempt}/{total}: {detail}\n");
+    write_log_file_bounded(&log_path, &entry, true);
 }
 
 fn send_ctrl_break(pid: u32) -> bool {
@@ -860,16 +1112,694 @@ fn stop_core_gracefully(
         }
     }
     drop(child.job);
-    child.child.wait().map(|_| ()).map_err(|e| format!("等待 sing-box 核心退出失败: {e}"))
+    child
+        .child
+        .wait()
+        .map(|_| ())
+        .map_err(|e| format!("等待 sing-box 核心退出失败: {e}"))
+}
+
+struct SharedDaemonState {
+    core_state: CoreLifecycleState,
+    core_pid: Option<u32>,
+    started_at: Option<Instant>,
+    last_error: Option<String>,
+    last_startup_warning: Option<String>,
+    autostart_enabled: bool,
+    autostart_delay_seconds: u32,
+}
+
+impl SharedDaemonState {
+    fn snapshot(&self) -> DaemonStatus {
+        DaemonStatus {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            helper_version: crate::HELPER_VERSION.to_string(),
+            daemon_pid: std::process::id(),
+            core_state: self.core_state,
+            core_pid: self.core_pid,
+            uptime_seconds: self.started_at.map(|t| t.elapsed().as_secs()),
+            last_error: self.last_error.clone(),
+            last_startup_warning: self.last_startup_warning.clone(),
+            autostart_enabled: self.autostart_enabled,
+            autostart_delay_seconds: self.autostart_delay_seconds,
+        }
+    }
+}
+
+enum SupervisorCommand {
+    BootAutostart,
+    StartCore {
+        refreshed_config: Option<Vec<u8>>,
+        reply: oneshot::Sender<Result<DaemonStatus, String>>,
+    },
+    StopCore {
+        reply: oneshot::Sender<Result<DaemonStatus, String>>,
+    },
+    RestartCore {
+        refreshed_config: Option<Vec<u8>>,
+        reply: oneshot::Sender<Result<DaemonStatus, String>>,
+    },
+    UseConfig {
+        source_path: PathBuf,
+        config_bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<DaemonStatus, String>>,
+    },
+    SetAutostart {
+        enabled: bool,
+        delay_seconds: u32,
+        reply: oneshot::Sender<Result<DaemonStatus, String>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+#[derive(Clone)]
+struct SupervisorHandle {
+    tx: mpsc::Sender<SupervisorCommand>,
+    state: Arc<Mutex<SharedDaemonState>>,
+    cancel_op: Arc<AtomicBool>,
+    cancel_autostart: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+}
+
+impl SupervisorHandle {
+    fn status(&self) -> DaemonStatus {
+        self.state.lock().unwrap().snapshot()
+    }
+
+    fn request_stop_interrupt(&self) {
+        self.cancel_autostart.store(true, Ordering::SeqCst);
+        self.cancel_op.store(true, Ordering::SeqCst);
+    }
+
+    fn request_autostart_cancel(&self) {
+        self.cancel_autostart.store(true, Ordering::SeqCst);
+    }
+
+    fn request_shutdown(&self) -> Option<oneshot::Receiver<()>> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_autostart.store(true, Ordering::SeqCst);
+        self.cancel_op.store(true, Ordering::SeqCst);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(SupervisorCommand::Shutdown { reply: reply_tx })
+            .ok()
+            .map(|_| reply_rx)
+    }
+}
+
+trait SupervisorBackend: Send + 'static {
+    fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String>;
+    fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String>;
+    fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>>;
+    fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String>;
+    fn clear_error_log(&mut self);
+    fn write_error_log(&mut self, message: &str);
+    fn write_retry_log(&self, attempt: usize, total: usize, detail: &str);
+    fn spawn_core(
+        &self,
+        singbox_path: &str,
+        config_path: &str,
+        work_dir: &Path,
+    ) -> Result<CoreProcess, String>;
+    fn wait_network_ready(&mut self, is_cancelled: &dyn Fn() -> bool) -> bool;
+    fn startup_timeouts(&self) -> Vec<Duration>;
+    fn retry_delay(&self) -> Duration;
+    fn fallback_alive(&self) -> Duration;
+}
+
+struct WindowsServiceBackend {
+    svc_name: String,
+}
+
+impl SupervisorBackend for WindowsServiceBackend {
+    fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String> {
+        let (singbox_path, config_path, working_dir) = read_service_params(&self.svc_name)?;
+        let work_dir = resolve_work_dir(&singbox_path, &config_path, &working_dir)?;
+        let probes = load_startup_probes(&config_path, &work_dir);
+        Ok((singbox_path, config_path, work_dir, probes))
+    }
+
+    fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String> {
+        refresh_protected_config_in_place(&self.svc_name, bytes, new_source).map(|_| ())
+    }
+
+    fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>> {
+        let (_, source_config) = read_service_sources(&self.svc_name).ok()?;
+        let path = PathBuf::from(source_config);
+        read_regular_config_file(&path).ok()
+    }
+
+    fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String> {
+        write_autostart_config(&self.svc_name, enabled, delay_seconds)
+    }
+
+    fn clear_error_log(&mut self) {
+        remove_error_log(&self.svc_name);
+    }
+
+    fn write_error_log(&mut self, message: &str) {
+        save_error_log(&self.svc_name, message);
+    }
+
+    fn write_retry_log(&self, attempt: usize, total: usize, detail: &str) {
+        append_retry_log(&self.svc_name, attempt, total, detail);
+    }
+
+    fn spawn_core(
+        &self,
+        singbox_path: &str,
+        config_path: &str,
+        work_dir: &Path,
+    ) -> Result<CoreProcess, String> {
+        spawn_singbox(singbox_path, config_path, work_dir)
+    }
+
+    fn wait_network_ready(&mut self, is_cancelled: &dyn Fn() -> bool) -> bool {
+        wait_for_network_ready(
+            Duration::from_secs(NETWORK_READY_MAX_WAIT_SECONDS),
+            &is_cancelled,
+        )
+    }
+
+    fn startup_timeouts(&self) -> Vec<Duration> {
+        STARTUP_ATTEMPT_TIMEOUTS
+            .iter()
+            .map(|&secs| Duration::from_secs(secs))
+            .collect()
+    }
+
+    fn retry_delay(&self) -> Duration {
+        Duration::from_secs(STARTUP_RETRY_DELAY_SECONDS)
+    }
+
+    fn fallback_alive(&self) -> Duration {
+        Duration::from_millis(STARTUP_FALLBACK_ALIVE_MS)
+    }
+}
+
+fn spawn_supervisor(
+    initial_autostart: AutostartConfig,
+    backend: Box<dyn SupervisorBackend>,
+) -> (SupervisorHandle, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(Mutex::new(SharedDaemonState {
+        core_state: CoreLifecycleState::Stopped,
+        core_pid: None,
+        started_at: None,
+        last_error: None,
+        last_startup_warning: None,
+        autostart_enabled: initial_autostart.enabled,
+        autostart_delay_seconds: initial_autostart.delay_seconds,
+    }));
+    let cancel_op = Arc::new(AtomicBool::new(false));
+    let cancel_autostart = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let handle = SupervisorHandle {
+        tx,
+        state: state.clone(),
+        cancel_op: cancel_op.clone(),
+        cancel_autostart: cancel_autostart.clone(),
+        shutting_down: shutting_down.clone(),
+    };
+
+    let thread = std::thread::Builder::new()
+        .name("singboard-supervisor".into())
+        .spawn(move || {
+            run_supervisor_loop(rx, state, cancel_op, cancel_autostart, shutting_down, backend);
+        })
+        .expect("spawn singboard-supervisor thread");
+
+    (handle, thread)
+}
+
+fn run_supervisor_loop(
+    rx: mpsc::Receiver<SupervisorCommand>,
+    state: Arc<Mutex<SharedDaemonState>>,
+    cancel_op: Arc<AtomicBool>,
+    cancel_autostart: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    mut backend: Box<dyn SupervisorBackend>,
+) {
+    let mut child: Option<CoreProcess> = None;
+
+    let set_stopped = |state: &Arc<Mutex<SharedDaemonState>>, error: Option<String>| {
+        let mut guard = state.lock().unwrap();
+        guard.core_state = if error.is_some() {
+            CoreLifecycleState::Failed
+        } else {
+            CoreLifecycleState::Stopped
+        };
+        guard.core_pid = None;
+        guard.started_at = None;
+        guard.last_error = error;
+    };
+
+    let stop_running = |child: &mut Option<CoreProcess>,
+                        state: &Arc<Mutex<SharedDaemonState>>|
+     -> Result<(), String> {
+        let Some(process) = child.take() else {
+            return Ok(());
+        };
+        {
+            let mut guard = state.lock().unwrap();
+            guard.core_state = CoreLifecycleState::Stopping;
+        }
+        let result = stop_core_gracefully(process, |_| {});
+        {
+            let mut guard = state.lock().unwrap();
+            guard.core_pid = None;
+            guard.started_at = None;
+            if let Err(err) = &result {
+                guard.core_state = CoreLifecycleState::Failed;
+                guard.last_error = Some(err.clone());
+            } else {
+                guard.core_state = CoreLifecycleState::Stopped;
+                guard.last_error = None;
+            }
+        }
+        result
+    };
+
+    let start_now = |child: &mut Option<CoreProcess>,
+                     state: &Arc<Mutex<SharedDaemonState>>,
+                     backend: &mut Box<dyn SupervisorBackend>,
+                     refreshed_config: Option<Vec<u8>>,
+                     new_source: Option<&Path>,
+                     cancel_op: &Arc<AtomicBool>,
+                     shutting_down: &Arc<AtomicBool>|
+     -> Result<DaemonStatus, String> {
+        cancel_op.store(false, Ordering::SeqCst);
+        if let Some(bytes) = refreshed_config {
+            backend.refresh_config(&bytes, new_source)?;
+        }
+        if child.is_some() {
+            return Ok(state.lock().unwrap().snapshot());
+        }
+        backend.clear_error_log();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.core_state = CoreLifecycleState::Starting;
+            guard.core_pid = None;
+            guard.started_at = None;
+            guard.last_error = None;
+            guard.last_startup_warning = None;
+        }
+        let (singbox_path, config_path, work_dir, probes) = match backend.load_launch_spec() {
+            Ok(spec) => spec,
+            Err(err) => {
+                backend.write_error_log(&err);
+                set_stopped(state, Some(err.clone()));
+                return Err(err);
+            }
+        };
+        let timeouts = backend.startup_timeouts();
+        let retry_delay = backend.retry_delay();
+        let fallback_alive = backend.fallback_alive();
+        let is_cancelled =
+            || cancel_op.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst);
+        let outcome = start_core_with_retries(
+            &probes,
+            &timeouts,
+            retry_delay,
+            fallback_alive,
+            &is_cancelled,
+            || backend.spawn_core(&singbox_path, &config_path, &work_dir),
+            |attempt, total, detail| {
+                backend.write_retry_log(attempt, total, detail);
+            },
+        );
+        match outcome {
+            Ok(StartResult::Ready {
+                child: running,
+                retry_warning,
+            }) => {
+                let pid = running.child.id();
+                *child = Some(running);
+                let mut guard = state.lock().unwrap();
+                guard.core_state = CoreLifecycleState::Running;
+                guard.core_pid = Some(pid);
+                guard.started_at = Some(Instant::now());
+                guard.last_error = None;
+                guard.last_startup_warning = retry_warning;
+                Ok(guard.snapshot())
+            }
+            Ok(StartResult::Stopped) => {
+                set_stopped(state, None);
+                Ok(state.lock().unwrap().snapshot())
+            }
+            Err(err) => {
+                backend.write_error_log(&err);
+                set_stopped(state, Some(err.clone()));
+                Err(err)
+            }
+        }
+    };
+
+    loop {
+        let cmd = if child.is_some() {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(running) = child.as_mut() {
+                        match running.child.try_wait() {
+                            Ok(Some(status)) => {
+                                let finished = child.take().unwrap();
+                                let detail = read_stderr_output(&finished).unwrap_or_else(|| {
+                                    format!("sing-box 异常退出 ({status})，未捕获到错误输出")
+                                });
+                                backend.write_error_log(&detail);
+                                set_stopped(&state, Some(detail));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let _ = child.take().map(terminate_core_immediately);
+                                let detail = format!("检查 sing-box 进程状态失败: {error}");
+                                backend.write_error_log(&detail);
+                                set_stopped(&state, Some(detail));
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
+        };
+
+        let Some(cmd) = cmd else {
+            continue;
+        };
+
+        match cmd {
+            SupervisorCommand::BootAutostart => {
+                if child.is_some()
+                    || cancel_autostart.load(Ordering::SeqCst)
+                    || shutting_down.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let (enabled, delay_secs) = {
+                    let guard = state.lock().unwrap();
+                    (guard.autostart_enabled, guard.autostart_delay_seconds)
+                };
+                if !enabled {
+                    continue;
+                }
+                let wait_cancelled = || {
+                    cancel_autostart.load(Ordering::SeqCst)
+                        || cancel_op.load(Ordering::SeqCst)
+                        || shutting_down.load(Ordering::SeqCst)
+                };
+                if !backend.wait_network_ready(&wait_cancelled) {
+                    continue;
+                }
+                if !sleep_cancelable(Duration::from_secs(u64::from(delay_secs)), &wait_cancelled) {
+                    continue;
+                }
+                if wait_cancelled() || child.is_some() {
+                    continue;
+                }
+                if let Some(boot_config) = backend.try_read_boot_source_config() {
+                    let _ = backend.refresh_config(&boot_config, None);
+                }
+                let _ = start_now(
+                    &mut child,
+                    &state,
+                    &mut backend,
+                    None,
+                    None,
+                    &cancel_op,
+                    &shutting_down,
+                );
+            }
+            SupervisorCommand::StartCore {
+                refreshed_config,
+                reply,
+            } => {
+                if child.is_some() {
+                    let _ = reply.send(Ok(state.lock().unwrap().snapshot()));
+                    continue;
+                }
+                let res = start_now(
+                    &mut child,
+                    &state,
+                    &mut backend,
+                    refreshed_config,
+                    None,
+                    &cancel_op,
+                    &shutting_down,
+                );
+                let _ = reply.send(res);
+            }
+            SupervisorCommand::StopCore { reply } => {
+                cancel_op.store(false, Ordering::SeqCst);
+                let res = stop_running(&mut child, &state).map(|_| {
+                    let mut guard = state.lock().unwrap();
+                    if guard.core_state == CoreLifecycleState::Failed {
+                        guard.core_state = CoreLifecycleState::Stopped;
+                        guard.last_error = None;
+                    }
+                    guard.snapshot()
+                });
+                let _ = reply.send(res);
+            }
+            SupervisorCommand::RestartCore {
+                refreshed_config,
+                reply,
+            } => {
+                if let Err(err) = stop_running(&mut child, &state) {
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+                let res = start_now(
+                    &mut child,
+                    &state,
+                    &mut backend,
+                    refreshed_config,
+                    None,
+                    &cancel_op,
+                    &shutting_down,
+                );
+                let _ = reply.send(res);
+            }
+            SupervisorCommand::UseConfig {
+                source_path,
+                config_bytes,
+                reply,
+            } => {
+                let was_running = child.is_some();
+                if was_running {
+                    if let Err(err) = stop_running(&mut child, &state) {
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                    let res = start_now(
+                        &mut child,
+                        &state,
+                        &mut backend,
+                        Some(config_bytes),
+                        Some(&source_path),
+                        &cancel_op,
+                        &shutting_down,
+                    );
+                    let _ = reply.send(res);
+                } else {
+                    let res = backend
+                        .refresh_config(&config_bytes, Some(&source_path))
+                        .map(|_| state.lock().unwrap().snapshot());
+                    let _ = reply.send(res);
+                }
+            }
+            SupervisorCommand::SetAutostart {
+                enabled,
+                delay_seconds,
+                reply,
+            } => {
+                let delay = delay_seconds.min(MAX_AUTOSTART_DELAY_SECONDS);
+                let res = backend.persist_autostart(enabled, delay).map(|_| {
+                    let mut guard = state.lock().unwrap();
+                    guard.autostart_enabled = enabled;
+                    guard.autostart_delay_seconds = delay;
+                    guard.snapshot()
+                });
+                let _ = reply.send(res);
+            }
+            SupervisorCommand::Shutdown { reply } => {
+                let _ = stop_running(&mut child, &state);
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
+}
+
+fn read_source_config_as_client(
+    pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
+    svc_name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let Ok((_, source_config)) = read_service_sources(svc_name) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&source_config);
+    if !path.exists() {
+        return Ok(None);
+    }
+    ipc::impersonate_pipe_client(pipe, || read_regular_config_file(&path)).map(Some)
+}
+
+fn make_control_handler(
+    svc_name: String,
+    supervisor: SupervisorHandle,
+) -> control::AsyncRequestHandler {
+    Arc::new(move |pipe, req| {
+        let supervisor = supervisor.clone();
+        match req {
+            ControlRequest::GetStatus => {
+                let status = supervisor.status();
+                Box::pin(async move { ControlResponse::Ok(status) })
+            }
+            ControlRequest::StartCore => {
+                supervisor.request_autostart_cancel();
+                let refreshed = match read_source_config_as_client(pipe, &svc_name) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if supervisor
+                    .tx
+                    .send(SupervisorCommand::StartCore {
+                        refreshed_config: refreshed,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Box::pin(async { ControlResponse::Err("守护服务正在关闭".into()) });
+                }
+                Box::pin(async move {
+                    match reply_rx.await {
+                        Ok(Ok(status)) => ControlResponse::Ok(status),
+                        Ok(Err(err)) => ControlResponse::Err(err),
+                        Err(_) => ControlResponse::Err("守护服务通道已关闭".into()),
+                    }
+                })
+            }
+            ControlRequest::StopCore => {
+                supervisor.request_stop_interrupt();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if supervisor
+                    .tx
+                    .send(SupervisorCommand::StopCore { reply: reply_tx })
+                    .is_err()
+                {
+                    return Box::pin(async { ControlResponse::Err("守护服务正在关闭".into()) });
+                }
+                Box::pin(async move {
+                    match reply_rx.await {
+                        Ok(Ok(status)) => ControlResponse::Ok(status),
+                        Ok(Err(err)) => ControlResponse::Err(err),
+                        Err(_) => ControlResponse::Err("守护服务通道已关闭".into()),
+                    }
+                })
+            }
+            ControlRequest::RestartCore => {
+                supervisor.request_stop_interrupt();
+                let refreshed = match read_source_config_as_client(pipe, &svc_name) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if supervisor
+                    .tx
+                    .send(SupervisorCommand::RestartCore {
+                        refreshed_config: refreshed,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Box::pin(async { ControlResponse::Err("守护服务正在关闭".into()) });
+                }
+                Box::pin(async move {
+                    match reply_rx.await {
+                        Ok(Ok(status)) => ControlResponse::Ok(status),
+                        Ok(Err(err)) => ControlResponse::Err(err),
+                        Err(_) => ControlResponse::Err("守护服务通道已关闭".into()),
+                    }
+                })
+            }
+            ControlRequest::UseConfig { path } => {
+                let source_path = PathBuf::from(&path);
+                let config_bytes = match ipc::impersonate_pipe_client(pipe, || {
+                    read_regular_config_file(&source_path)
+                }) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                };
+                supervisor.request_stop_interrupt();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if supervisor
+                    .tx
+                    .send(SupervisorCommand::UseConfig {
+                        source_path,
+                        config_bytes,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Box::pin(async { ControlResponse::Err("守护服务正在关闭".into()) });
+                }
+                Box::pin(async move {
+                    match reply_rx.await {
+                        Ok(Ok(status)) => ControlResponse::Ok(status),
+                        Ok(Err(err)) => ControlResponse::Err(err),
+                        Err(_) => ControlResponse::Err("守护服务通道已关闭".into()),
+                    }
+                })
+            }
+            ControlRequest::SetAutostart {
+                enabled,
+                delay_seconds,
+            } => {
+                if !enabled {
+                    supervisor.request_autostart_cancel();
+                }
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if supervisor
+                    .tx
+                    .send(SupervisorCommand::SetAutostart {
+                        enabled,
+                        delay_seconds,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return Box::pin(async { ControlResponse::Err("守护服务正在关闭".into()) });
+                }
+                Box::pin(async move {
+                    match reply_rx.await {
+                        Ok(Ok(status)) => ControlResponse::Ok(status),
+                        Ok(Err(err)) => ControlResponse::Err(err),
+                        Err(_) => ControlResponse::Err("守护服务通道已关闭".into()),
+                    }
+                })
+            }
+        }
+    })
 }
 
 fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let svc_name = get_service_name();
 
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = tx.send(());
+                let _ = stop_tx.send(());
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -877,7 +1807,6 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         }
     };
 
-    let svc_name = get_service_name();
     let status_handle = service_control_handler::register(svc_name, event_handler)
         .map_err(|e| format!("Failed to register service control handler: {:?}", e))?;
 
@@ -885,70 +1814,40 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         .set_service_status(make_pending_status(1, 15))
         .map_err(|e| format!("Failed to set status: {:?}", e))?;
 
-    let (singbox_path, config_path, working_dir) = match read_service_params(svc_name) {
-        Ok(v) => v,
+    let panel_sid = match read_panel_sid(svc_name) {
+        Ok(sid) => sid,
         Err(e) => {
-            save_error_log(svc_name, &e);
-            status_handle.set_service_status(make_stopped_status()).ok();
+            save_error_log(svc_name, &format!("读取面板用户 SID 失败: {e}"));
+            status_handle.set_service_status(make_stopped_status(1)).ok();
             return Err(e);
         }
     };
-    // 启动前清除旧的错误日志
-    remove_error_log(svc_name);
 
-    let work_dir = match resolve_work_dir(&singbox_path, &config_path, &working_dir) {
-        Ok(dir) => dir,
-        Err(e) => {
-            save_error_log(svc_name, &e);
-            status_handle.set_service_status(make_stopped_status()).ok();
-            return Err(e);
-        }
-    };
-    let probes = load_startup_probes(&config_path, &work_dir);
-    let timeouts: Vec<Duration> = STARTUP_ATTEMPT_TIMEOUTS
-        .iter()
-        .map(|&secs| Duration::from_secs(secs))
-        .collect();
-    let mut checkpoint = 1u32;
-    let mut child = match start_core_with_retries(
-        &probes,
-        &timeouts,
-        Duration::from_secs(STARTUP_RETRY_DELAY_SECONDS),
-        Duration::from_millis(STARTUP_FALLBACK_ALIVE_MS),
-        &rx,
-        || spawn_singbox(&singbox_path, &config_path, &work_dir),
-        |wait_hint_secs| {
-            checkpoint = checkpoint.saturating_add(1);
-            let _ = status_handle.set_service_status(make_pending_status(checkpoint, wait_hint_secs));
-        },
-    ) {
-        Ok(StartResult::Ready(child)) => child,
-        Ok(StartResult::Stopped) => {
-            status_handle
-                .set_service_status(ServiceStatus {
-                    service_type: SERVICE_TYPE,
-                    current_state: ServiceState::Stopped,
-                    controls_accepted: ServiceControlAccept::empty(),
-                    exit_code: ServiceExitCode::Win32(0),
-                    checkpoint: 0,
-                    wait_hint: Duration::default(),
-                    process_id: None,
-                })
-                .ok();
-            return Ok(());
-        }
-        Err(error) => {
-            save_error_log(svc_name, &error);
-            status_handle.set_service_status(make_stopped_status()).ok();
-            return Err(error);
+    let autostart = read_autostart_config(svc_name).unwrap_or(AutostartConfig {
+        enabled: true,
+        delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
+    });
+    let skip_initial = take_skip_initial_autostart(svc_name);
+
+    let backend = Box::new(WindowsServiceBackend {
+        svc_name: svc_name.to_string(),
+    });
+    let (supervisor, supervisor_thread) = spawn_supervisor(autostart, backend);
+    let control_handler = make_control_handler(svc_name.to_string(), supervisor.clone());
+    let control_server = match control::Server::start(svc_name, &panel_sid, control_handler) {
+        Ok(server) => server,
+        Err(err) => {
+            let msg = format!("启动守护控制管道失败: {err}");
+            save_error_log(svc_name, &msg);
+            if let Some(rx) = supervisor.request_shutdown() {
+                let _ = rx.blocking_recv();
+            }
+            let _ = supervisor_thread.join();
+            status_handle.set_service_status(make_stopped_status(1)).ok();
+            return Err(msg);
         }
     };
 
-    // A telemetry failure must not prevent an otherwise healthy proxy from running.
-    let telemetry = crate::params::read_panel_sid(svc_name)
-        .and_then(|sid| crate::telemetry::Server::start(svc_name, &sid).map_err(|e| e.to_string()));
-
-    // 进程存活，设置为 Running
     status_handle
         .set_service_status(ServiceStatus {
             service_type: SERVICE_TYPE,
@@ -961,38 +1860,11 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         })
         .map_err(|e| format!("Failed to set status: {:?}", e))?;
 
-    let mut crashed = false;
-    loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(()) => {
-                // 收到停止信号
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                match child.child.try_wait() {
-                    Ok(Some(status)) => {
-                        // 核心进程退出，收集错误信息，不再重试
-                        crashed = true;
-                        if let Some(stderr_output) = read_stderr_output(&child) {
-                            save_error_log(svc_name, &stderr_output);
-                        } else {
-                            save_error_log(svc_name, &format!("sing-box 异常退出 ({status})，未捕获到错误输出"));
-                        }
-                        break;
-                    }
-                    Ok(None) => {
-                        // 核心正常运行
-                    }
-                    Err(error) => {
-                        save_error_log(svc_name, &format!("检查 sing-box 进程状态失败: {error}"));
-                        crashed = true;
-                        break;
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
+    if !skip_initial && autostart.enabled {
+        let _ = supervisor.tx.send(SupervisorCommand::BootAutostart);
     }
+
+    let _ = stop_rx.recv();
 
     let report_stop = |checkpoint| {
         let _ = status_handle.set_service_status(ServiceStatus {
@@ -1006,26 +1878,24 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         });
     };
     report_stop(1);
-    let stopped = stop_core_gracefully(child, report_stop);
-    drop(telemetry);
-    if let Err(error) = stopped {
-        save_error_log(svc_name, &error);
-        status_handle.set_service_status(make_stopped_status()).ok();
-        return Err(error);
+    drop(control_server);
+    if let Some(mut shutdown_rx) = supervisor.request_shutdown() {
+        let mut checkpoint = 1u32;
+        let deadline = Instant::now() + Duration::from_secs(GRACEFUL_STOP_SECONDS + 5);
+        while Instant::now() < deadline {
+            if shutdown_rx.try_recv().is_ok() {
+                break;
+            }
+            checkpoint += 1;
+            report_stop(checkpoint);
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
+    let _ = supervisor_thread.join();
 
     status_handle
-        .set_service_status(ServiceStatus {
-            service_type: SERVICE_TYPE,
-            current_state: ServiceState::Stopped,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code: ServiceExitCode::Win32(if crashed { 1 } else { 0 }),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })
+        .set_service_status(make_stopped_status(0))
         .ok();
-
     Ok(())
 }
 
@@ -1084,6 +1954,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::windows::process::CommandExt;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     #[test]
@@ -1144,15 +2015,24 @@ mod tests {
         }
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "wrapper::tests::stop_waits_for_the_old_process_to_exit"])
+            .args([
+                "--exact",
+                "wrapper::tests::stop_waits_for_the_old_process_to_exit",
+            ])
             .env("SINGBOARD_TEST_WAIT_FOR_STOP", "1")
             .stdout(Stdio::null())
             .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         let core = CoreProcess::spawn(&mut command).unwrap();
         let handle = core.child.as_handle().try_clone_to_owned().unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            WAIT_TIMEOUT
+        );
         stop_core_gracefully(core, |_| {}).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            WAIT_OBJECT_0
+        );
     }
 
     #[test]
@@ -1209,7 +2089,6 @@ mod tests {
     #[test]
     fn hung_startup_kills_wedged_process_and_recovers_on_retry() {
         use std::os::windows::io::AsHandle;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -1235,8 +2114,8 @@ mod tests {
             cache_db: None,
         };
 
-        let (_tx, rx) = mpsc::channel();
         let attempts = AtomicUsize::new(0);
+        let retries = AtomicUsize::new(0);
         let mut first_handle: Option<OwnedHandle> = None;
         let mut live_listeners: Vec<std::net::TcpListener> = Vec::new();
 
@@ -1245,12 +2124,16 @@ mod tests {
             &[Duration::from_millis(600), Duration::from_secs(3)],
             Duration::from_millis(100),
             Duration::from_millis(200),
-            &rx,
+            &|| false,
             || {
                 let n = attempts.fetch_add(1, Ordering::SeqCst);
                 let mut command = Command::new(std::env::current_exe().unwrap());
                 command
-                    .args(["--exact", "wrapper::tests::hung_startup_fixture", "--nocapture"])
+                    .args([
+                        "--exact",
+                        "wrapper::tests::hung_startup_fixture",
+                        "--nocapture",
+                    ])
                     .env("SINGBOARD_HUNG_STARTUP_FIXTURE", "1")
                     .stdout(Stdio::null())
                     .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
@@ -1263,19 +2146,28 @@ mod tests {
                 }
                 Ok(core)
             },
-            |_| {},
+            |attempt, total, _| {
+                assert_eq!(attempt, 1);
+                assert_eq!(total, 2);
+                retries.fetch_add(1, Ordering::SeqCst);
+            },
         )
         .unwrap();
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(retries.load(Ordering::SeqCst), 1);
         let first = first_handle.expect("first attempt handle captured");
         assert_eq!(
             unsafe { WaitForSingleObject(first.as_raw_handle(), 0) },
             WAIT_OBJECT_0
         );
         match result {
-            StartResult::Ready(core) => {
-                terminate_core_immediately(core).unwrap();
+            StartResult::Ready {
+                child,
+                retry_warning,
+            } => {
+                assert!(retry_warning.is_some());
+                terminate_core_immediately(child).unwrap();
             }
             StartResult::Stopped => panic!("expected Ready after retry"),
         }
@@ -1283,8 +2175,6 @@ mod tests {
 
     #[test]
     fn fatal_config_error_fails_without_retrying() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         if std::env::var("SINGBOARD_FATAL_STARTUP_FIXTURE").as_deref() == Ok("1") {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "FATAL[0000] decode config: invalid json");
@@ -1292,14 +2182,13 @@ mod tests {
             std::process::exit(1);
         }
 
-        let (_tx, rx) = mpsc::channel();
         let attempts = AtomicUsize::new(0);
         let err = match start_core_with_retries(
             &StartupProbes::default(),
             &[Duration::from_secs(2), Duration::from_secs(2)],
             Duration::from_millis(100),
             Duration::from_millis(500),
-            &rx,
+            &|| false,
             || {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -1314,7 +2203,7 @@ mod tests {
                     .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
                 CoreProcess::spawn(&mut command)
             },
-            |_| {},
+            |_, _, _| {},
         ) {
             Ok(_) => panic!("expected fatal config error"),
             Err(error) => error,
@@ -1337,15 +2226,290 @@ mod tests {
             .share_mode(0)
             .open(&path)
             .unwrap();
-        let (_tx, rx) = mpsc::channel();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250));
             drop(locked);
         });
         let unlocked =
-            wait_for_file_unlocked(&path, Duration::from_secs(2), &rx, || {}).unwrap();
+            wait_for_file_unlocked(&path, Duration::from_secs(2), &|| false).unwrap();
         releaser.join().unwrap();
         let _ = fs::remove_file(&path);
         assert!(unlocked);
+    }
+
+    #[test]
+    fn read_regular_config_file_validates_paths_and_jsonc() {
+        assert!(read_regular_config_file(Path::new("relative.json")).is_err());
+
+        let valid = std::env::temp_dir().join(format!(
+            "singboard-valid-cfg-{}.json",
+            std::process::id()
+        ));
+        fs::write(&valid, b"{ /* ok */ \"log\": { \"level\": \"info\", } }").unwrap();
+        assert!(read_regular_config_file(&valid).is_ok());
+        let _ = fs::remove_file(&valid);
+
+        let invalid = std::env::temp_dir().join(format!(
+            "singboard-invalid-cfg-{}.json",
+            std::process::id()
+        ));
+        fs::write(&invalid, b"{ broken").unwrap();
+        assert!(read_regular_config_file(&invalid).is_err());
+        let _ = fs::remove_file(&invalid);
+    }
+
+    struct MockBackend {
+        spawns: Arc<AtomicUsize>,
+        refreshes: Arc<AtomicUsize>,
+        retries: Arc<Mutex<Vec<String>>>,
+        errors: Arc<Mutex<Vec<String>>>,
+        autostart_saved: Arc<Mutex<Vec<(bool, u32)>>>,
+        crash_after_ms: Option<u64>,
+    }
+
+    impl SupervisorBackend for MockBackend {
+        fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String> {
+            Ok((
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string(),
+                "mock.json".into(),
+                std::env::temp_dir(),
+                StartupProbes::default(),
+            ))
+        }
+
+        fn refresh_config(&mut self, _bytes: &[u8], _new_source: Option<&Path>) -> Result<(), String> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn try_read_boot_source_config(&mut self) -> Option<Vec<u8>> {
+            Some(b"{}".to_vec())
+        }
+
+        fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String> {
+            self.autostart_saved
+                .lock()
+                .unwrap()
+                .push((enabled, delay_seconds));
+            Ok(())
+        }
+
+        fn clear_error_log(&mut self) {}
+
+        fn write_error_log(&mut self, message: &str) {
+            self.errors.lock().unwrap().push(message.to_string());
+        }
+
+        fn write_retry_log(&self, attempt: usize, total: usize, detail: &str) {
+            self.retries
+                .lock()
+                .unwrap()
+                .push(format!("{attempt}/{total}:{detail}"));
+        }
+
+        fn spawn_core(
+            &self,
+            _singbox_path: &str,
+            _config_path: &str,
+            _work_dir: &Path,
+        ) -> Result<CoreProcess, String> {
+            self.spawns.fetch_add(1, Ordering::SeqCst);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "wrapper::tests::supervisor_mock_core_fixture",
+                    "--nocapture",
+                ])
+                .env("SINGBOARD_SUPERVISOR_MOCK_CORE", "1")
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+            if let Some(ms) = self.crash_after_ms {
+                command.env("SINGBOARD_SUPERVISOR_MOCK_CRASH_MS", ms.to_string());
+            }
+            CoreProcess::spawn(&mut command)
+        }
+
+        fn wait_network_ready(&mut self, is_cancelled: &dyn Fn() -> bool) -> bool {
+            !is_cancelled()
+        }
+
+        fn startup_timeouts(&self) -> Vec<Duration> {
+            vec![Duration::from_secs(2)]
+        }
+
+        fn retry_delay(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+
+        fn fallback_alive(&self) -> Duration {
+            Duration::from_millis(120)
+        }
+    }
+
+    #[test]
+    fn supervisor_mock_core_fixture() {
+        if std::env::var("SINGBOARD_SUPERVISOR_MOCK_CORE").as_deref() != Ok("1") {
+            return;
+        }
+        if let Ok(ms) = std::env::var("SINGBOARD_SUPERVISOR_MOCK_CRASH_MS") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                std::thread::sleep(Duration::from_millis(ms));
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "mock core crashed");
+                let _ = stderr.flush();
+                std::process::exit(2);
+            }
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn supervisor_manages_start_stop_use_config_and_crash_while_staying_resident() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let retries = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let autostart_saved = Arc::new(Mutex::new(Vec::new()));
+        let backend = Box::new(MockBackend {
+            spawns: spawns.clone(),
+            refreshes: refreshes.clone(),
+            retries,
+            errors: errors.clone(),
+            autostart_saved: autostart_saved.clone(),
+            crash_after_ms: None,
+        });
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: true,
+                delay_seconds: 5,
+            },
+            backend,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                refreshed_config: Some(b"{}".to_vec()),
+                reply: tx,
+            })
+            .unwrap();
+        let started = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
+        assert!(started.core_pid.is_some());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::UseConfig {
+                source_path: PathBuf::from(r"C:\test\alt.json"),
+                config_bytes: b"{}".to_vec(),
+                reply: tx,
+            })
+            .unwrap();
+        let switched = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(switched.core_state, CoreLifecycleState::Running);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StopCore { reply: tx })
+            .unwrap();
+        let stopped = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(stopped.core_state, CoreLifecycleState::Stopped);
+        assert!(stopped.core_pid.is_none());
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::UseConfig {
+                source_path: PathBuf::from(r"C:\test\idle.json"),
+                config_bytes: b"{}".to_vec(),
+                reply: tx,
+            })
+            .unwrap();
+        let idle_switch = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(idle_switch.core_state, CoreLifecycleState::Stopped);
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 3);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::SetAutostart {
+                enabled: false,
+                delay_seconds: 10,
+                reply: tx,
+            })
+            .unwrap();
+        let autostart = rx.blocking_recv().unwrap().unwrap();
+        assert!(!autostart.autostart_enabled);
+        assert_eq!(autostart.autostart_delay_seconds, 10);
+        assert_eq!(*autostart_saved.lock().unwrap(), vec![(false, 10)]);
+
+        let shutdown_rx = handle.request_shutdown().unwrap();
+        shutdown_rx.blocking_recv().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn supervisor_records_runtime_crash_without_auto_restarting() {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let backend = Box::new(MockBackend {
+            spawns: spawns.clone(),
+            refreshes: Arc::new(AtomicUsize::new(0)),
+            retries: Arc::new(Mutex::new(Vec::new())),
+            errors: errors.clone(),
+            autostart_saved: Arc::new(Mutex::new(Vec::new())),
+            crash_after_ms: Some(350),
+        });
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig {
+                enabled: false,
+                delay_seconds: 0,
+            },
+            backend,
+        );
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::StartCore {
+                refreshed_config: None,
+                reply: tx,
+            })
+            .unwrap();
+        let started = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let live = handle.status();
+            if live.core_state == CoreLifecycleState::Failed {
+                assert!(
+                    live.last_error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("mock core crashed"))
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "crash was not detected in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert!(!errors.lock().unwrap().is_empty());
+
+        let shutdown_rx = handle.request_shutdown().unwrap();
+        shutdown_rx.blocking_recv().unwrap();
+        thread.join().unwrap();
     }
 }

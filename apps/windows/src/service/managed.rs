@@ -1,5 +1,7 @@
 pub use super::install::configure;
-use super::{SERVICE_NAME, elevation, helper, runtime, scm};
+use super::{SERVICE_NAME, elevation, helper, install, runtime, scm};
+use singboard_service::control::CoreLifecycleState;
+use singboard_service::params::{self, AutostartConfig, DEFAULT_AUTOSTART_DELAY_SECONDS};
 use std::path::Path;
 
 pub fn legacy_service_name(data_dir: &Path) -> Result<Option<String>, String> {
@@ -62,23 +64,38 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
         &previous.source_config
     };
     let snapshot = runtime::capture(&previous.source_core, source_config, &previous.working_dir)?;
-    let was_running = matches!(
-        scm::query_service_status(old_name)?.state.as_str(),
-        "running" | "starting"
-    );
+    let old_status = scm::query_service_status(old_name)?;
+    let was_daemon_running = matches!(old_status.state.as_str(), "running" | "starting");
+    let was_core_running = if old_status.state == "running" {
+        match install::daemon_status(old_name) {
+            Some(live) => matches!(
+                live.core_state,
+                CoreLifecycleState::Running | CoreLifecycleState::Starting
+            ),
+            None => true,
+        }
+    } else {
+        old_status.state == "starting"
+    };
+    let autostart = params::read_autostart_config(old_name).unwrap_or_else(|| AutostartConfig {
+        enabled: scm::startup_task_exists(old_name),
+        delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
+    });
     scm::stop_service(old_name)?;
     let mut created = false;
-    let mut copied_task = false;
     let install = (|| {
         let deployed = helper::deploy_helper()?;
         let bin = elevation::quote_arg(&deployed.to_string_lossy());
         scm::install_service(SERVICE_NAME, &bin, SERVICE_NAME)?;
         created = true;
         snapshot.publish(SERVICE_NAME)?;
-        singboard_service::params::write_panel_sid(SERVICE_NAME, user_sid)?;
-        copied_task = scm::copy_startup_task(old_name, SERVICE_NAME)?;
-        if was_running {
-            scm::start_service(SERVICE_NAME)?;
+        params::write_panel_sid(SERVICE_NAME, user_sid)?;
+        params::write_autostart_config(SERVICE_NAME, autostart.enabled, autostart.delay_seconds)?;
+        params::write_skip_initial_autostart(SERVICE_NAME, true)?;
+        scm::start_service(SERVICE_NAME)?;
+        let _ = install::wait_daemon_ready(SERVICE_NAME)?;
+        if was_core_running {
+            install::start_core_via_daemon(SERVICE_NAME)?;
         }
         Ok::<_, String>(())
     })();
@@ -91,12 +108,7 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
                 errors.push(format!("撤销新服务失败: {e}"));
             }
         }
-        if copied_task {
-            if let Err(e) = scm::delete_startup_task(SERVICE_NAME) {
-                errors.push(e);
-            }
-        }
-        if was_running && safe_to_restore {
+        if was_daemon_running && safe_to_restore {
             if let Err(e) = scm::start_service(old_name) {
                 errors.push(format!("恢复旧服务失败: {e}"));
             }
@@ -124,16 +136,21 @@ pub fn start_with_snapshot(
     } else {
         service
     };
-    if !restart {
-        match scm::query_service_status(service)?.state.as_str() {
-            "running" => return Ok(()),
-            "starting" => return scm::start_service(service),
-            _ => {}
+    if helper::sync_needed(service)? == helper::SyncNeed::UpToDate {
+        if let Some(live) = install::daemon_status(service) {
+            if !restart && live.core_state == CoreLifecycleState::Running {
+                return Ok(());
+            }
+            return if restart {
+                install::restart_core_via_daemon(service)
+            } else {
+                install::start_core_via_daemon(service)
+            };
         }
     }
     let current = runtime::Snapshot::read(service)?;
     let snapshot = current.refresh_config()?;
-    configure(service, &snapshot, user_sid, true)
+    configure(service, &snapshot, user_sid, true, None)
 }
 
 pub fn cleanup_legacy_files(data_dir: &Path) -> Result<(), String> {

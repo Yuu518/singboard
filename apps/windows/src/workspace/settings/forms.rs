@@ -189,7 +189,10 @@ impl Workspace {
             } else {
                 PathBuf::from(prefs.working_dir.trim())
             };
-            let delay = prefs.startup_delay_seconds.unwrap_or(30).min(3600);
+            let delay = prefs
+                .startup_delay_seconds
+                .unwrap_or(singboard_service::params::DEFAULT_AUTOSTART_DELAY_SECONDS)
+                .min(3600);
             let text = std::fs::read_to_string(&config).map_err(|e| e.to_string())?;
             singboard_core::profiles::validate_jsonc(&text)?;
             singboard_core::config_files::run_singbox_check(
@@ -405,8 +408,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = Palette::get(cx);
-        let delay = prefs.startup_delay_seconds.unwrap_or(30).to_string();
-        let delay_input = self.field("delay", &delay, "30", w, cx);
+        let delay = prefs
+            .startup_delay_seconds
+            .unwrap_or(singboard_service::params::DEFAULT_AUTOSTART_DELAY_SECONDS)
+            .to_string();
+        let delay_input = self.field("delay", &delay, "5", w, cx);
         let core_input = self.field(
             "core",
             &prefs.singbox_path,
@@ -430,9 +436,9 @@ impl Workspace {
         } else if busy {
             "正在更新服务开机自启配置…"
         } else if autostart {
-            "已启用，登录 Windows 后自动启动核心服务。"
+            "已启用，开机网络就绪后由常驻守护服务自动启动核心。"
         } else {
-            "未启用，登录 Windows 后不会自动启动核心服务。"
+            "未启用，开机后守护服务保持待机，不会自动启动核心。"
         };
 
         let path_row =
@@ -549,45 +555,28 @@ impl Workspace {
                                     .when(!toggle_disabled, |el| {
                                         el.on_click(cx.listener(move |v, _, _, cx| {
                                             let next = !autostart;
-                                            let delay = if next {
-                                                let values = v.values(&["delay"], cx);
-                                                match values["delay"].trim().parse::<u32>() {
-                                                    Ok(value) if value <= 3600 => value,
-                                                    _ => {
-                                                        v.settings_layout.results.insert(
-                                                            "service",
-                                                            "启动延迟须为 0 到 3600 秒".into(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
+                                            let values = v.values(&["delay"], cx);
+                                            let delay = match values["delay"].trim().parse::<u32>() {
+                                                Ok(value) if value <= 3600 => value,
+                                                _ if next => {
+                                                    v.settings_layout.results.insert(
+                                                        "service",
+                                                        "启动延迟须为 0 到 3600 秒".into(),
+                                                    );
+                                                    cx.notify();
+                                                    return;
                                                 }
-                                            } else {
-                                                0
+                                                _ => singboard_service::params::DEFAULT_AUTOSTART_DELAY_SECONDS,
                                             };
                                             v.settings_layout.pending.insert("service");
                                             let job = singboard_core::runtime().spawn(async move {
-                                                let service = crate::service::service_name()?;
+                                                crate::service::set_autostart(next, delay).await?;
                                                 if next {
-                                                    crate::service::request(
-                                                        crate::service::admin::Operation::CreateTask {
-                                                            service,
-                                                            delay,
-                                                        },
-                                                    )
-                                                    .await?;
                                                     let dir = crate::service::data_dir()?;
                                                     Settings::edit(&dir, |p| {
                                                         p.startup_delay_seconds = Some(delay);
                                                         Ok(())
                                                     })?;
-                                                } else {
-                                                    crate::service::request(
-                                                        crate::service::admin::Operation::DeleteTask {
-                                                            service,
-                                                        },
-                                                    )
-                                                    .await?;
                                                 }
                                                 Ok::<_, String>(())
                                             });
@@ -633,10 +622,11 @@ impl Workspace {
                     .gap_x_4()
                     .gap_y_2()
                     .when(narrow, |s| s.flex_col())
-                    .when(!narrow, |s| s.items_start())
+                    .when(!narrow, |s| s.items_center().justify_between())
                     .child(
                         div()
-                            .when(!narrow, |s| s.w(px(150.)).flex_none().pt_1())
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
@@ -644,37 +634,29 @@ impl Workspace {
                                 div()
                                     .text_size(crate::theme::text_px(13.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("登录后延迟启动"),
+                                    .child("网络就绪后额外延迟"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.muted())
-                                    .child("登录 Windows 后等这么久再启动核心服务。"),
+                                    .child("开机检测到默认网络路由后额外等待的时间，0 表示就绪即启动。"),
                             ),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .flex_none()
+                            .w(px(120.))
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(140.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(glass_input("svc-delay-input", &delay_input, true, p)),
-                                    )
-                                    .child(div().text_xs().text_color(p.muted()).child("秒")),
-                            ),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(glass_input("svc-delay-input", &delay_input, true, p)),
+                            )
+                            .child(div().text_xs().text_color(p.muted()).child("秒")),
                     ),
             )
             .child(path_row(
@@ -712,17 +694,17 @@ impl Workspace {
                             v.settings_layout.pending.insert("service");
                             let job = singboard_core::runtime().spawn(async move {
                                 let dir = crate::service::data_dir()?;
-                                if Settings::load(&dir)?.startup_delay_seconds.unwrap_or(30) != delay
+                                if Settings::load(&dir)?
+                                    .startup_delay_seconds
+                                    .unwrap_or(singboard_service::params::DEFAULT_AUTOSTART_DELAY_SECONDS)
+                                    != delay
                                 {
-                                    let status = crate::service::status()?;
-                                    if status.autostart {
-                                        crate::service::request(
-                                            crate::service::admin::Operation::CreateTask {
-                                                service: status.name,
-                                                delay,
-                                            },
-                                        )
-                                        .await?;
+                                    let status = tokio::task::spawn_blocking(crate::service::status)
+                                        .await
+                                        .map_err(|e| e.to_string())??;
+                                    if status.state != "not_installed" {
+                                        crate::service::set_autostart(status.autostart, delay)
+                                            .await?;
                                     }
                                 }
                                 Settings::edit(&dir, |p| {

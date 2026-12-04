@@ -3,6 +3,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const SERVICE_ERROR_LOG_NAME: &str = "singbox_last_error.log";
+pub const SERVICE_RETRY_LOG_NAME: &str = "singbox_startup_retry.log";
+pub const DEFAULT_AUTOSTART_DELAY_SECONDS: u32 = 5;
+pub const MAX_AUTOSTART_DELAY_SECONDS: u32 = 3600;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_LOG_DIR_DEPTH: usize = 2;
 const MAX_LOG_DIR_VISITS: usize = 128;
@@ -124,6 +127,108 @@ pub fn resolve_service_error_log_path(service_name: &str) -> PathBuf {
 
     let log_dir = find_log_dir(&base_dir).unwrap_or(base_dir);
     log_dir.join(SERVICE_ERROR_LOG_NAME)
+}
+
+pub fn resolve_service_retry_log_path(service_name: &str) -> PathBuf {
+    let base_dir = resolve_service_base_dir(service_name)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        })
+        .unwrap_or_default();
+
+    let log_dir = find_log_dir(&base_dir).unwrap_or(base_dir);
+    log_dir.join(SERVICE_RETRY_LOG_NAME)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutostartConfig {
+    pub enabled: bool,
+    pub delay_seconds: u32,
+}
+
+pub fn read_autostart_config(service_name: &str) -> Option<AutostartConfig> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(format!(
+            r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"
+        ))
+        .ok()?;
+    let enabled_raw: Option<u32> = key.get_value("AutostartEnabled").ok();
+    let delay_raw: Option<u32> = key.get_value("AutostartDelaySeconds").ok();
+    if enabled_raw.is_none() && delay_raw.is_none() {
+        return None;
+    }
+    Some(AutostartConfig {
+        enabled: enabled_raw.unwrap_or(1) != 0,
+        delay_seconds: delay_raw
+            .unwrap_or(DEFAULT_AUTOSTART_DELAY_SECONDS)
+            .min(MAX_AUTOSTART_DELAY_SECONDS),
+    })
+}
+
+pub fn write_autostart_config(
+    service_name: &str,
+    enabled: bool,
+    delay_seconds: u32,
+) -> Result<(), String> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
+            winreg::enums::KEY_SET_VALUE,
+        )
+        .map_err(|e| e.to_string())?;
+    let enabled_val: u32 = if enabled { 1 } else { 0 };
+    let delay_val: u32 = delay_seconds.min(MAX_AUTOSTART_DELAY_SECONDS);
+    key.set_value("AutostartEnabled", &enabled_val)
+        .and_then(|_| key.set_value("AutostartDelaySeconds", &delay_val))
+        .map_err(|e| e.to_string())
+}
+
+pub fn write_skip_initial_autostart(service_name: &str, skip: bool) -> Result<(), String> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
+            winreg::enums::KEY_SET_VALUE,
+        )
+        .map_err(|e| e.to_string())?;
+    let value: u32 = if skip { 1 } else { 0 };
+    key.set_value("SkipInitialAutostart", &value)
+        .map_err(|e| e.to_string())
+}
+
+pub fn take_skip_initial_autostart(service_name: &str) -> bool {
+    let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
+        winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE,
+    ) else {
+        return false;
+    };
+    let skip = key.get_value::<u32, _>("SkipInitialAutostart").unwrap_or(0) != 0;
+    if skip {
+        let _ = key.set_value("SkipInitialAutostart", &0u32);
+    }
+    skip
+}
+
+pub fn write_service_config_paths(
+    service_name: &str,
+    config_path: &str,
+    source_config_path: Option<&str>,
+) -> Result<(), String> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
+            winreg::enums::KEY_SET_VALUE,
+        )
+        .map_err(|e| e.to_string())?;
+    key.set_value("ConfigPath", &config_path)
+        .map_err(|e| e.to_string())?;
+    if let Some(source) = source_config_path {
+        key.set_value("SourceConfigPath", &source)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn write_service_params(

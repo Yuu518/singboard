@@ -1135,7 +1135,7 @@ pub(super) fn cached_service_autostart() -> bool {
     }
     let val = crate::service::service_name()
         .ok()
-        .is_some_and(|name| crate::service::scm::startup_task_exists(&name));
+        .is_some_and(|name| crate::service::autostart_enabled(&name));
     if let Ok(mut guard) = SERVICE_AUTOSTART_CACHE.lock() {
         *guard = Some(val);
     }
