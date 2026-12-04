@@ -451,9 +451,16 @@ impl Workspace {
         let local_not_installed = self.local_state == CoreState::NotInstalled;
         let local_starting = self.local_state == CoreState::Starting;
         let local_stopping = self.local_state == CoreState::Stopping;
+        let starting = self.settings_layout.service_action == Some("start");
         let restarting = self.settings_layout.service_action == Some("restart");
+        let stopping = self.settings_layout.service_action == Some("stop");
         let service_transition = !local_running
-            && (self.service_syncing || restarting || local_starting || local_stopping);
+            && (self.service_syncing
+                || starting
+                || restarting
+                || stopping
+                || local_starting
+                || local_stopping);
         let local_api = self.local_endpoint();
         let api_state = self.api_state();
         let connecting = self.overview_connecting()
@@ -473,7 +480,7 @@ impl Workspace {
                     "",
                     false,
                 ))
-            } else if restarting || local_starting {
+            } else if restarting || starting || local_starting {
                 Some((
                     if restarting { "正在重启 sing-box…" } else { "正在启动 sing-box…" },
                     "核心启动后自动显示实时数据。",
@@ -482,7 +489,11 @@ impl Workspace {
                 ))
             } else {
                 Some((
-                    "正在停止 sing-box…",
+                    if stopping || local_stopping {
+                        "正在停止 sing-box…"
+                    } else {
+                        "正在启动 sing-box…"
+                    },
                     "停止后可以在这里重新启动。",
                     "",
                     false,

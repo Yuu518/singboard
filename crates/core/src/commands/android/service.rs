@@ -13,6 +13,7 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_POLL: Duration = Duration::from_millis(250);
 const STOP_QUERY_RETRIES: u32 = 3;
+const START_VERIFY_DELAYS_MS: [u64; 2] = [250, 350];
 
 static LAST_CPU_SAMPLE: Mutex<Option<CpuSample>> = Mutex::new(None);
 
@@ -133,8 +134,47 @@ pub(crate) async fn query_status() -> Result<ServiceStatus, String> {
     Ok(status)
 }
 
+fn extract_startup_error(log: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in log.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_wrapper_meta = trimmed.starts_with('[')
+            && (trimmed.contains("] starting ")
+                || trimmed.contains("] started pid ")
+                || trimmed.contains("] stopping pid ")
+                || trimmed.contains("] stopped pid "));
+        if is_wrapper_meta {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed.to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("fatal") || lower.contains("error") {
+            return Some(trimmed.to_string());
+        }
+    }
+    fallback
+}
+
 pub(crate) async fn start() -> Result<(), String> {
-    run_action("start").await.map(|_| ())
+    run_action("start").await?;
+    for delay_ms in START_VERIFY_DELAYS_MS {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Ok(status) = query_status().await {
+            if status.state == "stopped" {
+                let log = service_error_log().await.unwrap_or_default();
+                return Err(match extract_startup_error(&log) {
+                    Some(detail) => format!("核心启动失败：{detail}"),
+                    None => "核心启动后立即退出，请检查配置文件或服务日志".into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn stop() -> Result<(), String> {
@@ -390,5 +430,22 @@ mod tests {
     fn env_keeps_core_logging_to_the_core_config() {
         let env = env_content("/w/bin/sing-box", "/w/config.json", "/w");
         assert_eq!(env, "CORE='/w/bin/sing-box'\nCONFIG='/w/config.json'\nWORKDIR='/w'\n");
+    }
+
+    #[test]
+    fn startup_error_extraction_skips_wrapper_lines_and_prefers_fatal_detail() {
+        let log = "\
+[2026-12-04 11:00:00] starting /data/adb/sing-box/sing-box run -c /data/adb/sing-box/config.json -D /data/adb/sing-box
+[2026-12-04 11:00:00] started pid 4201
+FATAL[0000] decode config: invalid character '}' looking for beginning of object key string
+some trailing hint";
+        assert_eq!(
+            extract_startup_error(log).as_deref(),
+            Some("FATAL[0000] decode config: invalid character '}' looking for beginning of object key string")
+        );
+        assert_eq!(
+            extract_startup_error("[2026-12-04 11:00:00] started pid 4201\n"),
+            None
+        );
     }
 }

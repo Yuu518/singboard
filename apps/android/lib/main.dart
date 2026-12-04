@@ -345,6 +345,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   String _logSubscribedLevel = 'info';
   bool hasTraffic = false, probing = false, showSetupWizard = false, setupSaved = false;
   String? _rootAction;
+  String? _coreError;
   bool _logAutoScroll = true;
   late final ScrollController _logScroll = ScrollController(onAttach: (position) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -853,9 +854,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     );
   }
 
-  Future<void> _sampleRoot() async {
-    if (_samplingRoot || preferences['nativeRootEnabled'] != true) return;
+  Future<void> _sampleRoot({bool force = false}) async {
+    if ((!force && _samplingRoot) || preferences['nativeRootEnabled'] != true) return;
     _samplingRoot = true;
+    if (force) _rootGeneration++;
     final generation = _rootGeneration;
     try {
       final status = await configRequest(await configDirectory(), 'root_service_status') as Item;
@@ -865,6 +867,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         final nowRunning = status['state'] == 'running';
         setState(() {
           rootService = status;
+          if (nowRunning) {
+            _coreError = null;
+          }
           final uptime = status['uptimeSeconds'];
           if (nowRunning && uptime is num) {
             final nowSecs = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1435,6 +1440,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     setState(() {
       probing = true;
       _rootAction = action;
+      if (action == 'root_start' || action == 'root_restart' || action == 'root_stop') {
+        _coreError = null;
+      }
       if (action == 'root_stop' || action == 'root_restart') {
         summary = {};
         summaryError = '';
@@ -1455,7 +1463,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       });
       if (mounted) {
         setState(() => rootStatus = reply['text']);
-        await _sampleRoot();
+        await _sampleRoot(force: true);
         if (mounted) {
           if (action == 'root_stop') {
             setState(() {
@@ -1466,6 +1474,27 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
               _syncNetwork();
             });
             _syncTailscaleCoreState(forceStopped: true);
+          } else if (action == 'root_start' || action == 'root_restart') {
+            if (!rootRunning) {
+              const failed = '核心未能保持运行，请检查配置或服务日志';
+              setState(() {
+                rootStatus = failed;
+                _coreError = failed;
+              });
+              showGlassToast(context, failed, error: true);
+            } else {
+              setState(() {
+                _coreError = null;
+                _trafficFailures = 0;
+                _connectionFailures = 0;
+                summary = {};
+                summaryError = '';
+                disconnect();
+                connect();
+              });
+              unawaited(readSummary());
+              _tailscale.retryIfDisconnected();
+            }
           } else {
             setState(() {
               summary = {};
@@ -1479,8 +1508,19 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       }
     } catch (e) {
       if (mounted) {
-        setState(() => rootStatus = e.toString());
-        showGlassToast(context, e.toString(), error: true);
+        final message = e
+            .toString()
+            .replaceFirst(RegExp(r'^Exception:\s*'), '')
+            .trim();
+        final detail = message.isEmpty ? '$label失败' : message;
+        setState(() {
+          rootStatus = detail;
+          if (action == 'root_start' || action == 'root_restart') {
+            _coreError = detail;
+          }
+        });
+        showGlassToast(context, detail, error: true);
+        unawaited(_sampleRoot(force: true));
       }
     } finally {
       if (mounted) {
@@ -1632,23 +1672,39 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         (metrics['connectionCount'] as int?) ?? active.length;
     final live = overviewLive;
     final rootEnabled = preferences['nativeRootEnabled'] == true;
+    final rootStarting = rootEnabled &&
+        (_rootAction == 'root_start' || rootService['state'] == 'starting');
+    final rootRestarting = rootEnabled && _rootAction == 'root_restart';
+    final rootStopping = rootEnabled &&
+        (_rootAction == 'root_stop' || rootService['state'] == 'stopping');
+    final serviceTransition = rootStarting || rootRestarting || rootStopping;
     final stopped = rootEnabled && !rootRunning;
     final missingDir = stopped && (preferences['workingDir'] as String? ?? '').trim().isEmpty;
     final unknown = stopped && rootService['state'] == 'unknown';
     final canStart = stopped && !unknown && !missingDir;
+    final coreError = (stopped && !serviceTransition) ? _coreError : null;
     final connecting =
-        overviewConnecting || (rootEnabled && rootService.isEmpty);
+        !serviceTransition &&
+        (overviewConnecting || (rootEnabled && rootService.isEmpty));
     final authFailed =
         trafficStatus.contains('认证失败') || connectionStatus.contains('认证失败');
-    final showNotice = !live && !connecting;
+    final showNotice = serviceTransition || (!live && !connecting);
     final failures = math.max(_trafficFailures, _connectionFailures);
     final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
-    final stateLabel = connecting
+    final stateLabel = rootRestarting
+        ? '正在重启 sing-box…'
+        : rootStarting
+        ? '正在启动 sing-box…'
+        : rootStopping
+        ? '正在停止 sing-box…'
+        : connecting
         ? '正在连接 sing-box…'
         : live
         ? (rootEnabled
               ? (uptime == null ? '运行中' : '运行中 ${_uptime(uptime)}')
               : '已连接')
+        : coreError != null
+        ? '核心启动失败'
         : (missingDir
               ? '还没有指定工作目录'
               : unknown
@@ -1980,7 +2036,15 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                missingDir
+                rootRestarting
+                    ? '正在校验配置并重启核心，就绪后自动恢复实时数据。'
+                    : rootStarting
+                    ? '正在校验配置并启动核心，就绪后自动显示实时数据。'
+                    : rootStopping
+                    ? '正在停止核心服务…'
+                    : coreError != null
+                    ? coreError
+                    : missingDir
                     ? '在设置里选择 sing-box 的工作目录后才能启动。'
                     : unknown
                     ? '可以在设置中检查工作目录。'
@@ -1989,32 +2053,68 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                     : authFailed
                     ? '请在设置里修改 Clash API 密钥。地址 $endpoint'
                     : '已连续 $failures 次连接失败，正在自动重试。地址 $endpoint',
-                style: TextStyle(fontSize: 13, height: 1.6, color: c.muted),
+                maxLines: coreError != null ? 4 : null,
+                overflow: coreError != null ? TextOverflow.ellipsis : null,
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.6,
+                  color: coreError != null ? c.dangerInk : c.muted,
+                ),
               ),
-              const SizedBox(height: 14),
-              GestureDetector(
-                onTap: canStart
-                    ? () => rootOperation('root_start', '启动核心')
-                    : _openSettings,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    color: canStart ? c.primary : c.fill,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    canStart ? '启动 sing-box' : stopped ? '前往设置' : '检查 API 配置',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                      color: canStart ? Colors.white : c.ink,
+              if (!serviceTransition || rootStarting) ...[
+                const SizedBox(height: 14),
+                GestureDetector(
+                  onTap: serviceTransition || probing
+                      ? null
+                      : (canStart
+                            ? () => rootOperation('root_start', '启动核心')
+                            : _openSettings),
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 160),
+                    opacity: serviceTransition || probing ? 0.72 : 1,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (canStart || rootStarting) ? c.primary : c.fill,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (rootStarting) ...[
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Text(
+                            rootStarting
+                                ? '正在启动…'
+                                : canStart
+                                ? (coreError != null ? '重试启动 sing-box' : '启动 sing-box')
+                                : stopped
+                                ? '前往设置'
+                                : '检查 API 配置',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: (canStart || rootStarting) ? Colors.white : c.ink,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
+              ],
             ],
           );
     final rates = GestureDetector(
@@ -2375,34 +2475,44 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                         children: [
                           Row(
                             children: [
-                              Container(
-                                width: 14,
-                                height: 14,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: live
-                                      ? c.successSoft
-                                      : (connecting
-                                            ? Colors.transparent
-                                            : c.dangerSoft),
-                                ),
-                                alignment: Alignment.center,
-                                child: Container(
-                                  width: 8,
-                                  height: 8,
+                              if (serviceTransition)
+                                SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: c.muted,
+                                  ),
+                                )
+                              else
+                                Container(
+                                  width: 14,
+                                  height: 14,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
                                     color: live
-                                        ? c.success
+                                        ? c.successSoft
                                         : (connecting
                                               ? Colors.transparent
-                                              : c.error),
-                                    border: connecting
-                                        ? Border.all(color: c.muted)
-                                        : null,
+                                              : c.dangerSoft),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: live
+                                          ? c.success
+                                          : (connecting
+                                                ? Colors.transparent
+                                                : c.error),
+                                      border: connecting
+                                          ? Border.all(color: c.muted)
+                                          : null,
+                                    ),
                                   ),
                                 ),
-                              ),
                               const SizedBox(width: 8),
                               Text(
                                 stateLabel,
@@ -3711,19 +3821,21 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final state = rootService['state'];
     final busy = rootEnabled && (probing || state == 'starting' || state == 'stopping');
     final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
-    final statusText = uptime != null
-        ? _uptime(uptime)
-        : state == 'starting'
+    final statusText = _rootAction == 'root_restart'
+        ? '重启中'
+        : _rootAction == 'root_start' || state == 'starting'
             ? '启动中'
-            : state == 'stopping'
+            : _rootAction == 'root_stop' || state == 'stopping'
                 ? '停止中'
-                : rootEnabled
-                    ? (running ? '运行中' : '已停止')
-                    : running
-                        ? '已连接'
-                        : overviewConnecting
-                            ? '连接中'
-                            : '未连接';
+                : uptime != null
+                    ? _uptime(uptime)
+                    : rootEnabled
+                        ? (running ? '运行中' : '已停止')
+                        : running
+                            ? '已连接'
+                            : overviewConnecting
+                                ? '连接中'
+                                : '未连接';
     final onStatusTap = rootEnabled && !busy && (running || state == 'stopped' || state == 'not_installed')
         ? () => rootOperation(rootRunning ? 'root_stop' : 'root_start', rootRunning ? '停止核心' : '启动核心')
         : null;

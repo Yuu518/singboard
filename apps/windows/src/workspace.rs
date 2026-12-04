@@ -495,7 +495,7 @@ impl Workspace {
         {
             return;
         }
-        if matches!(action, "start" | "restart") {
+        if matches!(action, "start" | "restart" | "stop") {
             self.core_error = None;
         }
         self.settings_layout.service_action = Some(action);
@@ -517,9 +517,18 @@ impl Workspace {
                     });
                 }
                 Err(error) => {
+                    let display = error
+                        .lines()
+                        .rfind(|line| !line.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.clone());
                     let _ = weak.update(cx, |this, cx| {
                         this.settings_layout.service_action = None;
                         this.settings_layout.pending.remove("service-op");
+                        if action != "stop" && error != "已取消管理员授权" {
+                            this.core_error = Some(display);
+                        }
+                        this.refresh_local_state(cx);
                         cx.notify();
                     });
                     if cx.update(|app| app.active_window().is_some()) {
@@ -876,7 +885,14 @@ impl Workspace {
 
     fn apply_core_status(&mut self, state: CoreState, uptime: Option<u64>, error: Option<String>) {
         self.local_state = state;
-        self.core_error = error;
+        if error.is_some()
+            || matches!(
+                state,
+                CoreState::Running | CoreState::Starting | CoreState::NotInstalled
+            )
+        {
+            self.core_error = error;
+        }
         self.service_uptime = uptime.map(|seconds| (seconds, std::time::Instant::now()));
         self.uptime_tick = 0;
         self.service_settled = true;

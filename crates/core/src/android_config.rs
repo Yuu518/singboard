@@ -254,14 +254,16 @@ async fn root_action(
             let core = prefs.singbox_path.trim();
             let cfg = prefs.config_path.trim();
             if !work.is_empty() && !core.is_empty() && !cfg.is_empty() {
+                config::validate_config(core.into(), cfg.into(), Some(work.into())).await?;
                 let needs_install = match tokio::task::spawn_blocking(runtime_files).await {
                     Ok(Ok(rt)) => rt.dir != work || rt.core != core || rt.config != cfg,
                     _ => true,
                 };
                 if needs_install {
-                    config::validate_config(core.into(), cfg.into(), Some(work.into())).await?;
                     service::service_install(core.into(), cfg.into(), work.into()).await?;
                 }
+            } else if let Ok(Ok(rt)) = tokio::task::spawn_blocking(runtime_files).await {
+                config::validate_config(rt.core, rt.config, Some(rt.dir)).await?;
             }
             service::service_start().await?;
             Ok(Reply::text(
@@ -273,6 +275,22 @@ async fn root_action(
             Ok(Reply::text("核心已停止"))
         }
         "root_restart" => {
+            let prefs = Settings::load(dir)?;
+            let work = prefs.working_dir.trim();
+            let core = prefs.singbox_path.trim();
+            let cfg = prefs.config_path.trim();
+            if !work.is_empty() && !core.is_empty() && !cfg.is_empty() {
+                config::validate_config(core.into(), cfg.into(), Some(work.into())).await?;
+                let needs_install = match tokio::task::spawn_blocking(runtime_files).await {
+                    Ok(Ok(rt)) => rt.dir != work || rt.core != core || rt.config != cfg,
+                    _ => true,
+                };
+                if needs_install {
+                    service::service_install(core.into(), cfg.into(), work.into()).await?;
+                }
+            } else if let Ok(Ok(rt)) = tokio::task::spawn_blocking(runtime_files).await {
+                config::validate_config(rt.core, rt.config, Some(rt.dir)).await?;
+            }
             service::service_restart().await?;
             Ok(Reply::text(
                 crate::tools::readiness(&Settings::load(dir)?).await,
