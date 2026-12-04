@@ -146,6 +146,9 @@ impl Workspace {
             )
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.settings_layout.open.remove(id) {
+                    if id == "service" {
+                        set_cached_service_autostart(None);
+                    }
                     v.settings_layout.open.insert(id);
                 }
                 cx.notify();
@@ -211,6 +214,7 @@ impl Workspace {
                 v.settings_layout.service_action = None;
                 v.settings_layout.pending.remove("service-op");
                 if r.is_ok() {
+                    set_cached_service_autostart(None);
                     v.refresh_local_state(cx);
                 }
                 v.settings_layout
@@ -263,6 +267,7 @@ impl Workspace {
                 }
                 v.settings_layout.pending.remove(section);
                 if r.is_ok() && action == "uninstall_service" {
+                    set_cached_service_autostart(Some(false));
                     v.refresh_local_state(cx);
                 }
                 if r.is_ok()
@@ -417,6 +422,18 @@ impl Workspace {
             cx,
         );
         let busy = self.settings_layout.pending.contains("service");
+        let installed = self.local_state != CoreState::NotInstalled;
+        let autostart = installed && cached_service_autostart();
+        let toggle_disabled = busy || !installed;
+        let autostart_desc = if !installed {
+            "安装 Windows 服务后可开启开机自启。"
+        } else if busy {
+            "正在更新服务开机自启配置…"
+        } else if autostart {
+            "已启用，登录 Windows 后自动启动核心服务。"
+        } else {
+            "未启用，登录 Windows 后不会自动启动核心服务。"
+        };
 
         let path_row =
             |id_btn: &'static str, label: &'static str, input: Entity<InputState>, files: bool| {
@@ -477,6 +494,142 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(crate::theme::text_px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("开机自启动"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted())
+                                    .child(autostart_desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if !installed {
+                                        p.muted()
+                                    } else if autostart {
+                                        p.accent()
+                                    } else {
+                                        p.muted()
+                                    })
+                                    .child(if !installed {
+                                        "未安装"
+                                    } else if busy {
+                                        "处理中…"
+                                    } else if autostart {
+                                        "已开启"
+                                    } else {
+                                        "已关闭"
+                                    }),
+                            )
+                            .child(
+                                pill_switch("toggle-svc-autostart", autostart, p)
+                                    .when(toggle_disabled, |el| el.opacity(0.45).cursor_default())
+                                    .when(!toggle_disabled, |el| {
+                                        el.on_click(cx.listener(move |v, _, _, cx| {
+                                            let next = !autostart;
+                                            let delay = if next {
+                                                let values = v.values(&["delay"], cx);
+                                                match values["delay"].trim().parse::<u32>() {
+                                                    Ok(value) if value <= 3600 => value,
+                                                    _ => {
+                                                        v.settings_layout.results.insert(
+                                                            "service",
+                                                            "启动延迟须为 0 到 3600 秒".into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
+                                            } else {
+                                                0
+                                            };
+                                            v.settings_layout.pending.insert("service");
+                                            let job = singboard_core::runtime().spawn(async move {
+                                                let service = crate::service::service_name()?;
+                                                if next {
+                                                    crate::service::request(
+                                                        crate::service::admin::Operation::CreateTask {
+                                                            service,
+                                                            delay,
+                                                        },
+                                                    )
+                                                    .await?;
+                                                    let dir = crate::service::data_dir()?;
+                                                    Settings::edit(&dir, |p| {
+                                                        p.startup_delay_seconds = Some(delay);
+                                                        Ok(())
+                                                    })?;
+                                                } else {
+                                                    crate::service::request(
+                                                        crate::service::admin::Operation::DeleteTask {
+                                                            service,
+                                                        },
+                                                    )
+                                                    .await?;
+                                                }
+                                                Ok::<_, String>(())
+                                            });
+                                            cx.spawn(async move |weak, cx| {
+                                                let r = job
+                                                    .await
+                                                    .map_err(|e| e.to_string())
+                                                    .and_then(|r| r);
+                                                let _ = weak.update(cx, |v, cx| {
+                                                    v.settings_layout.pending.remove("service");
+                                                    match r {
+                                                        Ok(()) => {
+                                                            set_cached_service_autostart(Some(next));
+                                                            v.settings_layout.results.insert(
+                                                                "service",
+                                                                if next {
+                                                                    "已开启服务开机自启".into()
+                                                                } else {
+                                                                    "已关闭服务开机自启".into()
+                                                                },
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            set_cached_service_autostart(None);
+                                                            v.settings_layout
+                                                                .results
+                                                                .insert("service", e);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
                     .gap_x_4()
                     .gap_y_2()
                     .when(narrow, |s| s.flex_col())
@@ -521,84 +674,7 @@ impl Workspace {
                                             .child(glass_input("svc-delay-input", &delay_input, true, p)),
                                     )
                                     .child(div().text_xs().text_color(p.muted()).child("秒")),
-                            )
-                            .when(self.local_state != CoreState::NotInstalled, |row| {
-                                row.child(
-                                    action_btn("enable-svc-autostart", "启用自启", busy, p)
-                                        .when(!busy, |b| {
-                                            b.on_click(cx.listener(|v, _, _, cx| {
-                                                let values = v.values(&["delay"], cx);
-                                                let delay = values["delay"]
-                                                    .trim()
-                                                    .parse::<u32>()
-                                                    .unwrap_or(30)
-                                                    .min(3600);
-                                                v.settings_layout.pending.insert("service");
-                                                let job = singboard_core::runtime().spawn(async move {
-                                                    let service = crate::service::service_name()?;
-                                                    crate::service::request(
-                                                        crate::service::admin::Operation::CreateTask {
-                                                            service,
-                                                            delay,
-                                                        },
-                                                    )
-                                                    .await
-                                                });
-                                                cx.spawn(async move |weak, cx| {
-                                                    let r = job
-                                                        .await
-                                                        .map_err(|e| e.to_string())
-                                                        .and_then(|r| r);
-                                                    let _ = weak.update(cx, |v, cx| {
-                                                        v.settings_layout.pending.remove("service");
-                                                        v.settings_layout.results.insert(
-                                                            "service",
-                                                            r.map(|()| "已启用服务开机自启".to_string())
-                                                                .unwrap_or_else(|e| e),
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                                cx.notify();
-                                            }))
-                                        }),
-                                )
-                                .child(
-                                    action_btn("disable-svc-autostart", "取消自启", busy, p)
-                                        .when(!busy, |b| {
-                                            b.on_click(cx.listener(|v, _, _, cx| {
-                                                v.settings_layout.pending.insert("service");
-                                                let job = singboard_core::runtime().spawn(async move {
-                                                    let service = crate::service::service_name()?;
-                                                    crate::service::request(
-                                                        crate::service::admin::Operation::DeleteTask {
-                                                            service,
-                                                        },
-                                                    )
-                                                    .await
-                                                });
-                                                cx.spawn(async move |weak, cx| {
-                                                    let r = job
-                                                        .await
-                                                        .map_err(|e| e.to_string())
-                                                        .and_then(|r| r);
-                                                    let _ = weak.update(cx, |v, cx| {
-                                                        v.settings_layout.pending.remove("service");
-                                                        v.settings_layout.results.insert(
-                                                            "service",
-                                                            r.map(|()| "已取消服务开机自启".to_string())
-                                                                .unwrap_or_else(|e| e),
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                                cx.notify();
-                                            }))
-                                        }),
-                                )
-                            }),
+                            ),
                     ),
             )
             .child(path_row(

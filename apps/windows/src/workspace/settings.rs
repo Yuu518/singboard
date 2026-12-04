@@ -1125,6 +1125,29 @@ fn set_cached_shell_taildrop(enabled: bool) {
     }
 }
 
+static SERVICE_AUTOSTART_CACHE: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+pub(super) fn cached_service_autostart() -> bool {
+    if let Ok(guard) = SERVICE_AUTOSTART_CACHE.lock()
+        && let Some(val) = *guard
+    {
+        return val;
+    }
+    let val = crate::service::service_name()
+        .ok()
+        .is_some_and(|name| crate::service::scm::startup_task_exists(&name));
+    if let Ok(mut guard) = SERVICE_AUTOSTART_CACHE.lock() {
+        *guard = Some(val);
+    }
+    val
+}
+
+pub(super) fn set_cached_service_autostart(enabled: Option<bool>) {
+    if let Ok(mut guard) = SERVICE_AUTOSTART_CACHE.lock() {
+        *guard = enabled;
+    }
+}
+
 impl Workspace {
     pub(super) fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = crate::theme::Palette::get(cx);

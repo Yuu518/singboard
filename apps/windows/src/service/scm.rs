@@ -636,9 +636,21 @@ pub fn delete_startup_task(service_name: &str) -> Result<(), String> {
 }
 
 pub fn startup_task_exists(service_name: &str) -> bool {
+    use std::io::ErrorKind;
     use std::os::windows::process::CommandExt;
+    use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
 
     let task_name = format!("singboard-autostart-{}", service_name);
+    let tree_path = format!(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\{task_name}"
+    );
+    match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(&tree_path) {
+        Ok(_) => return true,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => return true,
+        Err(err) if err.kind() == ErrorKind::NotFound => return false,
+        Err(_) => {}
+    }
+
     std::process::Command::new(schtasks_exe())
         .args(["/Query", "/TN", &task_name])
         .creation_flags(0x08000000)
@@ -691,5 +703,10 @@ mod tests {
             "SCM read succeeded; elevated={}",
             singboard_service::ipc::is_elevated().unwrap()
         );
+    }
+
+    #[test]
+    fn startup_task_lookup_reports_false_for_missing_task() {
+        assert!(!startup_task_exists("__singboard_nonexistent_task_probe__"));
     }
 }
