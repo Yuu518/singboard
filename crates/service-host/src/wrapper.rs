@@ -54,6 +54,7 @@ const NETWORK_READY_MAX_WAIT_SECONDS: u64 = 30;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CONFIG_SECURITY: &str = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x00120080;;;BU)";
+const CONFIG_FILE_NAME: &str = "config.json";
 
 struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
 
@@ -1061,16 +1062,55 @@ fn create_protected_config_file(dir: &Path, name: &str, bytes: &[u8], sddl: Opti
     Ok(path)
 }
 
-fn unique_config_name() -> String {
+fn unique_staged_config_name() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     format!(
-        "config-{}-{nanos}-{}.json",
+        ".singboard-config-{}-{nanos}-{}.tmp",
         std::process::id(),
         NEXT_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+fn replace_config_file_in_dir(
+    runtime_dir: &Path,
+    bytes: &[u8],
+    sddl: Option<&str>,
+) -> Result<PathBuf, String> {
+    if !runtime_dir.is_dir()
+        || path_has_reparse_ancestor(runtime_dir)
+        || is_reparse_point(runtime_dir)
+    {
+        return Err("服务运行配置目录不安全或不存在".into());
+    }
+    let target = runtime_dir.join(CONFIG_FILE_NAME);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.file_attributes() & 0x0400 != 0 {
+                return Err("受保护配置文件不能是目录或重解析点".into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("读取受保护配置文件状态失败: {err}")),
+    }
+    let staged = create_protected_config_file(runtime_dir, &unique_staged_config_name(), bytes, sddl)?;
+    let mut last_error = None;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match fs::rename(&staged, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let _ = fs::remove_file(&staged);
+    Err(format!(
+        "替换受保护配置副本失败: {}",
+        last_error.unwrap()
+    ))
 }
 
 fn refresh_protected_config_in_place(
@@ -1083,20 +1123,13 @@ fn refresh_protected_config_in_place(
     let runtime_dir = current_config
         .parent()
         .ok_or("服务运行配置目录无效")?;
-    if !runtime_dir.is_dir() || path_has_reparse_ancestor(runtime_dir) || is_reparse_point(runtime_dir) {
-        return Err("服务运行配置目录不安全或不存在".into());
-    }
-    let name = unique_config_name();
-    let next_config = create_protected_config_file(runtime_dir, &name, bytes, Some(CONFIG_SECURITY))?;
+    let next_config = replace_config_file_in_dir(runtime_dir, bytes, Some(CONFIG_SECURITY))?;
     let source_str = new_source.map(|p| p.to_string_lossy().to_string());
-    if let Err(err) = write_service_config_paths(
+    write_service_config_paths(
         svc_name,
         &next_config.to_string_lossy(),
         source_str.as_deref(),
-    ) {
-        let _ = fs::remove_file(&next_config);
-        return Err(err);
-    }
+    )?;
     if current_config != next_config && current_config.parent() == Some(runtime_dir) {
         let _ = fs::remove_file(&current_config);
     }
@@ -3321,5 +3354,34 @@ mod tests {
         let shutdown_rx = handle.request_shutdown().unwrap();
         shutdown_rx.blocking_recv().unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn replace_config_file_writes_fixed_config_json_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "singboard-config-replace-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+
+        let first = replace_config_file_in_dir(&dir, b"{\"v\":1}", None).unwrap();
+        assert_eq!(first, dir.join(CONFIG_FILE_NAME));
+        assert_eq!(fs::read(&first).unwrap(), b"{\"v\":1}");
+
+        let second = replace_config_file_in_dir(&dir, b"{\"v\":2}", None).unwrap();
+        assert_eq!(second, dir.join(CONFIG_FILE_NAME));
+        assert_eq!(fs::read(&second).unwrap(), b"{\"v\":2}");
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![CONFIG_FILE_NAME.to_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
