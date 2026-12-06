@@ -14,8 +14,11 @@ STOP_TIMEOUT=60
 core_pid() {
   [ -f "$PID_FILE" ] || return 1
   pid=$(cat "$PID_FILE" 2>/dev/null)
-  [ -n "$pid" ] && [ -d "/proc/$pid" ] || return 1
-  case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ -d "/proc/$pid" ] || return 1
+  case "$(cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ')" in
     "$CORE "*) echo "$pid" ;;
     *) return 1 ;;
   esac

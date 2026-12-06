@@ -448,4 +448,11 @@ some trailing hint";
             None
         );
     }
+
+    #[test]
+    fn service_script_does_not_redirect_proc_directly_into_tr() {
+        let script = lf(SERVICE_SCRIPT);
+        assert!(script.contains("cat \"/proc/$pid/cmdline\" 2>/dev/null | tr '\\0' ' '"));
+        assert!(!script.contains("tr '\\0' ' ' < \"/proc/"));
+    }
 }

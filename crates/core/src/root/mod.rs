@@ -19,6 +19,42 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 const GRANT_TIMEOUT: Duration = Duration::from_secs(120);
 const LINE_BUFFER: usize = 256;
 
+#[cfg(unix)]
+fn set_cloexec_from(first_fd: libc::c_int) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first_fd as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur.min(65536 as libc::rlim_t) as libc::c_int
+    } else {
+        1024
+    };
+    for fd in first_fd..max_fd {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 struct Shell {
     child: Option<Child>,
     stdin: ChildStdin,
@@ -40,6 +76,12 @@ impl Shell {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            unsafe {
+                command.pre_exec(|| {
+                    set_cloexec_from(3);
+                    Ok(())
+                });
+            }
         }
         let mut child = command
             .spawn()
