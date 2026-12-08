@@ -165,4 +165,62 @@ void main() {
     expect(restoredColor.b, lessThan(0.3));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('默认极光背景在未设置壁纸时也能生成模糊背景并正常渲染液态玻璃卡片', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 600);
+    addTearDown(tester.view.reset);
+
+    ui.Image? observedBlur;
+    var dark = false;
+    late StateSetter setHostState;
+
+    await tester.pumpWidget(
+      StatefulBuilder(
+        builder: (_, setState) {
+          setHostState = setState;
+          return MaterialApp(
+            theme: ThemeData(
+              brightness: dark ? Brightness.dark : Brightness.light,
+            ),
+            home: GlassEnvironment(
+              tint: 0.25,
+              wallpaperPath: null,
+              wallpaperRevision: 0,
+              child: GlassBackdrop(
+                child: Builder(
+                  builder: (context) {
+                    observedBlur = GlassScope.of(context).blurredWallpaper;
+                    return const Center(
+                      child: SizedBox(
+                        width: 240,
+                        height: 120,
+                        child: GlassCard(child: SizedBox.expand()),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    final lightBlur = observedBlur;
+    expect(lightBlur, isNotNull);
+
+    setHostState(() => dark = true);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    expect(observedBlur, isNotNull);
+    expect(identical(observedBlur, lightBlur), isFalse);
+    expect(tester.takeException(), isNull);
+  });
 }

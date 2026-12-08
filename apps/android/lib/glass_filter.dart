@@ -76,8 +76,12 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
     });
   }
 
+  bool get _hasCustomWallpaper =>
+      widget.wallpaperPath != null && widget.wallpaperPath!.isNotEmpty;
+
   void _maybeRebuildBlur() {
-    if (_sourceImage == null || _currentScreen.isEmpty) return;
+    if (_currentScreen.isEmpty) return;
+    if (_hasCustomWallpaper && _sourceImage == null) return;
     final t = widget.tint.clamp(0.0, 1.0);
     final sizeChanged =
         _builtScreen == null ||
@@ -92,7 +96,8 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
   }
 
   void _scheduleBlur() {
-    if (_sourceImage == null || _currentScreen.isEmpty) return;
+    if (_currentScreen.isEmpty) return;
+    if (_hasCustomWallpaper && _sourceImage == null) return;
     if (_blurBusy) {
       _blurDirty = true;
       return;
@@ -106,24 +111,34 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
     try {
       while (mounted) {
         final source = _sourceImage;
+        final custom = _hasCustomWallpaper;
         final screen = _currentScreen;
         final dark = _currentDark;
         final t = widget.tint.clamp(0.0, 1.0);
         final rev = _revision;
-        if (source == null || screen.isEmpty) break;
+        if (screen.isEmpty || (custom && source == null)) break;
         _blurDirty = false;
-        final srcW = source.width;
-        final srcH = source.height;
         final screenSigma = _glassBlurSigma(t);
-        final maxSide = screenSigma <= 3.5
-            ? 1080.0
-            : screenSigma <= 10.0
-            ? 640.0
-            : 420.0;
-        final longest = math.max(srcW, srcH);
-        final down = longest > maxSide ? maxSide / longest : 1.0;
-        final w = math.max(1, (srcW * down).round());
-        final h = math.max(1, (srcH * down).round());
+        final int w;
+        final int h;
+        if (source != null) {
+          final srcW = source.width;
+          final srcH = source.height;
+          final maxSide = screenSigma <= 3.5
+              ? 1080.0
+              : screenSigma <= 10.0
+              ? 640.0
+              : 420.0;
+          final longest = math.max(srcW, srcH);
+          final down = longest > maxSide ? maxSide / longest : 1.0;
+          w = math.max(1, (srcW * down).round());
+          h = math.max(1, (srcH * down).round());
+        } else {
+          final longest = math.max(screen.width, screen.height);
+          final down = longest > 480.0 ? 480.0 / longest : 1.0;
+          w = math.max(1, (screen.width * down).round());
+          h = math.max(1, (screen.height * down).round());
+        }
         final coverScale = math
             .max(screen.width / w, screen.height / h)
             .clamp(0.01, 100.0);
@@ -163,19 +178,28 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
         );
         final colors = SingboardColors(dark);
         final rect = Offset.zero & Size(w.toDouble(), h.toDouble());
-        final srcRect = Offset.zero & Size(srcW.toDouble(), srcH.toDouble());
         final recorder = ui.PictureRecorder();
         final canvas = ui.Canvas(recorder, rect);
         canvas.drawRect(rect, Paint()..color = colors.page);
         canvas.saveLayer(rect, Paint()..imageFilter = filter);
-        canvas.drawRect(rect, Paint()..color = colors.page);
-        canvas.drawImageRect(
-          source,
-          srcRect,
-          rect,
-          Paint()..filterQuality = FilterQuality.medium,
-        );
-        canvas.drawRect(rect, Paint()..color = colors.backdropVeil);
+        if (source != null) {
+          final srcRect =
+              Offset.zero &
+              Size(source.width.toDouble(), source.height.toDouble());
+          canvas.drawRect(rect, Paint()..color = colors.page);
+          canvas.drawImageRect(
+            source,
+            srcRect,
+            rect,
+            Paint()..filterQuality = FilterQuality.medium,
+          );
+          canvas.drawRect(rect, Paint()..color = colors.backdropVeil);
+        } else {
+          _DefaultAuroraPainter(
+            dark,
+            scale: w / screen.width,
+          ).paint(canvas, rect.size);
+        }
         canvas.restore();
         final picture = recorder.endRecording();
         ui.Image? next;
@@ -184,8 +208,13 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
         } finally {
           picture.dispose();
         }
-        if (!mounted || rev != _revision) {
+        if (!mounted) {
           next.dispose();
+          break;
+        }
+        if (rev != _revision) {
+          next.dispose();
+          if (_blurDirty) continue;
           break;
         }
         final old = _blurredImage;
@@ -222,6 +251,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment> {
       _builtScreen = null;
       _disposeLater(oldSource);
       _disposeLater(oldBlur);
+      _scheduleBlur();
       return;
     }
     ui.Codec? codec;
@@ -433,11 +463,13 @@ class _WallpaperGlass extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
+    final dark = SingboardColors.of(context).dark;
     return _BlurredWallpaperBox(
       image: image,
       radius: radius,
       tint: tint,
       refract: refract,
+      dark: dark,
       screenSize: screenSize,
       child: RepaintBoundary(child: child),
     );
@@ -449,6 +481,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
   final double radius;
   final double tint;
   final bool refract;
+  final bool dark;
   final Size screenSize;
 
   const _BlurredWallpaperBox({
@@ -456,6 +489,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
     required this.radius,
     required this.tint,
     required this.refract,
+    required this.dark,
     required this.screenSize,
     required super.child,
   });
@@ -467,6 +501,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
         radius: radius,
         tint: tint,
         refract: refract,
+        dark: dark,
         screenSize: screenSize,
       );
 
@@ -480,6 +515,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
       ..radius = radius
       ..tint = tint
       ..refract = refract
+      ..dark = dark
       ..screenSize = screenSize;
   }
 }
@@ -494,11 +530,13 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     required double radius,
     required double tint,
     required bool refract,
+    required bool dark,
     required Size screenSize,
   }) : _image = image,
        _radius = radius,
        _tint = tint,
        _refract = refract,
+       _dark = dark,
        _screenSize = screenSize;
 
   ui.FragmentShader? _shader;
@@ -530,6 +568,13 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
   set refract(bool value) {
     if (_refract == value) return;
     _refract = value;
+    markNeedsPaint();
+  }
+
+  bool _dark;
+  set dark(bool value) {
+    if (_dark == value) return;
+    _dark = value;
     markNeedsPaint();
   }
 
@@ -604,6 +649,7 @@ class _WallpaperGlassLayer extends Layer {
   double? _cachedRadius;
   double? _cachedTint;
   bool? _cachedRefract;
+  bool? _cachedDark;
   Size? _cachedScreenSize;
 
   @override
@@ -631,6 +677,7 @@ class _WallpaperGlassLayer extends Layer {
     final radius = _renderObject._radius;
     final tint = _renderObject._tint;
     final refract = _renderObject._refract;
+    final dark = _renderObject._dark;
     final clampedRadius = math.min(
       radius,
       math.min(_size.width, _size.height) * 0.5,
@@ -652,6 +699,7 @@ class _WallpaperGlassLayer extends Layer {
         _cachedRadius == radius &&
         _cachedTint == tint &&
         _cachedRefract == refract &&
+        _cachedDark == dark &&
         _cachedScreenSize == screenSize;
     if (!unchanged) {
       final scale = math.max(
@@ -667,10 +715,10 @@ class _WallpaperGlassLayer extends Layer {
       if (shader != null) {
         final rim = math.min(
           clampedRadius,
-          math.min(18.0, math.min(_size.width, _size.height) * 0.24),
+          math.min(20.0, math.min(_size.width, _size.height) * 0.26),
         );
-        final amount = math.min(rim * 0.36 * lens, 7.0 * lens);
-        final spread = 0.03 * lens;
+        final amount = math.min(rim * 0.42 * lens, 8.5 * lens);
+        final spread = 0.042 * lens;
         shader
           ..setFloat(0, _size.width)
           ..setFloat(1, _size.height)
@@ -682,6 +730,8 @@ class _WallpaperGlassLayer extends Layer {
           ..setFloat(7, rim)
           ..setFloat(8, amount)
           ..setFloat(9, spread)
+          ..setFloat(10, lens)
+          ..setFloat(11, dark ? 1.0 : 0.0)
           ..setImageSampler(0, image, filterQuality: FilterQuality.low);
         final localRRect = RRect.fromRectAndRadius(
           Offset.zero & _size,
@@ -720,6 +770,7 @@ class _WallpaperGlassLayer extends Layer {
       _cachedRadius = radius;
       _cachedTint = tint;
       _cachedRefract = refract;
+      _cachedDark = dark;
       _cachedScreenSize = screenSize;
     }
     builder.addPicture(Offset.zero, _picture!);
@@ -742,7 +793,7 @@ class _WallpaperGlassLayer extends Layer {
 
 class _GlassFilter extends StatefulWidget {
   final Widget child;
-  final double blur, radius, rim, amount, spread, depth;
+  final double blur, radius, rim, amount, spread, depth, specular, lightShift;
   final bool lens;
   const _GlassFilter({
     required this.child,
@@ -752,6 +803,8 @@ class _GlassFilter extends StatefulWidget {
     this.amount = 24,
     this.spread = .06,
     this.depth = 0,
+    this.specular = 1.0,
+    this.lightShift = 0.0,
     this.lens = true,
   });
 
@@ -835,13 +888,19 @@ class _GlassFilterState extends State<_GlassFilter> {
         inner: ui.ImageFilter.blur(sigmaX: widget.blur, sigmaY: widget.blur),
       );
     if (shader != null) {
+      final dark = SingboardColors.of(context).dark;
+      final effectiveSpecular =
+          widget.specular * (widget.blur > 0 ? lensStrength : 1.0);
       shader
         ..setFloat(2, MediaQuery.devicePixelRatioOf(context))
         ..setFloat(3, widget.radius)
         ..setFloat(4, widget.rim)
         ..setFloat(5, effectiveAmount)
         ..setFloat(6, widget.spread * (widget.blur > 0 ? lensStrength : 1.0))
-        ..setFloat(7, widget.depth);
+        ..setFloat(7, widget.depth)
+        ..setFloat(8, effectiveSpecular)
+        ..setFloat(9, dark ? 1.0 : 0.0)
+        ..setFloat(10, widget.lightShift);
       filter = ui.ImageFilter.compose(
         outer: ui.ImageFilter.shader(shader),
         inner: filter,

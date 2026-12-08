@@ -456,7 +456,8 @@ class GlassScope extends InheritedWidget {
 
 class _DefaultAuroraPainter extends CustomPainter {
   final bool dark;
-  const _DefaultAuroraPainter(this.dark);
+  final double scale;
+  const _DefaultAuroraPainter(this.dark, {this.scale = 1.0});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -526,7 +527,7 @@ class _DefaultAuroraPainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = size.height * .18
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 48)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 48 * scale)
         ..color = dark
             ? const Color(0x1F60B8FF)
             : const Color(0x52FFFFFF),
@@ -534,7 +535,8 @@ class _DefaultAuroraPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DefaultAuroraPainter old) => old.dark != dark;
+  bool shouldRepaint(_DefaultAuroraPainter old) =>
+      old.dark != dark || old.scale != scale;
 }
 
 class _GlassBackdropHost extends InheritedWidget {
@@ -709,24 +711,28 @@ class GlassCard extends StatelessWidget {
         ? (popover ? math.max(_glassBlurSigma(t), 22.0) : _glassBlurSigma(t))
         : 0.0;
     final bg = tintColor ?? c.glassRgb.withValues(alpha: alpha);
-    final border =
-        borderColor ??
-        Colors.white.withValues(
-          alpha: c.dark ? (0.20 + 0.18 * lens) : (0.64 + 0.30 * lens),
-        );
     final shape = BorderRadius.circular(radius);
-    if (!popover && scope.hasWallpaper) {
+    final rimPainter = _GlassRimPainter(
+      radius: radius,
+      dark: c.dark,
+      specular: lens,
+      borderColor: borderColor,
+    );
+    if (!popover && (scope.hasWallpaper || scope.blurredWallpaper != null)) {
       final wallpaper = scope.blurredWallpaper;
-      final cardBox = Container(
-        decoration: BoxDecoration(
-          color: wallpaper == null
-              ? (tintColor ?? c.glassRgb.withValues(alpha: scope.alpha(alpha, 0.72)))
-              : bg,
-          image: scope.grain,
-          borderRadius: shape,
-          border: Border.all(color: border, width: 1.0),
+      final cardBox = CustomPaint(
+        foregroundPainter: rimPainter,
+        child: Container(
+          decoration: BoxDecoration(
+            color: wallpaper == null
+                ? (tintColor ??
+                      c.glassRgb.withValues(alpha: scope.alpha(alpha, 0.72)))
+                : bg,
+            image: scope.grain,
+            borderRadius: shape,
+          ),
+          child: Padding(padding: padding, child: child),
         ),
-        child: Padding(padding: padding, child: child),
       );
       return DecoratedBox(
         decoration: BoxDecoration(
@@ -751,21 +757,23 @@ class GlassCard extends StatelessWidget {
     }
     if (!useBackdrop) {
       return RepaintBoundary(
-        child: Container(
-          decoration: BoxDecoration(
-            color: bg,
-            image: scope.grain,
-            borderRadius: shape,
-            border: Border.all(color: border, width: 0.5),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: c.dark ? .30 : .08),
-                blurRadius: 16,
-                offset: const Offset(0, 4),
-              ),
-            ],
+        child: CustomPaint(
+          foregroundPainter: rimPainter,
+          child: Container(
+            decoration: BoxDecoration(
+              color: bg,
+              image: scope.grain,
+              borderRadius: shape,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: c.dark ? .30 : .08),
+                  blurRadius: 16,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Padding(padding: padding, child: child),
           ),
-          child: Padding(padding: padding, child: child),
         ),
       );
     }
@@ -785,20 +793,25 @@ class GlassCard extends StatelessWidget {
             child: child,
           )
         : child;
-    final box = Container(
-      decoration: BoxDecoration(
-        color: bg,
-        image: scope.grain,
-        borderRadius: shape,
-        border: Border.all(color: border, width: 1.0),
+    final box = CustomPaint(
+      foregroundPainter: rimPainter,
+      child: Container(
+        decoration: BoxDecoration(
+          color: bg,
+          image: scope.grain,
+          borderRadius: shape,
+        ),
+        child: Padding(padding: padding, child: innerChild),
       ),
-      child: Padding(padding: padding, child: innerChild),
     );
     final clipped = ClipRRect(
       borderRadius: shape,
       child: blur > 0
           ? _GlassFilter(
-              blur: blur, radius: radius, rim: popover ? 18 : 20, amount: popover ? 9 : 10,
+              blur: blur,
+              radius: radius,
+              rim: popover ? 18 : 20,
+              amount: popover ? 9 : 10,
               child: box,
             )
           : box,
@@ -842,6 +855,104 @@ class GlassCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class _GlassRimPainter extends CustomPainter {
+  const _GlassRimPainter({
+    required this.radius,
+    required this.dark,
+    required this.specular,
+    this.borderColor,
+    this.lightShift = 0.0,
+  });
+
+  final double radius;
+  final bool dark;
+  final double specular;
+  final Color? borderColor;
+  final double lightShift;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    const strokeWidth = 1.0;
+    final clampedR = math.min(radius, math.min(size.width, size.height) * 0.5);
+    final spec = specular.clamp(0.0, 1.0);
+    final shift = lightShift.clamp(-1.0, 1.0);
+    final rect = Offset.zero & size;
+    final outer = RRect.fromRectAndRadius(
+      rect.deflate(strokeWidth * 0.5),
+      Radius.circular(math.max(0.0, clampedR - strokeWidth * 0.5)),
+    );
+    if (borderColor != null) {
+      canvas.drawRRect(
+        outer,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = strokeWidth
+          ..color = borderColor!,
+      );
+    }
+    final specScale = borderColor != null ? 0.55 : 1.0;
+    final keyA =
+        ((dark ? (0.34 + 0.24 * spec) : (0.76 + 0.20 * spec)) * specScale)
+            .clamp(0.0, 1.0);
+    final midA =
+        ((dark ? (0.08 + 0.06 * spec) : (0.20 + 0.14 * spec)) * specScale)
+            .clamp(0.0, 1.0);
+    final lowA =
+        ((dark ? (0.06 + 0.05 * spec) : (0.14 + 0.12 * spec)) * specScale)
+            .clamp(0.0, 1.0);
+    final bounceA =
+        ((dark ? (0.18 + 0.14 * spec) : (0.44 + 0.22 * spec)) * specScale)
+            .clamp(0.0, 1.0);
+    final rimPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..shader = LinearGradient(
+        begin: Alignment(-1.0 + shift * 0.45, -1.0),
+        end: Alignment(1.0 + shift * 0.45, 1.0),
+        stops: const [0.0, 0.34, 0.68, 1.0],
+        colors: [
+          Colors.white.withValues(alpha: keyA),
+          Colors.white.withValues(alpha: midA),
+          Colors.white.withValues(alpha: lowA),
+          Colors.white.withValues(alpha: bounceA),
+        ],
+      ).createShader(rect);
+    canvas.drawRRect(outer, rimPaint);
+    if (spec > 0.05 && size.width > 24 && size.height > 24) {
+      final innerInset = strokeWidth + 0.5;
+      final inner = RRect.fromRectAndRadius(
+        rect.deflate(innerInset),
+        Radius.circular(math.max(0.0, clampedR - innerInset)),
+      );
+      final bevelA =
+          ((dark ? 0.16 * spec : 0.48 * spec) * specScale).clamp(0.0, 1.0);
+      final bevelPaint = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.85
+        ..shader = LinearGradient(
+          begin: Alignment(-0.85 + shift * 0.35, -1.0),
+          end: const Alignment(0.35, 0.45),
+          stops: const [0.0, 0.55, 1.0],
+          colors: [
+            Colors.white.withValues(alpha: bevelA),
+            Colors.white.withValues(alpha: 0.0),
+            Colors.white.withValues(alpha: 0.0),
+          ],
+        ).createShader(rect);
+      canvas.drawRRect(inner, bevelPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_GlassRimPainter old) =>
+      old.radius != radius ||
+      old.dark != dark ||
+      (old.specular - specular).abs() > 0.005 ||
+      old.borderColor != borderColor ||
+      (old.lightShift - lightShift).abs() > 0.005;
 }
 
 class _GlassCardShadow extends CustomPainter {

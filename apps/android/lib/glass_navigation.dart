@@ -315,35 +315,25 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                           blur: _glassBlurSigma(scope.tint),
                           rim: 20,
                           amount: 10,
-                          spread: 0.035,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: c.glassRgb.withValues(
-                                    alpha: barAlpha,
-                                  ),
-                                  image: scope.grain,
-                                  borderRadius: BorderRadius.circular(32),
-                                  border: Border.all(
-                                    width: 1.0,
-                                    color: Colors.white.withValues(
-                                      alpha: c.dark
-                                          ? (0.20 +
-                                                0.18 *
-                                                    _glassLensStrength(
-                                                      scope.tint,
-                                                    ))
-                                          : (0.64 +
-                                                0.30 *
-                                                    _glassLensStrength(
-                                                      scope.tint,
-                                                    )),
+                          spread: 0.04,
+                          child: CustomPaint(
+                            foregroundPainter: _GlassRimPainter(
+                              radius: 32,
+                              dark: c.dark,
+                              specular: _glassLensStrength(scope.tint),
+                            ),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: c.glassRgb.withValues(
+                                      alpha: barAlpha,
                                     ),
+                                    image: scope.grain,
+                                    borderRadius: BorderRadius.circular(32),
                                   ),
                                 ),
-                              ),
                               if (_glow.value > .001)
                                 DecoratedBox(
                                   decoration: BoxDecoration(
@@ -376,21 +366,33 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                     amount: 14 * press,
                                     spread: .08,
                                     depth: 1,
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: Color.lerp(
-                                          navSel.bg,
-                                          Colors.black.withValues(alpha: .04),
+                                    specular: 0.45 + 0.55 * press,
+                                    lightShift: (2 * box.center.dx / width - 1)
+                                        .clamp(-1.0, 1.0),
+                                    child: CustomPaint(
+                                      foregroundPainter: _GlassRimPainter(
+                                        radius: 99,
+                                        dark: c.dark,
+                                        specular: 0.35 + 0.65 * press,
+                                        borderColor: Color.lerp(
+                                          navSel.border,
+                                          Colors.white.withValues(alpha: .35),
                                           press,
                                         ),
-                                        borderRadius: BorderRadius.circular(99),
-                                        border: Border.all(
-                                          width: 1,
+                                        lightShift:
+                                            (2 * box.center.dx / width - 1)
+                                                .clamp(-1.0, 1.0),
+                                      ),
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
                                           color: Color.lerp(
-                                            navSel.border,
-                                            Colors.white.withValues(alpha: .45),
+                                            navSel.bg,
+                                            Colors.black.withValues(alpha: .04),
                                             press,
-                                          )!,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            99,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -469,7 +471,8 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                     ),
                   ),
                 ),
-              );
+              ),
+            );
             },
           ),
         ),
