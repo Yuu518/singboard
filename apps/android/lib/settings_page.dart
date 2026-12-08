@@ -2339,7 +2339,7 @@ class _SettingsPageState extends State<SettingsPage>
         .toList();
     final currentMode = config['mode'] as String? ?? '';
     final root = prefs['nativeRootEnabled'] == true;
-    final version = widget.summary['version']?.toString() ?? '';
+    final version = widget.summary['version']?.toString().trim() ?? '';
     final hasWallpaper = widget.wallpaperPath?.isNotEmpty == true;
     final start = _startPage(prefs);
     final work = prefs['workingDir'] as String? ?? '';
@@ -2444,7 +2444,11 @@ class _SettingsPageState extends State<SettingsPage>
                                   Text(
                                     version.isEmpty
                                         ? '未检测'
-                                        : 'sing-box $version',
+                                        : (version.toLowerCase().startsWith(
+                                                'sing-box',
+                                              )
+                                              ? version
+                                              : 'sing-box $version'),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
