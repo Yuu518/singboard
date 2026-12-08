@@ -2,7 +2,8 @@ use gpui::{prelude::*, *};
 use image::{Frame, Rgba, RgbaImage};
 use std::f32::consts::PI;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 struct Bloom {
     cx: f32,
@@ -1532,92 +1533,51 @@ pub fn card_layer(wash: gpui::Rgba, radius: Pixels, minimum_alpha: f32) -> impl 
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
             let clamped = px(r);
+            let rim = r.min(20.0).min(w * 0.24).min(h * 0.24);
             let painted = if lens > 0.02 && w > 64. && h > 64. && r >= 6. {
-                let rim = r.min(20.0).min(w * 0.24).min(h * 0.24);
                 let disp = (rim * 0.52 * lens).min(11. * lens);
-                let a = ((rim - disp) / rim).clamp(0.42, 1.0);
                 let x0 = f32::from(bounds.origin.x);
                 let y0 = f32::from(bounds.origin.y);
-                let x1 = x0 + w;
-                let y1 = y0 + h;
                 let sf = window.scale_factor().max(1.);
                 let snap = |v: f32| (v * sf).round() / sf;
-                let ix0 = snap(x0 + rim);
-                let iy0 = snap(y0 + rim);
-                let ix1 = snap(x1 - rim);
-                let iy1 = snap(y1 - rim);
-                let cx0 = f32::from(cover.origin.x);
-                let cy0 = f32::from(cover.origin.y);
-                let cw = f32::from(cover.size.width);
-                let ch = f32::from(cover.size.height);
-                let warp = |pivot: f32, origin: f32, len: f32| -> (Pixels, Pixels) {
-                    (px(pivot - (pivot - origin) / a), px(len / a))
-                };
-                let (wx_l, ww_l) = warp(ix0, cx0, cw);
-                let (wx_r, ww_r) = warp(ix1, cx0, cw);
-                let (wy_t, wh_t) = warp(iy0, cy0, ch);
-                let (wy_b, wh_b) = warp(iy1, cy0, ch);
+                let columns = lens_axis(
+                    x0,
+                    x0 + w,
+                    rim,
+                    disp,
+                    f32::from(cover.origin.x),
+                    f32::from(cover.size.width),
+                    snap,
+                );
+                let rows = lens_axis(
+                    y0,
+                    y0 + h,
+                    rim,
+                    disp,
+                    f32::from(cover.origin.y),
+                    f32::from(cover.size.height),
+                    snap,
+                );
                 let parent_clip = window.content_mask().bounds;
                 let mut ok = false;
-                let mut paint_slice = |clip: Bounds<Pixels>, img_bounds: Bounds<Pixels>| {
-                    let masked = clip.intersect(&parent_clip);
-                    if masked.size.width <= px(0.) || masked.size.height <= px(0.) {
-                        return;
+                for &(sx0, sx1, ix, iw) in &columns {
+                    for &(sy0, sy1, iy, ih) in &rows {
+                        if sx1 <= sx0 || sy1 <= sy0 {
+                            continue;
+                        }
+                        let clip = Bounds::new(point(px(sx0), px(sy0)), size(px(sx1 - sx0), px(sy1 - sy0)))
+                            .intersect(&parent_clip);
+                        if clip.size.width <= px(0.) || clip.size.height <= px(0.) {
+                            continue;
+                        }
+                        let img_bounds = Bounds::new(point(px(ix), px(iy)), size(px(iw), px(ih)));
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                            ok |= window
+                                .paint_image(bounds, img_bounds, clamped.into(), image.clone(), 0, false)
+                                .is_ok();
+                        });
                     }
-                    window.with_content_mask(Some(ContentMask { bounds: masked }), |window| {
-                        ok |= window
-                            .paint_image(bounds, img_bounds, clamped.into(), image.clone(), 0, false)
-                            .is_ok();
-                    });
-                };
-                let mid_w = (ix1 - ix0).max(0.);
-                let mid_h = (iy1 - iy0).max(0.);
-                let left_w = (ix0 - x0).max(0.);
-                let right_w = (x1 - ix1).max(0.);
-                let top_h = (iy0 - y0).max(0.);
-                let bot_h = (y1 - iy1).max(0.);
-                if mid_w > 0. && mid_h > 0. {
-                    paint_slice(
-                        Bounds::new(point(px(ix0), px(iy0)), size(px(mid_w), px(mid_h))),
-                        cover,
-                    );
                 }
-                if mid_w > 0. {
-                    paint_slice(
-                        Bounds::new(point(px(ix0), px(y0)), size(px(mid_w), px(top_h))),
-                        Bounds::new(point(cover.origin.x, wy_t), size(cover.size.width, wh_t)),
-                    );
-                    paint_slice(
-                        Bounds::new(point(px(ix0), px(iy1)), size(px(mid_w), px(bot_h))),
-                        Bounds::new(point(cover.origin.x, wy_b), size(cover.size.width, wh_b)),
-                    );
-                }
-                if mid_h > 0. {
-                    paint_slice(
-                        Bounds::new(point(px(x0), px(iy0)), size(px(left_w), px(mid_h))),
-                        Bounds::new(point(wx_l, cover.origin.y), size(ww_l, cover.size.height)),
-                    );
-                    paint_slice(
-                        Bounds::new(point(px(ix1), px(iy0)), size(px(right_w), px(mid_h))),
-                        Bounds::new(point(wx_r, cover.origin.y), size(ww_r, cover.size.height)),
-                    );
-                }
-                paint_slice(
-                    Bounds::new(point(px(x0), px(y0)), size(px(left_w), px(top_h))),
-                    Bounds::new(point(wx_l, wy_t), size(ww_l, wh_t)),
-                );
-                paint_slice(
-                    Bounds::new(point(px(ix1), px(y0)), size(px(right_w), px(top_h))),
-                    Bounds::new(point(wx_r, wy_t), size(ww_r, wh_t)),
-                );
-                paint_slice(
-                    Bounds::new(point(px(x0), px(iy1)), size(px(left_w), px(bot_h))),
-                    Bounds::new(point(wx_l, wy_b), size(ww_l, wh_b)),
-                );
-                paint_slice(
-                    Bounds::new(point(px(ix1), px(iy1)), size(px(right_w), px(bot_h))),
-                    Bounds::new(point(wx_r, wy_b), size(ww_r, wh_b)),
-                );
                 ok
             } else {
                 window
@@ -1626,59 +1586,304 @@ pub fn card_layer(wash: gpui::Rgba, radius: Pixels, minimum_alpha: f32) -> impl 
             };
             if painted {
                 let dark = cx.global::<crate::theme::Appearance>().dark;
-                let rim_alpha = if dark {
-                    0.22 + 0.18 * lens
-                } else {
-                    0.66 + 0.28 * lens
-                };
-                let rim = rgba(0xffffff00 | ((rim_alpha * 255.).round() as u32));
                 window.paint_quad(quad(
                     bounds,
                     clamped,
                     color,
-                    px(1.),
-                    rim,
+                    px(0.),
+                    transparent_black(),
                     BorderStyle::Solid,
                 ));
-                if lens > 0.05 && w > 24. && h > 24. {
-                    let catchlight = [
-                        BoxShadow {
-                            color: hsla(0., 0., 1., if dark { 0.28 * lens } else { 0.72 * lens }),
-                            offset: point(px(0.), px(1.5)),
-                            blur_radius: px(3.),
-                            spread_radius: px(-0.5),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            color: hsla(0., 0., 1., if dark { 0.10 * lens } else { 0.30 * lens }),
-                            offset: point(px(0.), px(-1.)),
-                            blur_radius: px(2.5),
-                            spread_radius: px(-0.5),
-                            inset: true,
-                        },
-                    ];
-                    window.paint_inset_shadows(bounds, clamped.into(), &catchlight);
-                    let bevel_alpha = if dark { 0.14 * lens } else { 0.38 * lens };
-                    let bevel = rgba(0xffffff00 | ((bevel_alpha * 255.).round() as u32));
-                    let inner = Bounds::new(
-                        point(bounds.origin.x + px(1.), bounds.origin.y + px(1.)),
-                        size(bounds.size.width - px(2.), bounds.size.height - px(2.)),
-                    );
-                    window.paint_quad(quad(
-                        inner,
-                        px((r - 1.).max(0.)),
-                        transparent_black(),
-                        px(1.25),
-                        bevel,
-                        BorderStyle::Solid,
-                    ));
-                }
+                paint_rim_light(window, bounds, r, rim, dark, lens);
             }
         },
     )
     .absolute()
     .inset_0()
     .size_full()
+}
+
+const LENS_BANDS: usize = 3;
+
+fn lens_bend(t: f32) -> f32 {
+    t * t * (0.55 + 0.45 * t * t)
+}
+
+fn lens_axis(
+    start: f32,
+    end: f32,
+    rim: f32,
+    disp: f32,
+    cover_origin: f32,
+    cover_len: f32,
+    snap: impl Fn(f32) -> f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let step = rim / LENS_BANDS as f32;
+    let source = |e: f32| e + disp * lens_bend(1. - e / rim);
+    let scale = |k: usize| {
+        let e0 = step * k as f32;
+        ((source(e0 + step) - source(e0)) / step).clamp(0.35, 1.)
+    };
+    let place = |screen: f32, src: f32, a: f32| (screen - (src - cover_origin) / a, cover_len / a);
+    let lead_inner = snap(start + rim);
+    let trail_inner = snap(end - rim);
+    let mut segments = Vec::with_capacity(2 * LENS_BANDS + 1);
+    let mut src = lead_inner;
+    for k in (0..LENS_BANDS).rev() {
+        let inner = snap(start + step * (k + 1) as f32);
+        let outer = snap(start + step * k as f32);
+        let a = scale(k);
+        let (o, len) = place(inner, src, a);
+        segments.push((outer, inner, o, len));
+        src -= a * (inner - outer);
+    }
+    segments.reverse();
+    segments.push((lead_inner, trail_inner, cover_origin, cover_len));
+    let mut src = trail_inner;
+    for k in (0..LENS_BANDS).rev() {
+        let inner = snap(end - step * (k + 1) as f32);
+        let outer = snap(end - step * k as f32);
+        let a = scale(k);
+        let (o, len) = place(inner, src, a);
+        segments.push((inner, outer, o, len));
+        src += a * (outer - inner);
+    }
+    segments
+}
+
+const RIM_KEY: (f32, f32) = (-0.6222, -0.7828);
+const RIM_BEVEL: (f32, f32) = (1.075, 1.925);
+
+#[derive(Clone, Copy)]
+struct RimLevels {
+    line: f32,
+    caustic: f32,
+    bevel: f32,
+}
+
+impl RimLevels {
+    fn new(dark: bool, spec: f32) -> Self {
+        let spec = spec.clamp(0., 1.);
+        if dark {
+            Self {
+                line: 0.34 + 0.24 * spec,
+                caustic: 0.24 * spec,
+                bevel: 0.16 * spec,
+            }
+        } else {
+            Self {
+                line: 0.76 + 0.20 * spec,
+                caustic: 0.30 * spec,
+                bevel: 0.48 * spec,
+            }
+        }
+    }
+}
+
+fn rim_intensity(nx: f32, ny: f32) -> (f32, f32) {
+    let d = nx * RIM_KEY.0 + ny * RIM_KEY.1;
+    let key = d.max(0.).powf(2.2);
+    let bounce = (-d).max(0.).powf(3.) * 0.48;
+    (0.14 + 0.86 * (key + bounce), key)
+}
+
+fn coverage(e: f32, from: f32, to: f32) -> f32 {
+    ((e + 0.5).min(to) - (e - 0.5).max(from)).clamp(0., 1.)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RimKey {
+    radius: u32,
+    reach: u32,
+    scale: u32,
+    dark: bool,
+    spec: u8,
+}
+
+impl RimKey {
+    fn radius(self) -> f32 {
+        self.radius as f32 / 4.
+    }
+
+    fn reach(self) -> f32 {
+        self.reach as f32 / 4.
+    }
+
+    fn scale(self) -> f32 {
+        self.scale as f32 / 100.
+    }
+
+    fn spec(self) -> f32 {
+        f32::from(self.spec) / 16.
+    }
+
+    fn tile(self) -> u32 {
+        ((self.radius().max(self.reach()) + 2.) * self.scale()).ceil() as u32
+    }
+}
+
+fn bake_rim_corner(key: RimKey, right: bool, bottom: bool) -> Arc<RenderImage> {
+    let r = key.radius();
+    let reach = key.reach().max(0.01);
+    let sf = key.scale();
+    let levels = RimLevels::new(key.dark, key.spec());
+    let tile = key.tile();
+    let image = RgbaImage::from_fn(tile, tile, |i, j| {
+        let col = if right { tile - 1 - i } else { i };
+        let row = if bottom { tile - 1 - j } else { j };
+        let x = (col as f32 + 0.5) / sf;
+        let y = (row as f32 + 0.5) / sf;
+        let qx = r - x;
+        let qy = r - y;
+        let (d, nx, ny) = if qx > 0. && qy > 0. {
+            let len = (qx * qx + qy * qy).sqrt();
+            if len > 1e-4 {
+                (len - r, -qx / len, -qy / len)
+            } else {
+                (-r, -std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2)
+            }
+        } else if qx > qy {
+            (qx - r, -1., 0.)
+        } else {
+            (qy - r, 0., -1.)
+        };
+        let nx = if right { -nx } else { nx };
+        let ny = if bottom { -ny } else { ny };
+        let e = -d;
+        let ed = e * sf;
+        let (intensity, key_light) = rim_intensity(nx, ny);
+        let line = coverage(ed, 0., sf) * levels.line * intensity;
+        let bevel = coverage(ed, RIM_BEVEL.0 * sf, RIM_BEVEL.1 * sf) * levels.bevel * key_light;
+        let caustic =
+            (ed + 0.5).clamp(0., 1.) * levels.caustic * intensity * (1. - e / reach).max(0.);
+        let alpha = 1. - (1. - line) * (1. - bevel) * (1. - caustic);
+        Rgba([255, 255, 255, (alpha * 255.).round().clamp(0., 255.) as u8])
+    });
+    render_image(image)
+}
+
+type RimCorners = Arc<[Arc<RenderImage>; 4]>;
+
+fn rim_corners(key: RimKey) -> RimCorners {
+    static CORNERS: OnceLock<Mutex<HashMap<RimKey, RimCorners>>> = OnceLock::new();
+    let cache = CORNERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new([
+                bake_rim_corner(key, false, false),
+                bake_rim_corner(key, true, false),
+                bake_rim_corner(key, false, true),
+                bake_rim_corner(key, true, true),
+            ])
+        })
+        .clone()
+}
+
+fn paint_rim_light(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, rim: f32, dark: bool, spec: f32) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w < 4. || h < 4. {
+        return;
+    }
+    let sf = window.scale_factor().max(1.);
+    let reach = (rim * 0.84).max(0.);
+    let key = RimKey {
+        radius: (radius * 4.).round() as u32,
+        reach: (reach * 4.).round() as u32,
+        scale: (sf * 100.).round() as u32,
+        dark,
+        spec: (spec.clamp(0., 1.) * 16.).round() as u8,
+    };
+    let levels = RimLevels::new(dark, key.spec());
+    let reach = key.reach();
+    let tile = key.tile() as f32 / key.scale();
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    let corners = rim_corners(key);
+    let half_w = w * 0.5;
+    let half_h = h * 0.5;
+    let visible_w = tile.min(half_w);
+    let visible_h = tile.min(half_h);
+    let places = [
+        (x0, y0, x0, y0),
+        (x1 - tile, y0, x1 - visible_w, y0),
+        (x0, y1 - tile, x0, y1 - visible_h),
+        (x1 - tile, y1 - tile, x1 - visible_w, y1 - visible_h),
+    ];
+    for (image, (tx, ty, vx, vy)) in corners.iter().zip(places) {
+        let _ = window.paint_image(
+            Bounds::new(point(px(vx), px(vy)), size(px(visible_w), px(visible_h))),
+            Bounds::new(point(px(tx), px(ty)), size(px(tile), px(tile))),
+            Corners::all(px(0.)),
+            image.clone(),
+            0,
+            false,
+        );
+    }
+    let white = |alpha: f32| hsla(0., 0., 1., alpha.clamp(0., 1.));
+    let span_w = w - 2. * tile;
+    let span_h = h - 2. * tile;
+    let edges = [
+        (0., -1., 180., span_w > 0.),
+        (0., 1., 0., span_w > 0.),
+        (-1., 0., 90., span_h > 0.),
+        (1., 0., 270., span_h > 0.),
+    ];
+    for (nx, ny, angle, visible) in edges {
+        if !visible {
+            continue;
+        }
+        let (intensity, key_light) = rim_intensity(nx, ny);
+        let strip = |from: f32, to: f32| -> Bounds<Pixels> {
+            if ny < 0. {
+                Bounds::new(point(px(x0 + tile), px(y0 + from)), size(px(span_w), px(to - from)))
+            } else if ny > 0. {
+                Bounds::new(point(px(x0 + tile), px(y1 - to)), size(px(span_w), px(to - from)))
+            } else if nx < 0. {
+                Bounds::new(point(px(x0 + from), px(y0 + tile)), size(px(to - from), px(span_h)))
+            } else {
+                Bounds::new(point(px(x1 - to), px(y0 + tile)), size(px(to - from), px(span_h)))
+            }
+        };
+        let caustic = levels.caustic * intensity;
+        if caustic > 0.002 && reach > 0.5 {
+            window.paint_quad(quad(
+                strip(0., reach),
+                px(0.),
+                linear_gradient(
+                    angle,
+                    linear_color_stop(white(caustic), 0.),
+                    linear_color_stop(white(0.), 1.),
+                ),
+                px(0.),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+        let bevel = levels.bevel * key_light;
+        if bevel > 0.002 {
+            window.paint_quad(quad(
+                strip(RIM_BEVEL.0, RIM_BEVEL.1),
+                px(0.),
+                white(bevel),
+                px(0.),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+        }
+        window.paint_quad(quad(
+            strip(0., 1.),
+            px(0.),
+            white(levels.line * intensity),
+            px(0.),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
+    }
 }
 
 pub fn control_layer(
@@ -1971,5 +2176,60 @@ mod tests {
         assert!(!mixed.header_tone_light);
         assert!(!mixed.contrast);
         assert!(mixed.busy);
+    }
+
+    #[test]
+    fn lens_bands_cover_the_card_and_sample_continuously_inward() {
+        let (start, end, rim, disp) = (100., 420., 18., 9.);
+        let (cover_origin, cover_len) = (-40., 1600.);
+        let segments = super::lens_axis(start, end, rim, disp, cover_origin, cover_len, |v| v);
+        assert_eq!(segments.len(), 2 * super::LENS_BANDS + 1);
+        let source = |(_, _, o, len): (f32, f32, f32, f32), x: f32| cover_origin + (x - o) * cover_len / len;
+        assert_eq!(segments[0].0, start);
+        assert_eq!(segments[segments.len() - 1].1, end);
+        for pair in segments.windows(2) {
+            assert!((pair[0].1 - pair[1].0).abs() < 1e-4);
+            let x = pair[0].1;
+            assert!((source(pair[0], x) - source(pair[1], x)).abs() < 1e-3);
+        }
+        let center = segments[super::LENS_BANDS];
+        assert!((source(center, 260.) - 260.).abs() < 1e-3);
+        assert!(source(segments[0], start) > start + 1.);
+        assert!(source(segments[segments.len() - 1], end) < end - 1.);
+        for (s0, s1, _, len) in segments {
+            assert!(s1 > s0);
+            assert!(len >= cover_len - 1e-3);
+        }
+    }
+
+    #[test]
+    fn rim_corners_meet_the_straight_edges_and_light_from_the_top_left() {
+        let key = super::RimKey {
+            radius: 18 * 4,
+            reach: 15 * 4,
+            scale: 100,
+            dark: false,
+            spec: 16,
+        };
+        let corners = super::rim_corners(key);
+        let tile = key.tile() as usize;
+        let alpha = |image: usize, x: usize, y: usize| corners[image].as_bytes(0).unwrap()[(y * tile + x) * 4 + 3];
+        let levels = super::RimLevels::new(false, 1.);
+        let (intensity, _) = super::rim_intensity(0., -1.);
+        let line = levels.line * intensity;
+        let caustic = levels.caustic * intensity * (1. - 0.5 / key.reach());
+        let edge = 1. - (1. - line) * (1. - caustic);
+        assert_eq!(alpha(0, tile - 1, 0), (edge * 255.).round() as u8);
+        assert_eq!(alpha(0, tile - 1, 3), alpha(0, tile - 2, 3));
+        let diagonal = |image: usize| {
+            let at = (18. - 18. * std::f32::consts::FRAC_1_SQRT_2).floor() as usize;
+            match image {
+                0 => alpha(0, at, at),
+                3 => alpha(3, tile - 1 - at, tile - 1 - at),
+                _ => unreachable!(),
+            }
+        };
+        assert!(diagonal(0) > diagonal(3));
+        assert_eq!(alpha(0, 0, 0), 0);
     }
 }
