@@ -853,17 +853,19 @@ impl Workspace {
                             cx.notify();
                         }))
                         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let prev = this.proxy_ui.pointer;
+                            let moved = this.proxy_ui.pointer.is_none_or(|p| {
+                                (f32::from(p.x - event.position.x)).abs() >= 1.5
+                                    || (f32::from(p.y - event.position.y)).abs() >= 1.5
+                            });
+                            if !moved {
+                                return;
+                            }
                             this.proxy_ui.pointer = Some(event.position);
                             if this
                                 .proxy_ui
                                 .hover_motion
                                 .get(&(true, provider_move_name.clone()))
                                 .is_some_and(|(_, _, active)| *active)
-                                && prev.is_none_or(|p| {
-                                    (f32::from(p.x - event.position.x)).abs() >= 1.5
-                                        || (f32::from(p.y - event.position.y)).abs() >= 1.5
-                                })
                             {
                                 cx.notify();
                             }
@@ -1275,14 +1277,15 @@ impl Workspace {
                     cx.notify();
                 }))
                 .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                    let prev = this.proxy_ui.pointer;
+                    let moved = this.proxy_ui.pointer.is_none_or(|p| {
+                        (f32::from(p.x - event.position.x)).abs() >= 1.5
+                            || (f32::from(p.y - event.position.y)).abs() >= 1.5
+                    });
+                    if !moved {
+                        return;
+                    }
                     this.proxy_ui.pointer = Some(event.position);
-                    if this.proxy_ui.hovered.as_ref() == Some(&move_name)
-                        && prev.is_none_or(|p| {
-                            (f32::from(p.x - event.position.x)).abs() >= 1.5
-                                || (f32::from(p.y - event.position.y)).abs() >= 1.5
-                        })
-                    {
+                    if this.proxy_ui.hovered.as_ref() == Some(&move_name) {
                         cx.notify();
                     }
                 }))
