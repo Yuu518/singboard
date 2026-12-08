@@ -1886,6 +1886,25 @@ fn paint_rim_light(window: &mut Window, bounds: Bounds<Pixels>, radius: f32, rim
     }
 }
 
+pub fn capsule_rim_layer(dark: bool, spec: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let r = (w * 0.5).min(h * 0.5);
+            if r < 2. {
+                return;
+            }
+            let rim = (r * 0.42).clamp(2.5, 5.0);
+            paint_rim_light(window, bounds, r, rim, dark, spec);
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 pub fn control_layer(
     palette: crate::theme::Palette,
     radius: Pixels,

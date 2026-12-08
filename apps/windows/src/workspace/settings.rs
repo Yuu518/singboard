@@ -187,6 +187,100 @@ pub(super) fn backdrop_action_pill(
         )
 }
 
+pub(super) fn speedtest_action_pill(
+    id: impl Into<ElementId>,
+    spin_id: SharedString,
+    progress: Option<(usize, usize)>,
+    busy: bool,
+    compact: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let is_busy = progress.is_some() || busy;
+    let busy_fg = rgb(p.choose(0x004ea8, 0x7cc0ff));
+    let text_fg = if is_busy { busy_fg } else { p.ink() };
+    let icon_fg = if is_busy {
+        busy_fg
+    } else {
+        rgb(p.choose(0x0055ba, 0x70b8ff))
+    };
+    let bg = if is_busy {
+        rgba(p.choose(0x007aff1f, 0x0a84ff29))
+    } else {
+        rgba(p.choose(0xffffff33, 0xffffff14))
+    };
+    let hover_bg = rgba(p.choose(0xffffff57, 0xffffff26));
+    let progress_bg = rgba(p.choose(0x007aff40, 0x62afff57));
+    let shadow = BoxShadow {
+        color: rgba(p.choose(0x0000001f, 0x00000061)).into(),
+        offset: point(px(0.), px(2.)),
+        blur_radius: px(10.),
+        spread_radius: px(-3.),
+        inset: false,
+    };
+    let icon_size = if compact { px(11.) } else { px(12.) };
+    let label: SharedString = match progress {
+        Some((done, total)) => format!("{done}/{total}").into(),
+        None if busy => "测速中".into(),
+        None => "测速".into(),
+    };
+    let ratio = match progress {
+        Some((done, total)) => (done as f32 / total.max(1) as f32).clamp(0.15, 1.0),
+        None => 0.62,
+    };
+    let icon = if is_busy {
+        loading_spinner(spin_id, icon_size, icon_fg)
+    } else {
+        svg()
+            .path("bolt")
+            .size(icon_size)
+            .text_color(icon_fg)
+            .into_any_element()
+    };
+
+    div()
+        .id(id)
+        .role(Role::Button)
+        .relative()
+        .overflow_hidden()
+        .flex_none()
+        .h(crate::theme::text_px(if compact { 23. } else { 26. }))
+        .pl(if compact { px(7.5) } else { px(9.) })
+        .pr(if compact { px(9.) } else { px(10.5) })
+        .rounded_full()
+        .bg(bg)
+        .shadow(vec![shadow])
+        .flex()
+        .items_center()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .text_color(text_fg)
+        .when(!is_busy, |el| {
+            el.cursor_pointer().hover(move |s| s.bg(hover_bg))
+        })
+        .when(is_busy, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(ratio))
+                    .bg(progress_bg),
+            )
+        })
+        .child(crate::glass::capsule_rim_layer(p.0, 0.85))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .child(icon)
+                .child(label),
+        )
+}
+
 pub(super) fn card_action_pill(
     id: impl Into<ElementId>,
     icon: AnyElement,
@@ -195,33 +289,47 @@ pub(super) fn card_action_pill(
     disabled: bool,
     p: Palette,
 ) -> Stateful<Div> {
+    let idle_bg = rgba(p.choose(0xffffff33, 0xffffff14));
+    let hover_bg = rgba(p.choose(0xffffff57, 0xffffff26));
+    let shadow = BoxShadow {
+        color: rgba(p.choose(0x0000001f, 0x00000061)).into(),
+        offset: point(px(0.), px(2.)),
+        blur_radius: px(10.),
+        spread_radius: px(-3.),
+        inset: false,
+    };
     div()
         .id(id)
         .role(Role::Button)
+        .relative()
+        .overflow_hidden()
         .flex_none()
         .h(crate::theme::text_px(26.))
-        .px(px(9.))
+        .pl(px(9.))
+        .pr(px(10.))
         .rounded_full()
-        .border_1()
-        .border_color(if active {
-            p.selection_border()
-        } else {
-            p.control_rim()
-        })
-        .bg(if active { p.primary_soft() } else { p.fill() })
+        .bg(if active { p.primary_soft() } else { idle_bg })
+        .shadow(vec![shadow])
         .flex()
         .items_center()
-        .gap(px(5.))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .text_color(if active { p.accent() } else { p.ink() })
         .when(!disabled, |el| {
-            el.cursor_pointer().hover(|s| s.bg(p.fill_strong()))
+            el.cursor_pointer().hover(move |s| s.bg(hover_bg))
         })
         .when(!active && disabled, |el| el.opacity(0.45))
-        .child(icon)
-        .child(label.into())
+        .child(crate::glass::capsule_rim_layer(p.0, 0.85))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .child(icon)
+                .child(label.into()),
+        )
 }
 
 #[derive(Default)]

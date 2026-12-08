@@ -2316,9 +2316,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           ],
           const Spacer(),
           if (_networkRunning)
-            sectionPill(
-              sitesBusy ? '测速中…' : '测速',
-              muted: sitesBusy,
+            SpeedtestActionPill(
+              busy: sitesBusy,
+              compact: true,
+              tooltip: sitesBusy ? '正在测速' : '连通性测试',
               onTap: sitesBusy ? null : refreshSites,
             ),
         ],

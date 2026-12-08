@@ -1841,32 +1841,13 @@ class _CatalogPageState extends State<CatalogPage> {
                       Column(
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
-                          if (groupProgress != null)
-                            _buildActionPill(
-                              icon: SizedBox.square(
-                                dimension: 11,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.6,
-                                  color: c.selectionInk,
-                                ),
-                              ),
-                              label: '${groupProgress.$1}/${groupProgress.$2}',
-                              c: c,
-                              active: true,
-                              disabled: true,
-                            )
-                          else
-                            _buildActionPill(
-                              icon: PanelIcon(
-                                'bolt',
-                                size: 13,
-                                color: c.ink.withValues(alpha: 0.78),
-                              ),
-                              label: '测速',
-                              c: c,
-                              tooltip: '延迟测试',
-                              onTap: () => testGroup(group),
-                            ),
+                          SpeedtestActionPill(
+                            progress: groupProgress,
+                            tooltip: groupProgress != null ? '正在测速' : '延迟测试',
+                            onTap: groupProgress != null
+                                ? null
+                                : () => testGroup(group),
+                          ),
                           const SizedBox(height: 4),
                           Visibility(
                             visible: hasSpeed,
@@ -2063,35 +2044,27 @@ class _CatalogPageState extends State<CatalogPage> {
     final fg = active ? c.selectionInk : c.ink;
     Widget pill = Opacity(
       opacity: !active && disabled ? 0.45 : 1.0,
-      child: Material(
-        color: active ? c.primarySoft : c.fill,
-        shape: StadiumBorder(
-          side: BorderSide(
-            color: active ? c.selectionBorder : c.hairline,
-            width: active ? 0.85 : 0.65,
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: disabled ? null : onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                icon,
-                const SizedBox(width: 4.5),
-                Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: fg,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
+      child: GlassCapsulePill(
+        fill: active ? c.primarySoft : null,
+        onTap: disabled ? null : onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(9, 4.5, 10, 4.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              icon,
+              const SizedBox(width: 4.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.2,
+                  fontWeight: FontWeight.w500,
+                  color: fg,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
@@ -2165,32 +2138,13 @@ class _CatalogPageState extends State<CatalogPage> {
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (providerProgress != null)
-                            _buildActionPill(
-                              icon: SizedBox.square(
-                                dimension: 11,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 1.6,
-                                  color: c.selectionInk,
-                                ),
-                              ),
-                              label: '${providerProgress.$1}/${providerProgress.$2}',
-                              c: c,
-                              active: true,
-                              disabled: true,
-                            )
-                          else
-                            _buildActionPill(
-                              icon: PanelIcon(
-                                'bolt',
-                                size: 13,
-                                color: c.ink.withValues(alpha: 0.78),
-                              ),
-                              label: '测速',
-                              c: c,
-                              tooltip: '健康检查',
-                              onTap: () => testProvider(item),
-                            ),
+                          SpeedtestActionPill(
+                            progress: providerProgress,
+                            tooltip: providerProgress != null ? '正在测速' : '健康检查',
+                            onTap: providerProgress != null
+                                ? null
+                                : () => testProvider(item),
+                          ),
                           if (vehicle.toLowerCase() != 'inline') ...[
                             const SizedBox(width: 6),
                             Builder(

@@ -912,30 +912,22 @@ impl Workspace {
                                 .child(chevron(chev_prog, palette)),
                         );
                     let checking = self.proxy_ui.testing_providers.get(name).copied();
-                    let hc_btn = if let Some((done, total)) = checking {
-                        super::settings::card_action_pill(
+                    let hc_btn = if checking.is_some() {
+                        super::settings::speedtest_action_pill(
                             ("pp-hc", pi),
-                            super::settings::loading_spinner(
-                                SharedString::from(format!("pp-hc-spin-{pi}")),
-                                px(12.),
-                                palette.accent(),
-                            ),
-                            format!("{done}/{total}"),
-                            true,
-                            true,
+                            SharedString::from(format!("pp-hc-spin-{pi}")),
+                            checking,
+                            false,
+                            false,
                             palette,
                         )
                         .aria_label("正在测速")
                     } else {
                         let name = name.clone();
-                        super::settings::card_action_pill(
+                        super::settings::speedtest_action_pill(
                             ("pp-hc", pi),
-                            svg()
-                                .path("bolt")
-                                .size(px(13.))
-                                .text_color(palette.ink().opacity(0.78))
-                                .into_any_element(),
-                            "测速",
+                            SharedString::from(format!("pp-hc-spin-{pi}")),
+                            None,
                             false,
                             false,
                             palette,
@@ -1407,29 +1399,21 @@ impl Workspace {
 
             let group_test = g.name.clone();
             let group_progress = self.proxy_ui.testing_groups.get(&g.name).copied();
-            let group_test_btn = if let Some((done, total)) = group_progress {
-                super::settings::card_action_pill(
+            let group_test_btn = if group_progress.is_some() {
+                super::settings::speedtest_action_pill(
                     ("group-test", gi),
-                    super::settings::loading_spinner(
-                        SharedString::from(format!("group-test-spin-{gi}")),
-                        px(12.),
-                        palette.accent(),
-                    ),
-                    format!("{done}/{total}"),
-                    true,
-                    true,
+                    SharedString::from(format!("group-test-spin-{gi}")),
+                    group_progress,
+                    false,
+                    false,
                     palette,
                 )
                 .aria_label("正在测速")
             } else {
-                super::settings::card_action_pill(
+                super::settings::speedtest_action_pill(
                     ("group-test", gi),
-                    svg()
-                        .path("bolt")
-                        .size(px(13.))
-                        .text_color(palette.ink().opacity(0.78))
-                        .into_any_element(),
-                    "测速",
+                    SharedString::from(format!("group-test-spin-{gi}")),
+                    None,
                     false,
                     false,
                     palette,

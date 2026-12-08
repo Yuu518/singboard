@@ -1566,37 +1566,20 @@ impl Workspace {
                     }),
             )
             .when(running_net, |el| {
+                let busy = self.sites_busy;
                 el.child(
-                    div()
-                        .id("recheck-sites")
-                        .relative()
-                        .overflow_hidden()
-                        .rounded_full()
-                        .bg(palette.fill())
-                        .border_1()
-                        .border_color(palette.control_rim())
-                        .cursor_pointer()
-                        .child(crate::glass::control_layer(palette, px(999.), true))
-                        .child(
-                            div()
-                                .relative()
-                                .px(px(9.))
-                                .py(px(2.))
-                                .rounded_full()
-                                .hover(|s| s.bg(palette.fill_strong()))
-                                .text_size(crate::theme::text_px(12.))
-                                .line_height(crate::theme::text_px(17.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if self.sites_busy {
-                                    palette.muted()
-                                } else {
-                                    palette.accent()
-                                })
-                                .child(if self.sites_busy { "测速中…" } else { "测速" }),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_sites(cx)
-                        })),
+                    super::settings::speedtest_action_pill(
+                        "recheck-sites",
+                        "recheck-sites-spin".into(),
+                        None,
+                        busy,
+                        true,
+                        palette,
+                    )
+                    .aria_label(if busy { "正在测速" } else { "连通性测试" })
+                    .when(!busy, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| this.refresh_sites(cx)))
+                    }),
                 )
             });
 

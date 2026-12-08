@@ -101,6 +101,200 @@ class _SpinningPanelIconState extends State<SpinningPanelIcon>
   }
 }
 
+class GlassCapsulePill extends StatelessWidget {
+  final Widget child;
+  final Color? fill;
+  final double specular;
+  final bool elevated;
+  final VoidCallback? onTap;
+
+  const GlassCapsulePill({
+    super.key,
+    required this.child,
+    this.fill,
+    this.specular = 0.85,
+    this.elevated = true,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final bg = fill ?? (c.dark ? const Color(0x14FFFFFF) : const Color(0x33FFFFFF));
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: elevated
+            ? [
+                BoxShadow(
+                  color: c.dark ? const Color(0x61000000) : const Color(0x1F000000),
+                  offset: const Offset(0, 2),
+                  blurRadius: 10,
+                  spreadRadius: -3,
+                ),
+              ]
+            : null,
+      ),
+      child: CustomPaint(
+        foregroundPainter: _GlassRimPainter(
+          radius: 999,
+          dark: c.dark,
+          specular: specular,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: Material(
+            type: MaterialType.transparency,
+            child: onTap != null
+                ? InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: onTap,
+                    child: child,
+                  )
+                : child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class SpeedtestActionPill extends StatelessWidget {
+  final (int, int)? progress;
+  final bool busy;
+  final bool compact;
+  final String? tooltip;
+  final VoidCallback? onTap;
+
+  const SpeedtestActionPill({
+    super.key,
+    this.progress,
+    this.busy = false,
+    this.compact = false,
+    this.tooltip,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final isBusy = progress != null || busy;
+    final busyFg = c.dark ? const Color(0xFF7CC0FF) : const Color(0xFF004EA8);
+    final textFg = isBusy ? busyFg : c.ink;
+    final iconFg = isBusy
+        ? busyFg
+        : (c.dark ? const Color(0xFF70B8FF) : const Color(0xFF0055BA));
+    final bg = isBusy
+        ? (c.dark ? const Color(0x290A84FF) : const Color(0x1F007AFF))
+        : (c.dark ? const Color(0x14FFFFFF) : const Color(0x33FFFFFF));
+    final fillGradient = LinearGradient(
+      begin: Alignment.centerLeft,
+      end: Alignment.centerRight,
+      colors: c.dark
+          ? const [Color(0x3D0A84FF), Color(0x6162AFFF)]
+          : const [Color(0x29007AFF), Color(0x47007AFF)],
+    );
+    final ratio = progress != null
+        ? (progress!.$1 / math.max(1, progress!.$2)).clamp(0.15, 1.0)
+        : 0.62;
+    final label = progress != null
+        ? '${progress!.$1}/${progress!.$2}'
+        : (busy ? '测速中' : '测速');
+    final iconSize = compact ? 11.0 : 12.0;
+
+    Widget pill = DecoratedBox(
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        boxShadow: [
+          BoxShadow(
+            color: c.dark ? const Color(0x61000000) : const Color(0x1F000000),
+            offset: const Offset(0, 2),
+            blurRadius: 10,
+            spreadRadius: -3,
+          ),
+        ],
+      ),
+      child: CustomPaint(
+        foregroundPainter: _GlassRimPainter(
+          radius: 999,
+          dark: c.dark,
+          specular: 0.85,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: Stack(
+            children: [
+              if (isBusy)
+                Positioned.fill(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: AnimatedFractionallySizedBox(
+                      duration: const Duration(milliseconds: 260),
+                      curve: const Cubic(0.2, 0.8, 0.2, 1),
+                      widthFactor: ratio,
+                      heightFactor: 1,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(gradient: fillGradient),
+                      ),
+                    ),
+                  ),
+                ),
+              Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: isBusy ? null : onTap,
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      compact ? 7.5 : 9,
+                      compact ? 3 : 4.5,
+                      compact ? 9 : 10.5,
+                      compact ? 3 : 4.5,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isBusy)
+                          SizedBox.square(
+                            dimension: iconSize,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.6,
+                              color: iconFg,
+                            ),
+                          )
+                        else
+                          PanelIcon('bolt', size: iconSize, color: iconFg),
+                        const SizedBox(width: 4.5),
+                        Text(
+                          label,
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.2,
+                            fontWeight: FontWeight.w500,
+                            color: textFg,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (tooltip != null) {
+      pill = Tooltip(message: tooltip!, child: pill);
+    }
+    return pill;
+  }
+}
+
 double panelGutter(BuildContext context) => MediaQuery.sizeOf(context).width >= 768 ? 24 : 12;
 
 class SingboardColors {
