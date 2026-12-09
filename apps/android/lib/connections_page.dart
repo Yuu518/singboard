@@ -947,7 +947,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
               panelGutter(context) + MediaQuery.viewPaddingOf(context).left,
               GlassSubpageHeader.totalHeight(context) + 6,
               panelGutter(context) + MediaQuery.viewPaddingOf(context).right,
-              120 + MediaQuery.paddingOf(context).bottom,
+              GlassBottomNav.clearanceOf(context),
             ),
             itemCount: rows.isEmpty ? 2 : rows.length + 1,
             itemBuilder: (_, index) {

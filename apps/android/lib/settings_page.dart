@@ -88,7 +88,7 @@ class _SettingsPageState extends State<SettingsPage>
   late double _tint = widget.glassTint;
   late double _fontScale = widget.fontScale;
   final _scrollCtrl = ScrollController();
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
   final _fontSliderKey = GlobalKey();
   final _fontSliderLink = LayerLink();
   OverlayEntry? _fontPreviewEntry;
@@ -124,10 +124,11 @@ class _SettingsPageState extends State<SettingsPage>
     if (!_scrollCtrl.hasClients) return;
     final raw = (_scrollCtrl.offset / 32.0).clamp(0.0, 1.0);
     final next = raw * raw * (3.0 - 2.0 * raw);
-    if ((_scrollProgress - next).abs() > 0.015 ||
-        (next == 0 && _scrollProgress != 0) ||
-        (next == 1 && _scrollProgress != 1)) {
-      setState(() => _scrollProgress = next);
+    final cur = _scrollProgress.value;
+    if ((cur - next).abs() > 0.015 ||
+        (next == 0 && cur != 0) ||
+        (next == 1 && cur != 1)) {
+      _scrollProgress.value = next;
     }
   }
 
@@ -184,6 +185,7 @@ class _SettingsPageState extends State<SettingsPage>
     _fontPreviewEntry = null;
     _fontPreviewAnim.dispose();
     _scrollCtrl.dispose();
+    _scrollProgress.dispose();
     for (final c in _inputs.values) {
       c.dispose();
     }
@@ -2354,34 +2356,37 @@ class _SettingsPageState extends State<SettingsPage>
 
     final viewPad = MediaQuery.viewPaddingOf(context);
     final bottomPad = MediaQuery.paddingOf(context).bottom;
+    Widget section(Widget child) => Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 760),
+        child: SizedBox(width: double.infinity, child: child),
+      ),
+    );
     return GlassBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Column(
+        body: Stack(
           children: [
-            GlassSubpageHeader(
-              title: '设置',
-              scrollProgress: _scrollProgress,
-              trailing: widget.headerTrailing,
-            ),
-            Expanded(
-              child: ListView(
-                controller: _scrollCtrl,
-                padding: EdgeInsets.fromLTRB(
-                  panelGutter(context) + viewPad.left,
-                  8,
-                  panelGutter(context) + viewPad.right,
-                  28 + bottomPad,
+            Positioned.fill(
+              child: ValueListenableBuilder<double>(
+                valueListenable: _scrollProgress,
+                builder: (ctx, progress, child) => GlassTopScrollEdge(
+                  progress: progress,
+                  topInset: MediaQuery.paddingOf(ctx).top,
+                  child: child!,
                 ),
-                children: [
-                  Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 760),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const SettingsSectionHeader('核心与服务', first: true),
-                _card([
+                child: ListView(
+                  controller: _scrollCtrl,
+                  padding: EdgeInsets.fromLTRB(
+                    panelGutter(context) + viewPad.left,
+                    GlassSubpageHeader.totalHeight(context) + 8,
+                    panelGutter(context) + viewPad.right,
+                    28 + bottomPad,
+                  ),
+                  children: [
+                    section(const SettingsSectionHeader('核心与服务', first: true)),
+                    section(_card([
                   SettingsRow(
                     title: 'Root 管理本机核心',
                     subtitle:
@@ -2586,15 +2591,15 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                   ],
                   if (_messages.containsKey('root')) _note('root'),
-                ]),
-                const SettingsSectionHeader('API 设置'),
-                _backends(prefs),
-                const SettingsSectionHeader('网络测试'),
-                _network(prefs),
-                const SettingsSectionHeader('DNS 查询'),
-                _dns(),
-                const SettingsSectionHeader('应用'),
-                _card([
+                ])),
+                section(const SettingsSectionHeader('API 设置')),
+                section(_backends(prefs)),
+                section(const SettingsSectionHeader('网络测试')),
+                section(_network(prefs)),
+                section(const SettingsSectionHeader('DNS 查询')),
+                section(_dns()),
+                section(const SettingsSectionHeader('应用')),
+                section(_card([
                   SettingsRow(
                     title: '界面主题',
                     trailing: GlassSegmented<ThemeMode>(
@@ -2783,13 +2788,16 @@ class _SettingsPageState extends State<SettingsPage>
                       ),
                     ),
                   ),
-                ]),
-                const SettingsSectionHeader('更新'),
-                if (root) ...[_coreUpdate(version), const SizedBox(height: 10)],
-                _panelUpdate(prefs),
+                ])),
+                section(const SettingsSectionHeader('更新')),
+                if (root) ...[
+                  section(_coreUpdate(version)),
+                  const SizedBox(height: 10),
+                ],
+                section(_panelUpdate(prefs)),
                 if (root) ...[
                   const SizedBox(height: 10),
-                  _card([
+                  section(_card([
                     SettingsRow(
                       title: '配置文件与订阅',
                       subtitle: '管理本地与远程 sing-box 配置档案。',
@@ -2802,14 +2810,20 @@ class _SettingsPageState extends State<SettingsPage>
                         ),
                       ),
                     ),
-                  ]),
+                  ])),
                 ],
-              ],
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
-      ],
-    ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: GlassSubpageHeader(
+                title: '设置',
+                trailing: widget.headerTrailing,
+              ),
             ),
           ],
         ),

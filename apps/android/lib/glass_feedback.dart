@@ -140,6 +140,8 @@ Widget _popoverGlassScope(BuildContext context, Widget child) {
     headerToneLight: scope.headerToneLight,
     navBackdropRgb: scope.navBackdropRgb,
     sourceWallpaper: scope.sourceWallpaper,
+    lightTonedWallpaper: scope.lightTonedWallpaper,
+    darkTonedWallpaper: scope.darkTonedWallpaper,
     blurredWallpaper: scope.blurredWallpaper,
     prevBlurredWallpaper: scope.prevBlurredWallpaper,
     inPopover: true,

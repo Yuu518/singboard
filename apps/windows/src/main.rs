@@ -127,7 +127,6 @@ impl Render for Overview {
         } else {
             None
         });
-        self.update_card_backdrop(window, cx);
         let modal_open = !self.wizard.read(cx).visible && self.workspace.read(cx).has_modal();
         let modal_target = if modal_open { 1. } else { 0. };
         let dt = self.modal_tick.elapsed().as_secs_f32().min(0.05);
@@ -149,6 +148,7 @@ impl Render for Overview {
         } else {
             self.modal_fade = modal_target;
         }
+        self.update_card_backdrop(modal_open || self.modal_fade > 0.002, window, cx);
         let modal_eased = self.modal_fade * self.modal_fade * (3. - 2. * self.modal_fade);
         let font_reveal = if cx.reduce_motion() {
             if cx.global::<theme::Appearance>().font_transition_at.is_some() {
@@ -408,7 +408,6 @@ fn run() -> Result<(), String> {
     workspace.glass_tint = prefs.glass_tint.unwrap_or(0.25);
     if !hidden {
         workspace.prewarm(start);
-        wallpaper.prewarm_material(workspace.glass_tint, size(px(1100.), px(720.)));
     }
     gpui_platform::application()
         .with_assets(chrome::Assets)
@@ -464,7 +463,7 @@ fn run() -> Result<(), String> {
                             WindowOptions {
                                 show: !hidden,
                                 focus: !hidden,
-                                inactive_frame_interval: None,
+                                inactive_frame_interval: Some(Duration::from_millis(50)),
                                 window_bounds: Some(bounds),
                                 window_min_size: Some(size(px(800.), px(500.))),
                                 titlebar: Some(TitlebarOptions {
@@ -583,9 +582,10 @@ fn run() -> Result<(), String> {
                 let mut geometry = bounds;
                 let mut observed = bounds;
                 let mut moved = std::time::Instant::now();
+                let mut win_visible = !hidden;
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(120))
+                        .timer(Duration::from_millis(if win_visible { 120 } else { 360 }))
                         .await;
                     if tray.is_none() {
                         let wait = if tray_attempts < 30 {
@@ -622,6 +622,7 @@ fn run() -> Result<(), String> {
                                     visibility(window, true);
                                 }
                                 let shown = is_window_visible(window);
+                                win_visible = shown;
                                 if !shown {
                                     panel.suspend(cx);
                                     return;

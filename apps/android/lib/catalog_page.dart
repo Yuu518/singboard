@@ -3380,7 +3380,6 @@ class _CatalogPageState extends State<CatalogPage> {
 
     final hasPlaceholder = error.isNotEmpty || shown.isEmpty;
     final viewPad = MediaQuery.viewPaddingOf(context);
-    final bottomPad = MediaQuery.paddingOf(context).bottom;
     final hasTraceBanner = groupedRulesMode && trace != null && trace.winner != null;
     final listCount = hasPlaceholder
         ? 2
@@ -3393,7 +3392,7 @@ class _CatalogPageState extends State<CatalogPage> {
         panelGutter(context) + viewPad.left,
         GlassSubpageHeader.totalHeight(context) + 6,
         panelGutter(context) + viewPad.right,
-        120 + bottomPad,
+        GlassBottomNav.clearanceOf(context),
       ),
       itemCount: listCount,
       itemBuilder: (_, index) {

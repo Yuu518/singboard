@@ -245,14 +245,16 @@ fn mini_line_ink(
             }
             let peak = samples.iter().copied().max().unwrap_or(0).max(floor) as f32;
             let count = samples.len();
+            let bottom = bounds.origin.y + bounds.size.height;
+            let stroke_base = bottom - px(2.);
+            let extent = (bounds.size.height - px(6.)).max(px(1.));
             let mut pts = Vec::with_capacity(samples.len());
             for (i, v) in samples.into_iter().enumerate() {
                 let x = bounds.origin.x + bounds.size.width * history_x(i, count);
-                let y = bounds.origin.y + bounds.size.height
-                    - (bounds.size.height - px(4.)) * (v as f32 / peak);
+                let y = stroke_base - extent * (v as f32 / peak);
                 pts.push(point(x, y));
             }
-            if let Ok(built) = spark_area(&pts, bounds.origin.y + bounds.size.height).build() {
+            if let Ok(built) = spark_area(&pts, bottom).build() {
                 window.paint_path(built, palette.chart_ink(0x0d));
             }
             let mut stroke = PathBuilder::stroke(px(1.25));

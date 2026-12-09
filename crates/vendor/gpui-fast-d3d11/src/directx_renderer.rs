@@ -476,6 +476,7 @@ impl D3D11Renderer {
             self.draw_opaque_quads(scene.quads.len())?;
         }
 
+        self.fast_frame.liquid_backdrop.begin_frame();
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -492,7 +493,8 @@ impl D3D11Renderer {
                 self.set_viewport_depth_range(depth, depth)?;
             }
 
-            match batch {
+            let is_liquid_glass = matches!(&batch, PrimitiveBatch::LiquidGlasses(_));
+            let res = match batch {
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::LiquidGlasses(range) => {
                     self.draw_liquid_glasses(&scene.liquid_glasses[range.clone()], range.start)
@@ -522,7 +524,11 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+            };
+            if is_liquid_glass || res.is_ok() {
+                self.fast_frame.liquid_backdrop.invalidate();
             }
+            res
             .with_context(|| {
                 format!(
                     "scene too large:\

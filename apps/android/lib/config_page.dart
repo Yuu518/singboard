@@ -62,7 +62,7 @@ class ConfigPage extends StatefulWidget {
 class _ConfigPageState extends State<ConfigPage> {
   String directory = '', message = '';
   bool busy = false;
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
   List<ConfigData> profiles = [];
 
   @override
@@ -71,6 +71,12 @@ class _ConfigPageState extends State<ConfigPage> {
     run(() async {
       directory = await configDirectory();
     });
+  }
+
+  @override
+  void dispose() {
+    _scrollProgress.dispose();
+    super.dispose();
   }
 
   Future<void> run(Future<void> Function() operation) async {
@@ -322,64 +328,38 @@ class _ConfigPageState extends State<ConfigPage> {
     return GlassBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Column(
+        body: Stack(
           children: [
-            GlassSubpageHeader(
-              title: '配置',
-              scrollProgress: _scrollProgress,
-              trailing: Tooltip(
-                message: '添加远程配置',
-                child: Material(
-                  color: Colors.transparent,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: busy ? null : () => editSubscription(),
-                    child: Container(
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      decoration: GlassSubpageHeader.pillDecoration(c, scope),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          PanelIcon('plus', size: 15, color: c.ink),
-                          const SizedBox(width: 4),
-                          Text(
-                            '订阅',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              color: c.ink,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Expanded(
+            Positioned.fill(
               child: NotificationListener<ScrollNotification>(
                 onNotification: (event) {
                   if (event.metrics.axis == Axis.vertical && event.depth == 0) {
                     final raw = ((event.metrics.pixels - event.metrics.minScrollExtent) / 32.0)
                         .clamp(0.0, 1.0);
                     final next = raw * raw * (3.0 - 2.0 * raw);
-                    if ((_scrollProgress - next).abs() > 0.015 ||
-                        (next == 0 && _scrollProgress != 0) ||
-                        (next == 1 && _scrollProgress != 1)) {
-                      setState(() => _scrollProgress = next);
+                    final cur = _scrollProgress.value;
+                    if ((cur - next).abs() > 0.015 ||
+                        (next == 0 && cur != 0) ||
+                        (next == 1 && cur != 1)) {
+                      _scrollProgress.value = next;
                     }
                   }
                   return false;
                 },
-                child: ListView(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    8,
-                    16,
-                    MediaQuery.paddingOf(context).bottom + 28,
+                child: ValueListenableBuilder<double>(
+                  valueListenable: _scrollProgress,
+                  builder: (ctx, progress, child) => GlassTopScrollEdge(
+                    progress: progress,
+                    topInset: MediaQuery.paddingOf(ctx).top,
+                    child: child!,
                   ),
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      GlassSubpageHeader.totalHeight(context) + 8,
+                      16,
+                      MediaQuery.paddingOf(context).bottom + 28,
+                    ),
             children: [
               Row(
                 children: [
@@ -616,6 +596,45 @@ class _ConfigPageState extends State<ConfigPage> {
                 ),
             ],
           ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: GlassSubpageHeader(
+                title: '配置',
+                trailing: Tooltip(
+                  message: '添加远程配置',
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: busy ? null : () => editSubscription(),
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: GlassSubpageHeader.pillDecoration(c, scope),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            PanelIcon('plus', size: 15, color: c.ink),
+                            const SizedBox(width: 4),
+                            Text(
+                              '订阅',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                color: c.ink,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
           ],

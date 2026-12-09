@@ -28,7 +28,7 @@ class _ToolsPageState extends State<ToolsPage> {
   String message = '';
   bool hideResult = false;
   bool busy = false;
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
 
   @override
   void initState() {
@@ -146,6 +146,7 @@ class _ToolsPageState extends State<ToolsPage> {
 
   @override
   void dispose() {
+    _scrollProgress.dispose();
     for (final input in inputs.values) {
       input.dispose();
     }
@@ -156,34 +157,38 @@ class _ToolsPageState extends State<ToolsPage> {
   Widget build(BuildContext context) => GlassBackdrop(
     child: Scaffold(
       backgroundColor: Colors.transparent,
-      body: Column(
+      body: Stack(
         children: [
-          GlassSubpageHeader(
-            title: '面板设置与工具',
-            scrollProgress: _scrollProgress,
-          ),
-          Expanded(
+          Positioned.fill(
             child: NotificationListener<ScrollNotification>(
               onNotification: (event) {
                 if (event.metrics.axis == Axis.vertical && event.depth == 0) {
                   final raw = ((event.metrics.pixels - event.metrics.minScrollExtent) / 32.0)
                       .clamp(0.0, 1.0);
                   final next = raw * raw * (3.0 - 2.0 * raw);
-                  if ((_scrollProgress - next).abs() > 0.015 ||
-                      (next == 0 && _scrollProgress != 0) ||
-                      (next == 1 && _scrollProgress != 1)) {
-                    setState(() => _scrollProgress = next);
+                  final cur = _scrollProgress.value;
+                  if ((cur - next).abs() > 0.015 ||
+                      (next == 0 && cur != 0) ||
+                      (next == 1 && cur != 1)) {
+                    _scrollProgress.value = next;
                   }
                 }
                 return false;
               },
-              child: ListView(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  8,
-                  16,
-                  MediaQuery.paddingOf(context).bottom + 24,
+              child: ValueListenableBuilder<double>(
+                valueListenable: _scrollProgress,
+                builder: (ctx, progress, child) => GlassTopScrollEdge(
+                  progress: progress,
+                  topInset: MediaQuery.paddingOf(ctx).top,
+                  child: child!,
                 ),
+                child: ListView(
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    GlassSubpageHeader.totalHeight(context) + 8,
+                    16,
+                    MediaQuery.paddingOf(context).bottom + 24,
+                  ),
                 children: [
                   if (forms.isNotEmpty) ...[
                     DropdownButton<int>(
@@ -247,6 +252,15 @@ class _ToolsPageState extends State<ToolsPage> {
                     SelectableText(message),
                 ],
               ),
+            ),
+          ),
+          ),
+          const Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: GlassSubpageHeader(
+              title: '面板设置与工具',
             ),
           ),
         ],

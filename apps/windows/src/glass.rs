@@ -164,7 +164,6 @@ pub struct Wallpaper {
     clear: RgbaImage,
     sample: Option<RgbaImage>,
     material_source: Option<Arc<RgbaImage>>,
-    prewarmed: Option<Arc<RenderImage>>,
     thumb: Option<Arc<RenderImage>>,
     tone_light: bool,
     header_tone_light: bool,
@@ -185,26 +184,15 @@ struct BackdropMetrics {
     busy: bool,
 }
 
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
 fn night_tone_map(rgb: [f32; 3]) -> [f32; 3] {
     let l = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    let target_l = l * (0.94 / (1.0 + 1.30 * l.max(0.0001).powf(1.15)));
-    let ratio = target_l / l.max(0.0001);
-    let chroma = ratio * 1.14;
-    let cool = smoothstep(0.08, 0.75, l);
-    let tint = [
-        mix(1.0, 0.94, cool),
-        mix(1.0, 0.97, cool),
-        mix(1.0, 1.06, cool),
-    ];
+    let safe_l = l.max(0.0001);
+    let target_l = l * (0.94 / (1.0 + 0.52 * safe_l.powf(1.25)));
+    let scale = target_l / safe_l;
     [
-        ((target_l + (rgb[0] - l) * chroma) * tint[0]).clamp(0., 1.),
-        ((target_l + (rgb[1] - l) * chroma) * tint[1]).clamp(0., 1.),
-        ((target_l + (rgb[2] - l) * chroma) * tint[2]).clamp(0., 1.),
+        (rgb[0] * scale).clamp(0., 1.),
+        (rgb[1] * scale).clamp(0., 1.),
+        (rgb[2] * scale).clamp(0., 1.),
     ]
 }
 
@@ -439,7 +427,6 @@ impl Wallpaper {
             clear: RgbaImage::default(),
             sample: None,
             material_source: None,
-            prewarmed: None,
             thumb: None,
             tone_light: true,
             header_tone_light: true,
@@ -504,7 +491,6 @@ impl Wallpaper {
             None => default_backdrop(dark),
         };
         self.material_key = None;
-        self.prewarmed = None;
         let sample = image::imageops::thumbnail(&self.clear, 32, 32);
         self.nav_backdrop = sample_region_rgb(&sample, 0, (sample.width() * 22 / 100).max(1), sample.height() * 8 / 100, (sample.height() * 65 / 100).max(1));
         if self.custom {
@@ -546,16 +532,6 @@ impl Wallpaper {
     pub fn background(&self) -> Arc<RenderImage> {
         render_image(self.clear.clone())
     }
-
-    pub fn prewarm_material(&mut self, tint: f32, viewport: Size<Pixels>) {
-        let tint = tint.clamp(0., 1.);
-        let Some(source) = self.material_source.as_ref() else {
-            return;
-        };
-        let (sigma, key) = material_sigma(source, tint, viewport);
-        self.prewarmed = Some(build_material(source, tint, sigma));
-        self.material_key = Some(key);
-    }
 }
 
 #[derive(Default)]
@@ -579,30 +555,40 @@ struct GlassGrain(bool);
 
 impl Global for GlassGrain {}
 
-#[derive(Default)]
-struct GlassPointer(Option<Point<Pixels>>);
+struct GlassPointer {
+    pos: Option<Point<Pixels>>,
+    updated: std::time::Instant,
+}
 
 impl Global for GlassPointer {}
 
 pub fn update_pointer(position: Option<Point<Pixels>>, cx: &mut App) -> bool {
-    let prev = cx.try_global::<GlassPointer>().and_then(|p| p.0);
+    let now = std::time::Instant::now();
+    let prev = cx.try_global::<GlassPointer>().map(|p| (p.pos, p.updated));
     let changed = match (prev, position) {
-        (None, None) => false,
-        (Some(a), Some(b)) => {
-            (f32::from(a.x) - f32::from(b.x)).abs() >= 4.
-                || (f32::from(a.y) - f32::from(b.y)).abs() >= 4.
+        (None, None) | (Some((None, _)), None) => false,
+        (Some((Some(a), updated)), Some(b)) => {
+            if now.duration_since(updated) < std::time::Duration::from_millis(33) {
+                return false;
+            }
+            let dx = f32::from(a.x) - f32::from(b.x);
+            let dy = f32::from(a.y) - f32::from(b.y);
+            dx * dx + dy * dy >= 16.0 * 16.0
         }
         _ => true,
     };
     if changed {
-        cx.set_global(GlassPointer(position));
+        cx.set_global(GlassPointer {
+            pos: position,
+            updated: now,
+        });
     }
     changed
 }
 
 fn pointer_light_dir(bounds: Bounds<Pixels>, cx: &App) -> [f32; 2] {
     let base = (-0.62f32, -0.78f32);
-    let Some(pos) = cx.try_global::<GlassPointer>().and_then(|p| p.0) else {
+    let Some(pos) = cx.try_global::<GlassPointer>().and_then(|p| p.pos) else {
         return [base.0, base.1];
     };
     let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
@@ -634,7 +620,12 @@ fn floating_blur_sigma(tint: f32) -> f32 {
 }
 
 impl crate::Overview {
-    pub fn update_card_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn update_card_backdrop(
+        &mut self,
+        need_blur: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tint = self.workspace.read(cx).glass_tint.clamp(0., 1.);
         let grain = tint >= 0.65;
         if cx
@@ -654,7 +645,6 @@ impl crate::Overview {
         if !same_source {
             let stale = current.and_then(|c| c.image.clone());
             let stale_thumb = current.and_then(|c| c.thumb.clone());
-            let initial = self.wallpaper.prewarmed.take();
             cx.set_global(CardBackdrop {
                 source: source.clone(),
                 thumb: self.wallpaper.thumb.clone(),
@@ -666,7 +656,7 @@ impl crate::Overview {
                 busy: self.wallpaper.busy,
                 nav_backdrop: self.wallpaper.nav_backdrop,
                 tint,
-                image: initial,
+                image: None,
             });
             if let Some(stale) = stale {
                 cx.drop_image(stale, Some(window));
@@ -692,6 +682,9 @@ impl crate::Overview {
             backdrop.contrast = self.wallpaper.contrast;
             backdrop.busy = self.wallpaper.busy;
             backdrop.nav_backdrop = self.wallpaper.nav_backdrop;
+        }
+        if !need_blur {
+            return;
         }
         let Some(source) = source else { return };
         if self.material_busy {
@@ -2182,7 +2175,9 @@ mod tests {
         let shadow = super::night_tone_map([0.12, 0.16, 0.24]);
         assert!(shadow[2] > 0.18, "dark wallpaper shadows lost too much detail: {shadow:?}");
         let bright = super::night_tone_map([0.96, 0.96, 0.96]);
-        assert!(bright[0] < 0.45 && bright[1] < 0.45, "bright wallpaper stayed too glaring: {bright:?}");
-        assert!(bright[2] > bright[0], "night tone should carry subtle cool depth: {bright:?}");
+        assert!(bright[0] > 0.55 && bright[0] < 0.66, "bright wallpaper out of target range: {bright:?}");
+        assert!((bright[0] - bright[2]).abs() < 1e-5, "neutral white should stay hue-neutral: {bright:?}");
+        let skin = super::night_tone_map([0.96, 0.84, 0.80]);
+        assert!(skin[0] > skin[1] && skin[1] > skin[2], "warm skin hue flipped: {skin:?}");
     }
 }

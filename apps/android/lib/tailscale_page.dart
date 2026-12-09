@@ -33,7 +33,7 @@ class _TailscalePageState extends State<TailscalePage> {
   int _tab = 0;
   final _scrollCtrl = ScrollController();
   final _tabOffsets = <double>[0.0, 0.0, 0.0];
-  double _scrollProgress = 0.0;
+  final _scrollProgress = ValueNotifier<double>(0.0);
   bool _subTabPinned = false;
   String _filter = 'all';
   String _query = '';
@@ -123,6 +123,7 @@ class _TailscalePageState extends State<TailscalePage> {
     if (_downloadHandle != null) unawaited(widget.controller.closeFeed(_downloadHandle!));
     if (_sshHandle != null) unawaited(widget.controller.closeFeed(_sshHandle!));
     _scrollCtrl.dispose();
+    _scrollProgress.dispose();
     _searchCtrl.dispose();
     _sshUserCtrl.dispose();
     _sshCmdCtrl.dispose();
@@ -670,8 +671,8 @@ class _TailscalePageState extends State<TailscalePage> {
       );
       _scrollCtrl.jumpTo(clamped);
       final next = _progressForOffset(clamped);
-      if ((_scrollProgress - next).abs() > 0.005) {
-        setState(() => _scrollProgress = next);
+      if ((_scrollProgress.value - next).abs() > 0.005) {
+        _scrollProgress.value = next;
       }
     });
   }
@@ -702,7 +703,6 @@ class _TailscalePageState extends State<TailscalePage> {
           children: [
             GlassSubpageHeader(
               title: 'Tailscale',
-              scrollProgress: _scrollProgress,
               showBottomBorder: !_subTabPinned,
               trailing: certDomains.isNotEmpty
                   ? Material(
@@ -743,15 +743,25 @@ class _TailscalePageState extends State<TailscalePage> {
                           final next = _progressForOffset(
                             event.metrics.pixels - event.metrics.minScrollExtent,
                           );
-                          if ((_scrollProgress - next).abs() > 0.015 ||
-                              (next == 0 && _scrollProgress != 0) ||
-                              (next == 1 && _scrollProgress != 1)) {
-                            setState(() => _scrollProgress = next);
+                          final cur = _scrollProgress.value;
+                          if ((cur - next).abs() > 0.015 ||
+                              (next == 0 && cur != 0) ||
+                              (next == 1 && cur != 1)) {
+                            _scrollProgress.value = next;
                           }
                         }
                         return false;
                       },
-                      child: _buildBody(c, ep, eps),
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: _scrollProgress,
+                        builder: (_, progress, child) => GlassTopScrollEdge(
+                          progress: _subTabPinned ? 0.0 : progress,
+                          topInset: 0,
+                          headerHeight: 20,
+                          child: child!,
+                        ),
+                        child: _buildBody(c, ep, eps),
+                      ),
                     ),
             ),
           ],

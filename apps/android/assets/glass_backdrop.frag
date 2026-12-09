@@ -8,7 +8,7 @@ out vec4 fragColor;
 vec2 texcoord(vec2 point, vec2 safeSize) {
   vec2 clamped = clamp(point, vec2(0.5), max(safeSize - vec2(0.5), vec2(0.5)));
   vec2 uv = clamped / safeSize;
-#ifdef IMPELLER_TARGET_OPENGLES
+#if defined(IMPELLER_TARGET_OPENGLES) && !defined(IMPELLER_OPENGLES_UNFLIPPED_DEPRECATED)
   uv.y = 1.0 - uv.y;
 #endif
   return uv;
@@ -16,12 +16,10 @@ vec2 texcoord(vec2 point, vec2 safeSize) {
 
 vec3 nightToneMap(vec3 c) {
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float targetL = l * (0.94 / (1.0 + 1.30 * pow(max(l, 0.0001), 1.15)));
-  float ratio = targetL / max(l, 0.0001);
-  vec3 mapped = vec3(targetL) + (c - vec3(l)) * (ratio * 1.14);
-  float cool = smoothstep(0.08, 0.75, l);
-  mapped *= mix(vec3(1.0), vec3(0.94, 0.97, 1.06), cool);
-  return clamp(mapped, 0.0, 1.0);
+  float safeL = max(l, 0.0001);
+  float targetL = l * (0.94 / (1.0 + 0.52 * pow(safeL, 1.25)));
+  float scale = targetL / safeL;
+  return clamp(c * scale, 0.0, 1.0);
 }
 
 void main() {

@@ -1498,16 +1498,25 @@ float3 sample_backdrop_blur(float2 px_pos, float2 tex_size, float sigma) {
         return t_sprite.SampleLevel(s_sprite, uv0, 0.0).rgb;
     }
     float lod = clamp(log2(max(sigma * 0.68, 1.0)), 0.0, 4.5);
-    float r1 = sigma * 0.55;
-    float r2 = sigma * 1.12;
-    float3 acc = t_sprite.SampleLevel(s_sprite, uv0, lod).rgb * 0.20;
-    float wsum = 0.20;
     static const float2 ring1[4] = {
         float2(0.9239, 0.3827),
         float2(-0.3827, 0.9239),
         float2(-0.9239, -0.3827),
         float2(0.3827, -0.9239)
     };
+    if (sigma <= 0.75) {
+        float r = sigma * 0.78;
+        float3 acc = t_sprite.SampleLevel(s_sprite, uv0, lod).rgb * 0.36;
+        [unroll] for (int i = 0; i < 4; ++i) {
+            float2 p = clamp(px_pos + ring1[i] * r, float2(1.0, 1.0), tex_size - float2(1.0, 1.0));
+            acc += t_sprite.SampleLevel(s_sprite, p * inv, lod).rgb * 0.16;
+        }
+        return acc;
+    }
+    float r1 = sigma * 0.55;
+    float r2 = sigma * 1.12;
+    float3 acc = t_sprite.SampleLevel(s_sprite, uv0, lod).rgb * 0.20;
+    float wsum = 0.20;
     static const float2 ring2[8] = {
         float2(1.0, 0.0),
         float2(0.7071, 0.7071),
@@ -1531,6 +1540,28 @@ float3 sample_backdrop_blur(float2 px_pos, float2 tex_size, float sigma) {
     return acc / wsum;
 }
 
+float3 sample_backdrop_disp(float2 px_pos, float2 tex_size, float sigma) {
+    float2 inv = 1.0 / tex_size;
+    float2 uv0 = clamp(px_pos, float2(1.0, 1.0), tex_size - float2(1.0, 1.0)) * inv;
+    if (sigma <= 0.65) {
+        return t_sprite.SampleLevel(s_sprite, uv0, 0.0).rgb;
+    }
+    float lod = clamp(log2(max(sigma * 0.82, 1.0)), 0.0, 4.5);
+    static const float2 ring1[4] = {
+        float2(0.9239, 0.3827),
+        float2(-0.3827, 0.9239),
+        float2(-0.9239, -0.3827),
+        float2(0.3827, -0.9239)
+    };
+    float r = sigma * 0.78;
+    float3 acc = t_sprite.SampleLevel(s_sprite, uv0, lod).rgb * 0.36;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 p = clamp(px_pos + ring1[i] * r, float2(1.0, 1.0), tex_size - float2(1.0, 1.0));
+        acc += t_sprite.SampleLevel(s_sprite, p * inv, lod).rgb * 0.16;
+    }
+    return acc;
+}
+
 float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     LiquidGlass glass = liquid_glasses[input.glass_id];
     float2 pos = input.position.xy;
@@ -1552,12 +1583,16 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float edge_dist = max(-dist, 0.0);
     float t = saturate(1.0 - edge_dist / safe_rim);
 
-    float bevel_r = min(max(corner_r, safe_rim), min_half);
-    float2 bevel_normal;
-    squircle_sdf(local, half_size, bevel_r, min(n, 3.2), bevel_normal);
-    float2 rim_normal = normalize(lerp(bevel_normal, sdf_normal, t * t));
+    float2 rim_normal = sdf_normal;
+    float bend = 0.0;
+    if (t > 0.0001) {
+        float bevel_r = min(max(corner_r, safe_rim), min_half);
+        float2 bevel_normal;
+        squircle_sdf(local, half_size, bevel_r, min(n, 3.2), bevel_normal);
+        rim_normal = normalize(lerp(bevel_normal, sdf_normal, t * t));
+        bend = t * t * (0.35 + 0.65 * t * t);
+    }
 
-    float bend = t * t * (0.35 + 0.65 * t * t);
     float2 dome = glass.depth * 0.12 * (local / min_half);
     float2 refract_offset = (-rim_normal * bend - dome) * glass.refract_amount;
 
@@ -1570,10 +1605,13 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
 
     if (glass.dispersion > 0.001 && (t > 0.06 || glass.depth > 0.02)) {
         float disp = glass.dispersion * (0.35 + 0.65 * t);
-        float disp_blur = eff_blur * 0.55;
-        float r_ch = sample_backdrop_blur(pos + refract_offset * (1.0 - disp), tex_size, disp_blur).r;
-        float b_ch = sample_backdrop_blur(pos + refract_offset * (1.0 + disp), tex_size, disp_blur).b;
-        rgb = float3(r_ch, rgb.g, b_ch);
+        float2 disp_delta = refract_offset * disp;
+        if (dot(disp_delta, disp_delta) > 0.0625) {
+            float disp_blur = eff_blur * 0.55;
+            float r_ch = sample_backdrop_disp(pos + refract_offset - disp_delta, tex_size, disp_blur).r;
+            float b_ch = sample_backdrop_disp(pos + refract_offset + disp_delta, tex_size, disp_blur).b;
+            rgb = float3(r_ch, rgb.g, b_ch);
+        }
     }
 
     float luma = dot(rgb, GRAYSCALE_FACTORS);
@@ -1590,37 +1628,39 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     }
 
     if (glass.specular > 0.001) {
-        float2 key_dir = normalize(glass.light_dir);
-        float2 pos_dir = local / max(half_size, float2(1.0, 1.0));
-        float pos_len = length(pos_dir);
-        float2 radial_dir = pos_len > 0.001 ? (pos_dir / pos_len) : float2(0.0, -1.0);
-        float2 edge_dir = normalize(lerp(rim_normal, radial_dir, 0.48));
-        float key = pow(max(dot(edge_dir, key_dir), 0.0001), dark_glass ? 2.4 : 2.2);
-        float bounce = pow(max(dot(edge_dir, -key_dir), 0.0001), dark_glass ? 2.6 : 2.8) * (dark_glass ? 0.50 : 0.42);
-        float directional = key + bounce;
-        float rim_decay = clamp(safe_rim * (dark_glass ? 0.048 : 0.055), dark_glass ? 0.85 : 0.90, dark_glass ? 1.85 : 2.2);
         float caustic_decay = clamp(safe_rim * 0.24, 2.2, 6.5);
-        float rim_line = exp(-edge_dist / rim_decay);
-        float caustic = exp(-edge_dist / caustic_decay) * smoothstep(0.0, 0.25, t);
+        if (t > 0.0001 || edge_dist < caustic_decay * 7.5) {
+            float2 key_dir = normalize(glass.light_dir);
+            float2 pos_dir = local / max(half_size, float2(1.0, 1.0));
+            float pos_len = length(pos_dir);
+            float2 radial_dir = pos_len > 0.001 ? (pos_dir / pos_len) : float2(0.0, -1.0);
+            float2 edge_dir = normalize(lerp(rim_normal, radial_dir, 0.48));
+            float key = pow(max(dot(edge_dir, key_dir), 0.0001), dark_glass ? 2.4 : 2.2);
+            float bounce = pow(max(dot(edge_dir, -key_dir), 0.0001), dark_glass ? 2.6 : 2.8) * (dark_glass ? 0.50 : 0.42);
+            float directional = key + bounce;
+            float rim_decay = clamp(safe_rim * (dark_glass ? 0.048 : 0.055), dark_glass ? 0.85 : 0.90, dark_glass ? 1.85 : 2.2);
+            float rim_line = exp(-edge_dist / rim_decay);
+            float caustic = exp(-edge_dist / caustic_decay) * smoothstep(0.0, 0.25, t);
 
-        float env_luma = dot(env_rgb, GRAYSCALE_FACTORS);
-        float env_scale = dark_glass
-            ? lerp(0.76, 1.12, smoothstep(0.03, 0.48, env_luma))
-            : lerp(0.68, 1.05, smoothstep(0.06, 0.65, env_luma));
-        float3 spec_tint = dark_glass
-            ? lerp(float3(0.90, 0.95, 1.0), saturate(env_rgb * 1.38 + 0.24), 0.50)
-            : lerp(float3(1.0, 1.0, 1.0), saturate(env_rgb * 1.18 + 0.18), 0.36);
-        float line_amp = (dark_glass ? 0.42 : 0.40) * env_scale;
-        float caustic_amp = (dark_glass ? 0.078 : 0.095) * env_scale;
-        float fresnel = dark_glass
-            ? pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.085 * env_scale
-            : 0.0;
-        float lift = glass.specular * (
-            rim_line * ((dark_glass ? 0.10 : 0.14) + (dark_glass ? 0.90 : 0.86) * directional) * line_amp +
-            caustic * (0.08 + 0.92 * directional) * caustic_amp +
-            fresnel
-        );
-        rgb = saturate(rgb + spec_tint * lift * (1.0 - rgb * (dark_glass ? 0.24 : 0.35)));
+            float env_luma = dot(env_rgb, GRAYSCALE_FACTORS);
+            float env_scale = dark_glass
+                ? lerp(0.76, 1.12, smoothstep(0.03, 0.48, env_luma))
+                : lerp(0.68, 1.05, smoothstep(0.06, 0.65, env_luma));
+            float3 spec_tint = dark_glass
+                ? lerp(float3(0.90, 0.95, 1.0), saturate(env_rgb * 1.38 + 0.24), 0.50)
+                : lerp(float3(1.0, 1.0, 1.0), saturate(env_rgb * 1.18 + 0.18), 0.36);
+            float line_amp = (dark_glass ? 0.42 : 0.40) * env_scale;
+            float caustic_amp = (dark_glass ? 0.078 : 0.095) * env_scale;
+            float fresnel = dark_glass
+                ? pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.085 * env_scale
+                : 0.0;
+            float lift = glass.specular * (
+                rim_line * ((dark_glass ? 0.10 : 0.14) + (dark_glass ? 0.90 : 0.86) * directional) * line_amp +
+                caustic * (0.08 + 0.92 * directional) * caustic_amp +
+                fresnel
+            );
+            rgb = saturate(rgb + spec_tint * lift * (1.0 - rgb * (dark_glass ? 0.24 : 0.35)));
+        }
     }
 
     return float4(rgb, out_alpha);

@@ -267,4 +267,150 @@ void main() {
     );
     expect(brightScope.cardAlpha(false), lessThan(0.16));
   });
+
+  testWidgets('GlassHeaderPill 阴影镂空内部不使胶囊变黑，且 GlassTopScrollEdge 使用窄条渐隐避免全屏离屏层', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 600);
+    addTearDown(tester.view.reset);
+
+    final rootKey = GlobalKey();
+    final pillKey = GlobalKey();
+    final edgeKey = GlobalKey();
+    ui.Image? lightBackdrop;
+    ui.Image? darkBackdrop;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(brightness: Brightness.dark),
+        home: RepaintBoundary(
+          key: rootKey,
+          child: GlassEnvironment(
+            tint: 0.25,
+            wallpaperPath: null,
+            wallpaperRevision: 0,
+            child: Builder(
+              builder: (context) {
+                final scope = GlassScope.of(context);
+                lightBackdrop = scope.lightTonedWallpaper;
+                darkBackdrop = scope.darkTonedWallpaper;
+                return GlassBackdrop(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: GlassTopScrollEdge(
+                          key: edgeKey,
+                          progress: 1.0,
+                          topInset: 24,
+                          child: const ColoredBox(color: Color(0xFF00AAFF)),
+                        ),
+                      ),
+                      Positioned(
+                        top: 80,
+                        left: 40,
+                        child: GlassHeaderPill(
+                          key: pillKey,
+                          height: 34,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: const SizedBox(width: 48, height: 16),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    });
+    await tester.pumpAndSettle();
+
+    expect(lightBackdrop, isNotNull);
+    expect(darkBackdrop, isNotNull);
+
+    final edgeRender =
+        edgeKey.currentContext!.findRenderObject()! as RenderProxyBox;
+    expect(edgeRender.debugLayer, isNull);
+
+    final pillCenter = tester.getCenter(find.byKey(pillKey));
+    final pillColor = await _samplePixel(tester, rootKey, pillCenter);
+    expect(pillColor.b, greaterThan(0.55));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('GlassCard 裁切子内容与折线至圆角内，不溢出到圆角外部', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 200);
+    addTearDown(tester.view.reset);
+
+    final wallpaper = (await tester.runAsync(
+      () => _buildVerticalBandImage(360, 200),
+    ))!;
+    addTearDown(wallpaper.dispose);
+
+    final rootKey = GlobalKey();
+    final cardKey = GlobalKey();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(brightness: Brightness.dark),
+        home: RepaintBoundary(
+          key: rootKey,
+          child: ColoredBox(
+            color: const Color(0xFF000000),
+            child: GlassScope(
+              tint: 0.25,
+              darkMix: 1.0,
+              wallpaperPath: 'test.png',
+              wallpaperRevision: 1,
+              sourceWallpaper: wallpaper,
+              blurredWallpaper: wallpaper,
+              child: Center(
+                child: SizedBox(
+                  width: 180,
+                  height: 90,
+                  child: GlassCard(
+                    key: cardKey,
+                    padding: EdgeInsets.zero,
+                    radius: 18,
+                    child: Column(
+                      children: [
+                        const Expanded(child: SizedBox.expand()),
+                        SizedBox(
+                          height: 30,
+                          width: double.infinity,
+                          child: CustomPaint(
+                            painter: MiniSparkPainter(
+                              samples: List.filled(60, 0),
+                              floor: 100,
+                              color: const Color(0xFF00FF00),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final rect = tester.getRect(find.byKey(cardKey));
+    final outsideCorner = await _samplePixel(
+      tester,
+      rootKey,
+      Offset(rect.right - 1.5, rect.bottom - 1.5),
+    );
+    expect(outsideCorner.g, lessThan(0.15));
+    expect(tester.takeException(), isNull);
+  });
 }

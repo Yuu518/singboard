@@ -1,23 +1,14 @@
 part of 'glass_ui.dart';
 
-double _smoothstep(double edge0, double edge1, double x) {
-  final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-  return t * t * (3.0 - 2.0 * t);
-}
-
 (double, double, double) _nightToneMap(double r, double g, double b) {
   final l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
   final safeL = math.max(l, 0.0001);
-  final targetL = l * (0.94 / (1.0 + 1.30 * math.pow(safeL, 1.15).toDouble()));
-  final chroma = (targetL / safeL) * 1.14;
-  final cool = _smoothstep(0.08, 0.75, l);
-  final tr = 1.0 - 0.06 * cool;
-  final tg = 1.0 - 0.03 * cool;
-  final tb = 1.0 + 0.06 * cool;
+  final targetL = l * (0.94 / (1.0 + 0.52 * math.pow(safeL, 1.25).toDouble()));
+  final scale = targetL / safeL;
   return (
-    ((targetL + (r - l) * chroma) * tr).clamp(0.0, 1.0),
-    ((targetL + (g - l) * chroma) * tg).clamp(0.0, 1.0),
-    ((targetL + (b - l) * chroma) * tb).clamp(0.0, 1.0),
+    (r * scale).clamp(0.0, 1.0),
+    (g * scale).clamp(0.0, 1.0),
+    (b * scale).clamp(0.0, 1.0),
   );
 }
 
@@ -88,9 +79,9 @@ class _BackdropToneFilterState extends State<_BackdropToneFilter> {
     double lerp(double a, double b) => a + (b - a) * dm;
     return ColorFiltered(
       colorFilter: ColorFilter.matrix([
-        lerp(0.91, 0.56), lerp(0.0, -0.04), lerp(0.0, -0.02), 0, lerp(22.95, 0.0),
-        lerp(0.0, -0.02), lerp(0.91, 0.56), lerp(0.0, -0.02), 0, lerp(22.95, 0.0),
-        lerp(0.0, -0.02), lerp(0.0, -0.02), lerp(0.91, 0.62), 0, lerp(22.95, 0.02),
+        lerp(0.91, 0.68), 0.0, 0.0, 0, lerp(22.95, 0.0),
+        0.0, lerp(0.91, 0.68), 0.0, 0, lerp(22.95, 0.0),
+        0.0, 0.0, lerp(0.91, 0.68), 0, lerp(22.95, 0.0),
         0, 0, 0, 1, 0,
       ]),
       child: widget.child,
@@ -131,11 +122,15 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
   int _sampleW = 0, _sampleH = 0;
   int _revision = 0;
   ui.Image? _sourceImage;
+  ui.Image? _lightTonedImage;
+  ui.Image? _darkTonedImage;
   ui.Image? _blurredImage;
   ui.Image? _prevBlurredImage;
   bool? _builtDark;
   double? _builtTint;
   Size? _builtScreen;
+  Size? _auroraBakedScreen;
+  bool _auroraBakeBusy = false;
   bool _blurBusy = false;
   bool _blurDirty = false;
   bool _currentDark = false;
@@ -185,6 +180,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     }
     _currentScreen = MediaQuery.sizeOf(context);
     _maybeRebuildBlur();
+    _maybeBakeDefaultAurora();
   }
 
   @override
@@ -204,9 +200,13 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     _revision++;
     _themeAnim.dispose();
     _disposeLater(_sourceImage);
+    _disposeLater(_lightTonedImage);
+    _disposeLater(_darkTonedImage);
     _disposeLater(_blurredImage);
     _disposeLater(_prevBlurredImage);
     _sourceImage = null;
+    _lightTonedImage = null;
+    _darkTonedImage = null;
     _blurredImage = null;
     _prevBlurredImage = null;
     super.dispose();
@@ -358,9 +358,9 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
                 ..filterQuality = FilterQuality.medium
                 ..colorFilter = dark
                     ? const ColorFilter.matrix([
-                        0.56, -0.04, -0.02, 0, 0,
-                        -0.02, 0.56, -0.02, 0, 0,
-                        -0.02, -0.02, 0.62, 0, 0.02,
+                        0.68, 0, 0, 0, 0,
+                        0, 0.68, 0, 0, 0,
+                        0, 0, 0.68, 0, 0,
                         0, 0, 0, 1, 0,
                       ])
                     : const ColorFilter.matrix([
@@ -435,15 +435,23 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     _sampleW = _sampleH = 0;
     if (path == null || path.isEmpty) {
       final oldSource = _sourceImage;
+      final oldLightToned = _lightTonedImage;
+      final oldDarkToned = _darkTonedImage;
       final oldBlur = _blurredImage;
       _sourceImage = null;
+      _lightTonedImage = null;
+      _darkTonedImage = null;
       _blurredImage = null;
       _builtDark = null;
       _builtTint = null;
       _builtScreen = null;
+      _auroraBakedScreen = null;
       _disposeLater(oldSource);
+      _disposeLater(oldLightToned);
+      _disposeLater(oldDarkToned);
       _disposeLater(oldBlur);
       _scheduleBlur();
+      _maybeBakeDefaultAurora();
       await _sampleDefaultAurora(revision);
       return;
     }
@@ -467,7 +475,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       final srcW = descriptor.width;
       final srcH = descriptor.height;
       final longest = math.max(srcW, srcH);
-      final scale = longest > 1080 ? 1080.0 / longest : 1.0;
+      final scale = longest > 1600 ? 1600.0 / longest : 1.0;
       sourceCodec = await descriptor.instantiateCodec(
         targetWidth: math.max(1, (srcW * scale).round()),
         targetHeight: math.max(1, (srcH * scale).round()),
@@ -601,14 +609,21 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       final lightNav = sampleBottom(false);
       final darkNav = sampleBottom(true);
       final oldSource = _sourceImage;
+      final oldLightToned = _lightTonedImage;
+      final oldDarkToned = _darkTonedImage;
       _sourceImage = decodedSource;
+      _lightTonedImage = null;
+      _darkTonedImage = null;
       _sampleBytes = sampleBytes;
       _sampleW = sampleW;
       _sampleH = sampleH;
       _builtDark = null;
       _builtTint = null;
       _builtScreen = null;
+      _auroraBakedScreen = null;
       _disposeLater(oldSource);
+      _disposeLater(oldLightToned);
+      _disposeLater(oldDarkToned);
       setState(() {
         _lightConflict = light.mean <= .179;
         _darkConflict = dark.mean > .179;
@@ -634,6 +649,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
         _darkNavRgb = darkNav;
       });
       _scheduleBlur();
+      unawaited(_bakeTonedWallpapers(decodedSource, revision));
     } on Exception {
       decodedSource?.dispose();
       return;
@@ -643,6 +659,206 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       buffer?.dispose();
       image?.dispose();
       codec?.dispose();
+    }
+  }
+
+  Future<ui.Image?> _renderTonedWallpaper(ui.Image source, bool dark) async {
+    final w = source.width;
+    final h = source.height;
+    if (w <= 0 || h <= 0) return null;
+    final rect = Offset.zero & Size(w.toDouble(), h.toDouble());
+    ui.FragmentShader? toneShader;
+    if (ui.ImageFilter.isShaderFilterSupported) {
+      final prog = await _BackdropToneFilter.loadProgram();
+      if (prog != null) {
+        toneShader = prog.fragmentShader()..setFloat(2, dark ? 1.0 : 0.0);
+      }
+    }
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder, rect);
+    canvas.drawRect(rect, Paint()..color = SingboardColors(dark).page);
+    if (toneShader != null) {
+      canvas.saveLayer(
+        rect,
+        Paint()..imageFilter = ui.ImageFilter.shader(toneShader),
+      );
+      canvas.drawImage(source, Offset.zero, Paint());
+      canvas.restore();
+    } else {
+      canvas.drawImage(
+        source,
+        Offset.zero,
+        Paint()
+          ..colorFilter = dark
+              ? const ColorFilter.matrix([
+                  0.68, 0, 0, 0, 0,
+                  0, 0.68, 0, 0, 0,
+                  0, 0, 0.68, 0, 0,
+                  0, 0, 0, 1, 0,
+                ])
+              : const ColorFilter.matrix([
+                  0.91, 0, 0, 0, 22.95,
+                  0, 0.91, 0, 0, 22.95,
+                  0, 0, 0.91, 0, 22.95,
+                  0, 0, 0, 1, 0,
+                ]),
+      );
+    }
+    toneShader?.dispose();
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(w, h);
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  Future<void> _bakeTonedWallpapers(ui.Image source, int revision) async {
+    ui.Image? lightImg;
+    ui.Image? darkImg;
+    try {
+      final firstDark = _currentDark;
+      final first = await _renderTonedWallpaper(source, firstDark);
+      if (!mounted || revision != _revision) {
+        first?.dispose();
+        return;
+      }
+      if (firstDark) {
+        darkImg = first;
+      } else {
+        lightImg = first;
+      }
+      if (first != null) {
+        final stale = firstDark ? _darkTonedImage : _lightTonedImage;
+        setState(() {
+          if (firstDark) {
+            _darkTonedImage = first;
+          } else {
+            _lightTonedImage = first;
+          }
+        });
+        _disposeLater(stale);
+      }
+      final second = await _renderTonedWallpaper(source, !firstDark);
+      if (!mounted || revision != _revision) {
+        second?.dispose();
+        return;
+      }
+      if (firstDark) {
+        lightImg = second;
+      } else {
+        darkImg = second;
+      }
+      if (second != null) {
+        final stale = firstDark ? _lightTonedImage : _darkTonedImage;
+        setState(() {
+          if (firstDark) {
+            _lightTonedImage = second;
+          } else {
+            _darkTonedImage = second;
+          }
+        });
+        _disposeLater(stale);
+      }
+    } on Exception {
+      if (!mounted || revision != _revision) {
+        if (!identical(lightImg, _lightTonedImage)) lightImg?.dispose();
+        if (!identical(darkImg, _darkTonedImage)) darkImg?.dispose();
+      }
+    }
+  }
+
+  void _maybeBakeDefaultAurora() {
+    if (_hasCustomWallpaper || _currentScreen.isEmpty || _auroraBakeBusy) {
+      return;
+    }
+    final sizeChanged =
+        _auroraBakedScreen == null ||
+        (_currentScreen.width - _auroraBakedScreen!.width).abs() > 8 ||
+        (_currentScreen.height - _auroraBakedScreen!.height).abs() > 8;
+    if (sizeChanged || _lightTonedImage == null || _darkTonedImage == null) {
+      unawaited(_bakeDefaultAuroraBackdrops(_currentScreen, _revision));
+    }
+  }
+
+  Future<ui.Image?> _renderDefaultAuroraBackdrop(Size screen, bool dark) async {
+    final longest = math.max(screen.width, screen.height);
+    if (longest <= 0) return null;
+    final down = longest > 720.0 ? 720.0 / longest : 1.0;
+    final w = math.max(1, (screen.width * down).round());
+    final h = math.max(1, (screen.height * down).round());
+    final rect = Offset.zero & Size(w.toDouble(), h.toDouble());
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder, rect);
+    _DefaultAuroraPainter(dark ? 1.0 : 0.0, scale: w / screen.width).paint(
+      canvas,
+      rect.size,
+    );
+    final picture = recorder.endRecording();
+    try {
+      return await picture.toImage(w, h);
+    } finally {
+      picture.dispose();
+    }
+  }
+
+  Future<void> _bakeDefaultAuroraBackdrops(Size screen, int revision) async {
+    _auroraBakeBusy = true;
+    ui.Image? lightImg;
+    ui.Image? darkImg;
+    try {
+      final firstDark = _currentDark;
+      final first = await _renderDefaultAuroraBackdrop(screen, firstDark);
+      if (!mounted || revision != _revision || _hasCustomWallpaper) {
+        first?.dispose();
+        return;
+      }
+      if (firstDark) {
+        darkImg = first;
+      } else {
+        lightImg = first;
+      }
+      if (first != null) {
+        final stale = firstDark ? _darkTonedImage : _lightTonedImage;
+        setState(() {
+          if (firstDark) {
+            _darkTonedImage = first;
+          } else {
+            _lightTonedImage = first;
+          }
+          _auroraBakedScreen = screen;
+        });
+        _disposeLater(stale);
+      }
+      final second = await _renderDefaultAuroraBackdrop(screen, !firstDark);
+      if (!mounted || revision != _revision || _hasCustomWallpaper) {
+        second?.dispose();
+        return;
+      }
+      if (firstDark) {
+        lightImg = second;
+      } else {
+        darkImg = second;
+      }
+      if (second != null) {
+        final stale = firstDark ? _lightTonedImage : _darkTonedImage;
+        setState(() {
+          if (firstDark) {
+            _lightTonedImage = second;
+          } else {
+            _darkTonedImage = second;
+          }
+          _auroraBakedScreen = screen;
+        });
+        _disposeLater(stale);
+      }
+    } on Exception {
+      if (!mounted || revision != _revision) {
+        if (!identical(lightImg, _lightTonedImage)) lightImg?.dispose();
+        if (!identical(darkImg, _darkTonedImage)) darkImg?.dispose();
+      }
+    } finally {
+      _auroraBakeBusy = false;
     }
   }
 
@@ -886,6 +1102,8 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
           headerToneLight: dark ? _darkHeaderToneLight : _lightHeaderToneLight,
           navBackdropRgb: dark ? _darkNavRgb : _lightNavRgb,
           sourceWallpaper: _sourceImage,
+          lightTonedWallpaper: _lightTonedImage,
+          darkTonedWallpaper: _darkTonedImage,
           blurredWallpaper: _blurredImage,
           prevBlurredWallpaper: _prevBlurredImage,
           child: child!,
@@ -1026,6 +1244,19 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
   ui.FragmentShader? _shader;
   bool _disposed = false;
   bool _loadingShader = false;
+  ui.Picture? _picture;
+  Offset? _cachedGlobal;
+  Offset? _cachedOffset;
+  Size? _cachedSize;
+  ui.Image? _cachedImage;
+  ui.Image? _cachedPrevImage;
+  double? _cachedCrossfade;
+  ui.FragmentShader? _cachedShader;
+  double? _cachedRadius;
+  double? _cachedTint;
+  bool? _cachedRefract;
+  double? _cachedDarkMix;
+  Size? _cachedScreenSize;
 
   ui.Image _image;
   set image(ui.Image value) {
@@ -1119,81 +1350,56 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
   @override
   void dispose() {
     _disposed = true;
+    _picture?.dispose();
+    _picture = null;
     _shader?.dispose();
     _shader = null;
     super.dispose();
   }
 
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (!size.isEmpty) {
-      context.addLayer(_WallpaperGlassLayer(this, offset, size));
+  ui.Picture? _ensurePicture(Offset offset, Size size) {
+    if (_disposed || !attached || !hasSize || size.isEmpty) {
+      return null;
     }
-    super.paint(context, offset);
-  }
-}
-
-class _WallpaperGlassLayer extends Layer {
-  _WallpaperGlassLayer(this._renderObject, this._offset, this._size);
-
-  final _RenderBlurredWallpaper _renderObject;
-  final Offset _offset;
-  final Size _size;
-
-  ui.Picture? _picture;
-  Offset? _cachedGlobal;
-  ui.Image? _cachedImage;
-  ui.Image? _cachedPrevImage;
-  double? _cachedCrossfade;
-  ui.FragmentShader? _cachedShader;
-  double? _cachedRadius;
-  double? _cachedTint;
-  bool? _cachedRefract;
-  double? _cachedDarkMix;
-  Size? _cachedScreenSize;
-
-  @override
-  bool get alwaysNeedsAddToScene => true;
-
-  @override
-  void addToScene(ui.SceneBuilder builder) {
-    if (_renderObject._disposed ||
-        !_renderObject.attached ||
-        !_renderObject.hasSize ||
-        _size.isEmpty) {
-      return;
-    }
-    final image = _renderObject._image;
-    final prevImage = _renderObject._prevImage;
-    final crossfade = _renderObject._crossfade.clamp(0.0, 1.0);
+    final image = _image;
+    final prevImage = _prevImage;
+    final crossfade = _crossfade.clamp(0.0, 1.0);
     final imgW = image.width.toDouble();
     final imgH = image.height.toDouble();
-    final screenSize = _renderObject._screenSize;
+    final screenSize = _screenSize;
     if (imgW <= 0 || imgH <= 0 || screenSize.isEmpty) {
-      return;
+      return null;
     }
-    final global = _renderObject.localToGlobal(Offset.zero);
+    final global = localToGlobal(Offset.zero);
     if (!global.dx.isFinite || !global.dy.isFinite) {
-      return;
+      return null;
     }
-    final radius = _renderObject._radius;
-    final tint = _renderObject._tint;
-    final refract = _renderObject._refract;
-    final darkMix = _renderObject._darkMix;
+    if (global.dy + size.height < -32.0 ||
+        global.dy > screenSize.height + 32.0 ||
+        global.dx + size.width < -32.0 ||
+        global.dx > screenSize.width + 32.0) {
+      return null;
+    }
+    final radius = _radius;
+    final tint = _tint;
+    final refract = _refract;
+    final darkMix = _darkMix;
     final clampedRadius = math.min(
       radius,
-      math.min(_size.width, _size.height) * 0.5,
+      math.min(size.width, size.height) * 0.5,
     );
     final lens = refract ? _glassLensStrength(tint) : 0.0;
     final useShader =
         lens > 0.02 &&
-        _size.width > 48 &&
-        _size.height > 48 &&
+        size.width > 48 &&
+        size.height > 48 &&
         clampedRadius >= 6;
-    final shader = useShader ? _renderObject._obtainShader() : null;
+    final shader = useShader ? _obtainShader() : null;
     final unchanged =
         _picture != null &&
         _cachedGlobal != null &&
+        _cachedOffset == offset &&
+        _cachedSize == size &&
         (global.dx - _cachedGlobal!.dx).abs() < 0.01 &&
         (global.dy - _cachedGlobal!.dy).abs() < 0.01 &&
         identical(image, _cachedImage) &&
@@ -1217,7 +1423,7 @@ class _WallpaperGlassLayer extends Layer {
       final coverLeft = (screenSize.width - drawW) / 2;
       final coverTop = (screenSize.height - drawH) / 2;
       final recorder = ui.PictureRecorder();
-      final canvas = ui.Canvas(recorder, _offset & _size);
+      final canvas = ui.Canvas(recorder, offset & size);
       void drawFallbackImage(ui.Image src, double alpha) {
         final sw = src.width.toDouble();
         final sh = src.height.toDouble();
@@ -1228,13 +1434,13 @@ class _WallpaperGlassLayer extends Layer {
         final cl = (screenSize.width - dw) / 2;
         final ct = (screenSize.height - dh) / 2;
         final dst = Rect.fromLTWH(
-          _offset.dx + cl - global.dx,
-          _offset.dy + ct - global.dy,
+          offset.dx + cl - global.dx,
+          offset.dy + ct - global.dy,
           dw,
           dh,
         );
         final rrect = RRect.fromRectAndRadius(
-          _offset & _size,
+          offset & size,
           Radius.circular(clampedRadius),
         );
         canvas.save();
@@ -1257,13 +1463,13 @@ class _WallpaperGlassLayer extends Layer {
         }
         final rim = math.min(
           clampedRadius,
-          math.min(22.0, math.min(_size.width, _size.height) * 0.28),
+          math.min(22.0, math.min(size.width, size.height) * 0.28),
         );
         final amount = math.min(rim * 0.60 * lens, 12.5 * lens);
         final spread = 0.065 * lens;
         shader
-          ..setFloat(0, _size.width)
-          ..setFloat(1, _size.height)
+          ..setFloat(0, size.width)
+          ..setFloat(1, size.height)
           ..setFloat(2, coverLeft - global.dx)
           ..setFloat(3, coverTop - global.dy)
           ..setFloat(4, drawW)
@@ -1276,7 +1482,7 @@ class _WallpaperGlassLayer extends Layer {
           ..setFloat(11, darkMix)
           ..setImageSampler(0, image, filterQuality: FilterQuality.low);
         final localRRect = RRect.fromRectAndRadius(
-          Offset.zero & _size,
+          Offset.zero & size,
           Radius.circular(clampedRadius),
         );
         final paint = Paint()..shader = shader;
@@ -1284,7 +1490,7 @@ class _WallpaperGlassLayer extends Layer {
           paint.color = Colors.white.withValues(alpha: crossfade);
         }
         canvas.save();
-        canvas.translate(_offset.dx, _offset.dy);
+        canvas.translate(offset.dx, offset.dy);
         canvas.drawRRect(localRRect, paint);
         canvas.restore();
       } else {
@@ -1298,6 +1504,8 @@ class _WallpaperGlassLayer extends Layer {
       _picture?.dispose();
       _picture = recorder.endRecording();
       _cachedGlobal = global;
+      _cachedOffset = offset;
+      _cachedSize = size;
       _cachedImage = image;
       _cachedPrevImage = prevImage;
       _cachedCrossfade = crossfade;
@@ -1308,7 +1516,34 @@ class _WallpaperGlassLayer extends Layer {
       _cachedDarkMix = darkMix;
       _cachedScreenSize = screenSize;
     }
-    builder.addPicture(Offset.zero, _picture!);
+    return _picture;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (!size.isEmpty) {
+      context.addLayer(_WallpaperGlassLayer(this, offset, size));
+    }
+    super.paint(context, offset);
+  }
+}
+
+class _WallpaperGlassLayer extends Layer {
+  _WallpaperGlassLayer(this._renderObject, this._offset, this._size);
+
+  final _RenderBlurredWallpaper _renderObject;
+  final Offset _offset;
+  final Size _size;
+
+  @override
+  bool get alwaysNeedsAddToScene => true;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    final picture = _renderObject._ensurePicture(_offset, _size);
+    if (picture != null) {
+      builder.addPicture(Offset.zero, picture);
+    }
   }
 
   @override
@@ -1317,13 +1552,6 @@ class _WallpaperGlassLayer extends Layer {
     Offset localPosition, {
     required bool onlyFirst,
   }) => false;
-
-  @override
-  void dispose() {
-    _picture?.dispose();
-    _picture = null;
-    super.dispose();
-  }
 }
 
 class _GlassFilter extends StatefulWidget {
@@ -1364,7 +1592,13 @@ class _GlassFilterState extends State<_GlassFilter> {
 
   @override
   void dispose() {
-    _shader?.dispose();
+    final shader = _shader;
+    _shader = null;
+    if (shader != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        shader.dispose();
+      });
+    }
     super.dispose();
   }
 
@@ -1394,31 +1628,27 @@ class _GlassFilterState extends State<_GlassFilter> {
       final darkMix = GlassScope.of(context).darkMix;
       final effectiveSpecular =
           widget.specular * (widget.blur > 0 ? lensStrength : 1.0);
-      final shaderBlur = math.min(widget.blur, 5.5);
-      final preBlur = widget.blur > 5.5
-          ? math.sqrt(math.max(0.0, widget.blur * widget.blur - 30.25))
+      final shaderBlur = widget.blur > 2.6 ? 1.2 : widget.blur;
+      final preBlur = widget.blur > 2.6
+          ? math.sqrt(math.max(0.0, widget.blur * widget.blur - 1.44))
           : 0.0;
-      shader
-        ..setFloat(2, MediaQuery.devicePixelRatioOf(context))
-        ..setFloat(3, widget.radius)
-        ..setFloat(4, widget.rim)
-        ..setFloat(5, effectiveAmount)
-        ..setFloat(6, widget.spread * (widget.blur > 0 ? lensStrength : 1.0))
-        ..setFloat(7, widget.depth)
-        ..setFloat(8, effectiveSpecular)
-        ..setFloat(9, darkMix)
-        ..setFloat(10, widget.lightShift)
-        ..setFloat(11, shaderBlur)
-        ..setFloat(12, widget.blur > 0 ? saturation : 1.0)
-        ..setFloat(13, 2.0);
-      ui.ImageFilter filter = ui.ImageFilter.shader(shader);
-      if (preBlur > 0.25) {
-        filter = ui.ImageFilter.compose(
-          outer: filter,
-          inner: ui.ImageFilter.blur(sigmaX: preBlur, sigmaY: preBlur),
-        );
-      }
-      return BackdropFilter(filter: filter, child: widget.child);
+      return _GlassLensBackdrop(
+        shader: shader,
+        density: MediaQuery.devicePixelRatioOf(context),
+        radius: widget.radius,
+        rim: widget.rim,
+        amount: effectiveAmount,
+        spread: widget.spread * (widget.blur > 0 ? lensStrength : 1.0),
+        depth: widget.depth,
+        specular: effectiveSpecular,
+        darkMix: darkMix,
+        lightShift: widget.lightShift,
+        shaderBlur: shaderBlur,
+        preBlur: preBlur,
+        saturation: widget.blur > 0 ? saturation : 1.0,
+        squircleN: 2.0,
+        child: widget.child,
+      );
     }
     final r = .2126 * (1 - saturation),
         g = .7152 * (1 - saturation),
@@ -1452,5 +1682,328 @@ class _GlassFilterState extends State<_GlassFilter> {
       );
     }
     return BackdropFilter(filter: filter, child: widget.child);
+  }
+}
+
+class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
+  const _GlassLensBackdrop({
+    required this.shader,
+    required this.density,
+    required this.radius,
+    required this.rim,
+    required this.amount,
+    required this.spread,
+    required this.depth,
+    required this.specular,
+    required this.darkMix,
+    required this.lightShift,
+    required this.shaderBlur,
+    required this.preBlur,
+    required this.saturation,
+    required this.squircleN,
+    required super.child,
+  });
+
+  final ui.FragmentShader shader;
+  final double density;
+  final double radius;
+  final double rim;
+  final double amount;
+  final double spread;
+  final double depth;
+  final double specular;
+  final double darkMix;
+  final double lightShift;
+  final double shaderBlur;
+  final double preBlur;
+  final double saturation;
+  final double squircleN;
+
+  @override
+  _RenderGlassLensFilter createRenderObject(BuildContext context) =>
+      _RenderGlassLensFilter(
+        shader: shader,
+        density: density,
+        radius: radius,
+        rim: rim,
+        amount: amount,
+        spread: spread,
+        depth: depth,
+        specular: specular,
+        darkMix: darkMix,
+        lightShift: lightShift,
+        shaderBlur: shaderBlur,
+        preBlur: preBlur,
+        saturation: saturation,
+        squircleN: squircleN,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderGlassLensFilter renderObject,
+  ) {
+    renderObject
+      ..shader = shader
+      ..density = density
+      ..radius = radius
+      ..rim = rim
+      ..amount = amount
+      ..spread = spread
+      ..depth = depth
+      ..specular = specular
+      ..darkMix = darkMix
+      ..lightShift = lightShift
+      ..shaderBlur = shaderBlur
+      ..preBlur = preBlur
+      ..saturation = saturation
+      ..squircleN = squircleN;
+  }
+}
+
+class _RenderGlassLensFilter extends RenderProxyBox {
+  _RenderGlassLensFilter({
+    required ui.FragmentShader shader,
+    required double density,
+    required double radius,
+    required double rim,
+    required double amount,
+    required double spread,
+    required double depth,
+    required double specular,
+    required double darkMix,
+    required double lightShift,
+    required double shaderBlur,
+    required double preBlur,
+    required double saturation,
+    required double squircleN,
+  }) : _shader = shader,
+       _density = density,
+       _radius = radius,
+       _rim = rim,
+       _amount = amount,
+       _spread = spread,
+       _depth = depth,
+       _specular = specular,
+       _darkMix = darkMix,
+       _lightShift = lightShift,
+       _shaderBlur = shaderBlur,
+       _preBlur = preBlur,
+       _saturation = saturation,
+       _squircleN = squircleN;
+
+  bool _disposed = false;
+  bool _dirty = true;
+  ui.ImageFilter? _cachedFilter;
+  Offset? _cachedGlobal;
+  Size? _cachedSize;
+
+  ui.FragmentShader _shader;
+  set shader(ui.FragmentShader value) {
+    if (identical(_shader, value)) return;
+    _shader = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _density;
+  set density(double value) {
+    if (_density == value) return;
+    _density = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _radius;
+  set radius(double value) {
+    if (_radius == value) return;
+    _radius = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _rim;
+  set rim(double value) {
+    if (_rim == value) return;
+    _rim = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _amount;
+  set amount(double value) {
+    if ((_amount - value).abs() < 0.001) return;
+    _amount = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _spread;
+  set spread(double value) {
+    if ((_spread - value).abs() < 0.0005) return;
+    _spread = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _depth;
+  set depth(double value) {
+    if ((_depth - value).abs() < 0.001) return;
+    _depth = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _specular;
+  set specular(double value) {
+    if ((_specular - value).abs() < 0.001) return;
+    _specular = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _darkMix;
+  set darkMix(double value) {
+    if ((_darkMix - value).abs() < 0.002) return;
+    _darkMix = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _lightShift;
+  set lightShift(double value) {
+    if ((_lightShift - value).abs() < 0.002) return;
+    _lightShift = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _shaderBlur;
+  set shaderBlur(double value) {
+    if ((_shaderBlur - value).abs() < 0.002) return;
+    _shaderBlur = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _preBlur;
+  set preBlur(double value) {
+    if ((_preBlur - value).abs() < 0.002) return;
+    _preBlur = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _saturation;
+  set saturation(double value) {
+    if ((_saturation - value).abs() < 0.002) return;
+    _saturation = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _squircleN;
+  set squircleN(double value) {
+    if (_squircleN == value) return;
+    _squircleN = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  @override
+  bool get alwaysNeedsCompositing => child != null;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _cachedFilter = null;
+    super.dispose();
+  }
+
+  ui.ImageFilter? _resolveFilter() {
+    if (_disposed || !attached || !hasSize || size.isEmpty) {
+      return null;
+    }
+    final global = localToGlobal(Offset.zero);
+    if (!global.dx.isFinite || !global.dy.isFinite) {
+      return null;
+    }
+    final unchanged =
+        !_dirty &&
+        _cachedFilter != null &&
+        _cachedGlobal != null &&
+        _cachedSize == size &&
+        (global.dx - _cachedGlobal!.dx).abs() < 0.01 &&
+        (global.dy - _cachedGlobal!.dy).abs() < 0.01;
+    if (!unchanged) {
+      final d = _density > 0 ? _density : 1.0;
+      _shader
+        ..setFloat(2, d)
+        ..setFloat(3, _radius)
+        ..setFloat(4, _rim)
+        ..setFloat(5, _amount)
+        ..setFloat(6, _spread)
+        ..setFloat(7, _depth)
+        ..setFloat(8, _specular)
+        ..setFloat(9, _darkMix)
+        ..setFloat(10, _lightShift)
+        ..setFloat(11, _shaderBlur)
+        ..setFloat(12, _saturation)
+        ..setFloat(13, _squircleN)
+        ..setFloat(14, global.dx * d)
+        ..setFloat(15, global.dy * d)
+        ..setFloat(16, size.width * d)
+        ..setFloat(17, size.height * d);
+      ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
+      if (_preBlur > 0.25) {
+        filter = ui.ImageFilter.compose(
+          outer: filter,
+          inner: ui.ImageFilter.blur(sigmaX: _preBlur, sigmaY: _preBlur),
+        );
+      }
+      _cachedFilter = filter;
+      _cachedGlobal = global;
+      _cachedSize = size;
+      _dirty = false;
+    }
+    return _cachedFilter;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) {
+      layer = null;
+      return;
+    }
+    assert(needsCompositing);
+    final backdropLayer =
+        (layer as _GlassLensBackdropLayer?) ?? _GlassLensBackdropLayer(this);
+    layer = backdropLayer;
+    context.pushLayer(backdropLayer, super.paint, offset);
+  }
+}
+
+class _GlassLensBackdropLayer extends ContainerLayer {
+  _GlassLensBackdropLayer(this._renderObject);
+
+  final _RenderGlassLensFilter _renderObject;
+
+  @override
+  bool get alwaysNeedsAddToScene => true;
+
+  @override
+  void addToScene(ui.SceneBuilder builder) {
+    final filter = _renderObject._resolveFilter();
+    if (filter == null) {
+      engineLayer = null;
+      addChildrenToScene(builder);
+      return;
+    }
+    engineLayer = builder.pushBackdropFilter(
+      filter,
+      oldLayer: engineLayer as ui.BackdropFilterEngineLayer?,
+    );
+    addChildrenToScene(builder);
+    builder.pop();
   }
 }

@@ -103,6 +103,33 @@ unsafe extern "system" {
     fn GetLocalTime(lp: *mut WinSystemTime);
 }
 
+fn flow_geometry_changed(old: &Value, next: &Value) -> bool {
+    let old_nodes = old["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let new_nodes = next["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if old_nodes.len() != new_nodes.len() {
+        return true;
+    }
+    let mut by_id = std::collections::HashMap::with_capacity(old_nodes.len());
+    for node in old_nodes {
+        let layer = node["layer"].as_i64().unwrap_or(-1);
+        let name = node["name"].as_str().unwrap_or("");
+        by_id.insert((layer, name), node);
+    }
+    for node in new_nodes {
+        let layer = node["layer"].as_i64().unwrap_or(-1);
+        let name = node["name"].as_str().unwrap_or("");
+        let Some(prev) = by_id.get(&(layer, name)) else {
+            return true;
+        };
+        let dy = (prev["y"].as_f64().unwrap_or(0.0) - node["y"].as_f64().unwrap_or(0.0)).abs();
+        let dh = (prev["h"].as_f64().unwrap_or(0.0) - node["h"].as_f64().unwrap_or(0.0)).abs();
+        if dy > 0.008 || dh > 0.008 {
+            return true;
+        }
+    }
+    false
+}
+
 fn local_time_parts() -> WinSystemTime {
     let mut st = WinSystemTime {
         year: 0,
@@ -171,6 +198,7 @@ pub struct Workspace {
     service_checked: Option<std::time::Instant>,
     service_uptime: Option<(u64, std::time::Instant)>,
     uptime_tick: u64,
+    relative_tick: std::time::Instant,
     api: Clash,
     api_enabled: bool,
     suspended: bool,
@@ -365,18 +393,20 @@ impl Workspace {
         if self.suspended || self.holds_status(status) {
             return;
         }
-        let changed = status != self.traffic_status || failures != self.traffic_failures
-            || has_frame != self.has_traffic || !samples.is_empty();
+        let status_changed = status != self.traffic_status
+            || failures != self.traffic_failures
+            || has_frame != self.has_traffic;
+        let has_samples = !samples.is_empty();
         self.traffic_status = status;
         self.traffic_failures = failures;
         self.has_traffic = has_frame;
-        if has_frame && !samples.is_empty() {
+        if has_frame && has_samples {
             self.traffic_samples.extend(samples);
             while self.traffic_samples.len() > OVERVIEW_SAMPLES {
                 self.traffic_samples.pop_front();
             }
         }
-        if changed {
+        if status_changed || (has_samples && self.page == Page::Overview) {
             cx.notify();
         }
     }
@@ -756,6 +786,7 @@ impl Workspace {
             service_checked: None,
             service_uptime: None,
             uptime_tick: 0,
+            relative_tick: std::time::Instant::now(),
             frozen_topology: None,
             hovered_topology: None,
             topology_pointer: None,
@@ -1032,7 +1063,9 @@ impl Workspace {
         if !notified
             && ((matches!(self.page, Page::Proxies | Page::Rules) && self.show_providers)
                 || self.page == Page::Config)
+            && self.relative_tick.elapsed().as_secs() >= 15
         {
+            self.relative_tick = std::time::Instant::now();
             cx.notify();
         }
         if self
@@ -1083,12 +1116,20 @@ impl Workspace {
             || log_status != self.log_status
             || next_failures != self.log_failures;
         let prev_log_status = self.log_status;
-        let conn_changed = connections.memory.is_some()
-            || (!hold_conn && !connections.has_frame && self.snapshot.is_some())
-            || (!hold_conn && !connections.memory_open && self.memory.is_some())
+        let prev_chain_speeds = if self.page == Page::Proxies {
+            self.snapshot
+                .as_ref()
+                .map(|s| s["metrics"]["chainSpeeds"].clone())
+        } else {
+            None
+        };
+        let conn_status_changed = (!hold_conn && !connections.has_frame && self.snapshot.is_some())
             || conn_failures != self.conn_failures
-            || connections.connections.is_some()
             || conn_status != self.conn_status;
+        let conn_changed = connections.memory.is_some()
+            || (!hold_conn && !connections.memory_open && self.memory.is_some())
+            || connections.connections.is_some()
+            || conn_status_changed;
         let reconnected = self.conn_status != "已连接" && conn_status == "已连接";
         self.log_status = log_status;
         self.log_failures = next_failures;
@@ -1139,7 +1180,7 @@ impl Workspace {
         if let Some(snapshot) = connections.connections {
             if self.page == Page::Overview && self.chart
                 && let Some(last) = &self.snapshot
-                && last["metrics"]["flow"] != snapshot["metrics"]["flow"]
+                && flow_geometry_changed(&last["metrics"]["flow"], &snapshot["metrics"]["flow"])
             {
                 self.topology_previous = Some((last["metrics"]["flow"].clone(), std::time::Instant::now()));
             }
@@ -1231,12 +1272,17 @@ impl Workspace {
         {
             self.refresh(cx);
         }
+        let proxy_speed_changed = self.page == Page::Proxies
+            && (conn_status_changed
+                || prev_chain_speeds
+                    != self
+                        .snapshot
+                        .as_ref()
+                        .map(|s| s["metrics"]["chainSpeeds"].clone()));
         if (log_changed && self.page == Page::Logs)
             || ((conn_changed || closing_expired)
-                && matches!(
-                    self.page,
-                    Page::Connections | Page::Overview | Page::Proxies
-                ))
+                && matches!(self.page, Page::Connections | Page::Overview))
+            || proxy_speed_changed
         {
             cx.notify();
         }

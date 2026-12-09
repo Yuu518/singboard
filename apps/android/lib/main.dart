@@ -195,28 +195,40 @@ class Panel extends StatelessWidget {
       ),
       builder: (ctx, navigator) {
         final dark = Theme.of(ctx).brightness == Brightness.dark;
-        final overlay = SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          systemNavigationBarColor: Colors.transparent,
-          systemNavigationBarDividerColor: Colors.transparent,
-          statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-          systemNavigationBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-          statusBarBrightness: dark ? Brightness.dark : Brightness.light,
-        );
         final factor = _fontScale.value;
         final mq = MediaQuery.of(ctx);
-        Widget content = AnnotatedRegion<SystemUiOverlayStyle>(
-          value: overlay,
-          child: GlassEnvironment(
-            tint: _glassTint.value,
-            wallpaperPath: _wallpaper.value,
-            wallpaperRevision: _wallpaperRev.value,
-            child: GlassBackdrop(
-              child: _FontScaleTransition(
-                scale: factor,
-                child: GlassToastHost(child: navigator ?? const SizedBox.shrink()),
-              ),
-            ),
+        Widget content = GlassEnvironment(
+          tint: _glassTint.value,
+          wallpaperPath: _wallpaper.value,
+          wallpaperRevision: _wallpaperRev.value,
+          child: Builder(
+            builder: (envCtx) {
+              final scope = GlassScope.of(envCtx);
+              final navDarkIcons = scope.hasWallpaper && scope.navBackdropRgb != null
+                  ? scope.navBackdropRgb!.computeLuminance() > 0.32
+                  : !dark;
+              final overlay = SystemUiOverlayStyle(
+                statusBarColor: Colors.transparent,
+                systemNavigationBarColor: Colors.transparent,
+                systemNavigationBarDividerColor: Colors.transparent,
+                systemNavigationBarContrastEnforced: false,
+                statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
+                systemNavigationBarIconBrightness:
+                    navDarkIcons ? Brightness.dark : Brightness.light,
+                statusBarBrightness: dark ? Brightness.dark : Brightness.light,
+              );
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value: overlay,
+                child: GlassBackdrop(
+                  child: _FontScaleTransition(
+                    scale: factor,
+                    child: GlassToastHost(
+                      child: navigator ?? const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         );
         if ((factor - 1.0).abs() > 0.001) {
@@ -390,6 +402,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   final _pager = PageController();
   final _pageKeys = List.generate(5, (_) => GlobalKey());
   final _scrollProgress = List<double>.filled(5, 0.0);
+  final _bottomScrollProgress = List<double>.filled(5, 0.0);
+  bool _scrollEdgeScheduled = false;
   final _headerScroll = ValueNotifier<int>(0);
   final _swipeProgress = ValueNotifier<double?>(null);
   bool _proxyProviders = false;
@@ -401,6 +415,11 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     (activeCount: 0, historyCount: 0),
   );
   final _settingsTick = ValueNotifier<int>(0);
+  final _overviewTick = ValueNotifier<int>(0);
+  final _connectionsTick = ValueNotifier<int>(0);
+  final _logsTick = ValueNotifier<int>(0);
+  final _headerDataTick = ValueNotifier<int>(0);
+  int _pollCycle = 0;
   bool _settingsOpen = false;
   bool _userSwiping = false;
   int? _pendingTab;
@@ -414,11 +433,50 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     if (_settingsOpen) _settingsTick.value++;
   }
 
+  void _bumpHeaderScroll({bool deferred = false}) {
+    if (!deferred) {
+      _headerScroll.value++;
+      return;
+    }
+    if (_scrollEdgeScheduled) return;
+    _scrollEdgeScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _scrollEdgeScheduled = false;
+      if (mounted) _headerScroll.value++;
+    });
+  }
+
+  void _updateScrollMetrics(
+    int index,
+    ScrollMetrics metrics, {
+    bool deferred = false,
+  }) {
+    if (metrics.axis != Axis.vertical) return;
+    var changed = false;
+    if (index != 3) {
+      final raw = ((metrics.pixels - metrics.minScrollExtent) / 32.0).clamp(0.0, 1.0);
+      final next = raw * raw * (3.0 - 2.0 * raw);
+      final prev = _scrollProgress[index];
+      if ((prev - next).abs() > 0.015 || (next == 0 && prev != 0) || (next == 1 && prev != 1)) {
+        _scrollProgress[index] = next;
+        changed = true;
+      }
+    }
+    final rawBot = (metrics.extentAfter / 36.0).clamp(0.0, 1.0);
+    final nextBot = rawBot * rawBot * (3.0 - 2.0 * rawBot);
+    final prevBot = _bottomScrollProgress[index];
+    if ((prevBot - nextBot).abs() > 0.015 || (nextBot == 0 && prevBot != 0) || (nextBot == 1 && prevBot != 1)) {
+      _bottomScrollProgress[index] = nextBot;
+      changed = true;
+    }
+    if (changed) _bumpHeaderScroll(deferred: deferred);
+  }
+
   void _setPageScrollProgress(int index, double progress) {
     if (index < 0 || index >= _scrollProgress.length) return;
     if ((_scrollProgress[index] - progress).abs() > 0.005) {
       _scrollProgress[index] = progress;
-      _headerScroll.value++;
+      _bumpHeaderScroll();
     }
   }
 
@@ -442,6 +500,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       return;
     }
     final prev = tab;
+    _pollCycle = 0;
     _userSwiping = false;
     _pendingTab = null;
     _swipeProgress.value = null;
@@ -812,12 +871,17 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     try {
       final value = await clashRequest(endpoint, secret, 'summary') as Item;
       if (mounted && revision == endpointRevision) {
-        setState(() {
-          summary = value;
-          summaryError = '';
-          _syncNetwork();
-          if (level == '跟随核心') _resubscribeLogs();
-        });
+        final prevErr = summaryError;
+        final wasEmpty = summary.isEmpty;
+        summary = value;
+        summaryError = '';
+        _syncNetwork();
+        if (level == '跟随核心') _resubscribeLogs();
+        if (prevErr.isNotEmpty || wasEmpty != summary.isEmpty || _settingsOpen) {
+          setState(() {});
+        } else if (tab == 0) {
+          _overviewTick.value++;
+        }
       }
     } catch (e) {
       if (mounted && revision == endpointRevision) {
@@ -877,7 +941,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         final hadState = rootService.isNotEmpty;
         final wasRunning = rootRunning;
         final nowRunning = status['state'] == 'running';
-        setState(() {
+        final hadError = _coreError != null;
+        void applyStatus() {
           rootService = status;
           if (nowRunning) {
             _coreError = null;
@@ -900,7 +965,15 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           if (rootRunning && cpu is num) {
             appendSample(cpuTrend, (cpu * 10).round());
           }
-        });
+        }
+        if (hadState && wasRunning == nowRunning && !hadError) {
+          applyStatus();
+          _headerDataTick.value++;
+          if (tab == 0) _overviewTick.value++;
+          if (_settingsOpen) _settingsTick.value++;
+        } else {
+          setState(applyStatus);
+        }
         _syncTailscaleCoreState();
         if (hadState && !wasRunning && nowRunning && _rootAction == null) {
           setState(() {
@@ -1204,36 +1277,53 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
 
   void poll() {
     if (logs == null || traffic == null || connections == null) return;
-    final Map<String, dynamic> batch;
-    final Map<String, dynamic> sample;
-    final Map<String, dynamic> snapshot;
+    final cycle = _pollCycle++;
+    final readLogs = tab == 3 || cycle % 4 == 0;
+    final readRealtime = tab == 0 || tab == 2 || cycle % 3 == 0;
+    if (!readLogs && !readRealtime) return;
+    Map<String, dynamic>? batch;
+    Map<String, dynamic>? sample;
+    Map<String, dynamic>? snapshot;
     try {
-      batch = logs!.drain();
-      sample = traffic!.drain();
-      snapshot = connections!.drain();
+      if (readLogs) batch = logs!.drain();
+      if (readRealtime) {
+        sample = traffic!.drain();
+        snapshot = connections!.drain();
+      }
     } catch (_) {
       return;
     }
-    final lines = (batch['logs'] as List? ?? const []).cast<Map<String, dynamic>>();
-    final samples = sample['traffic'] as List? ?? const [];
-    final nextFailures = (batch['failures'] as num?)?.toInt() ?? 0;
-    final trafficFailures = (sample['failures'] as num?)?.toInt() ?? 0;
-    final connectionFailures = (snapshot['failures'] as num?)?.toInt() ?? 0;
+    final lines = batch != null
+        ? (batch['logs'] as List? ?? const []).cast<Map<String, dynamic>>()
+        : const <Map<String, dynamic>>[];
+    final samples = sample != null
+        ? (sample['traffic'] as List? ?? const [])
+        : const <dynamic>[];
+    final nextFailures = batch != null
+        ? ((batch['failures'] as num?)?.toInt() ?? 0)
+        : _logFailures;
+    final trafficFailures = sample != null
+        ? ((sample['failures'] as num?)?.toInt() ?? 0)
+        : _trafficFailures;
+    final connectionFailures = snapshot != null
+        ? ((snapshot['failures'] as num?)?.toInt() ?? 0)
+        : _connectionFailures;
     final statusChanged =
-        (metrics.isNotEmpty && snapshot['has_frame'] != true) ||
-        (hasTraffic && sample['has_frame'] != true) ||
-        connectionStatus != snapshot['status'] ||
-        logStatus != batch['status'] ||
+        (snapshot != null && metrics.isNotEmpty && snapshot['has_frame'] != true) ||
+        (sample != null && hasTraffic && sample['has_frame'] != true) ||
+        (snapshot != null && connectionStatus != snapshot['status']) ||
+        (batch != null && logStatus != batch['status']) ||
         _logFailures != nextFailures ||
         _trafficFailures != trafficFailures ||
         _connectionFailures != connectionFailures ||
-        trafficStatus != sample['status'];
-    final hasConnections = snapshot['connections'] != null;
-    final hasClosed = snapshot['closed'] != null;
+        (sample != null && trafficStatus != sample['status']);
+    final hasConnections = snapshot != null && snapshot['connections'] != null;
+    final hasClosed = snapshot != null && snapshot['closed'] != null;
     final hasMemory =
-        snapshot['memory'] != null ||
-        (coreMemory != null && snapshot['memory_open'] != true);
-    final dropped = (batch['dropped'] as num?)?.toInt() ?? 0;
+        snapshot != null &&
+        (snapshot['memory'] != null ||
+            (coreMemory != null && snapshot['memory_open'] != true));
+    final dropped = batch != null ? ((batch['dropped'] as num?)?.toInt() ?? 0) : 0;
     final hasLogs = lines.isNotEmpty || dropped > 0;
     if (!statusChanged &&
         !hasConnections &&
@@ -1246,12 +1336,16 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final prevLogStatus = logStatus;
     final prevTrafficStatus = trafficStatus;
     final prevConnectionStatus = connectionStatus;
-    logStatus = batch['status'] as String? ?? logStatus;
+    if (batch != null) logStatus = batch['status'] as String? ?? logStatus;
     _logFailures = nextFailures;
     _trafficFailures = trafficFailures;
     _connectionFailures = connectionFailures;
-    trafficStatus = sample['status'] as String? ?? trafficStatus;
-    connectionStatus = snapshot['status'] as String? ?? connectionStatus;
+    if (sample != null) {
+      trafficStatus = sample['status'] as String? ?? trafficStatus;
+    }
+    if (snapshot != null) {
+      connectionStatus = snapshot['status'] as String? ?? connectionStatus;
+    }
     final reconnected =
         (prevConnectionStatus != '已连接' && connectionStatus == '已连接') ||
         (prevTrafficStatus != '已连接' && trafficStatus == '已连接') ||
@@ -1262,58 +1356,62 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       _tailscale.retryIfDisconnected();
     }
     _syncNetwork();
-    if (snapshot['connections'] case final Map data) {
-      active = (data['connections'] as List? ?? []).cast<Item>();
-      metrics = data['metrics'] as Item? ?? {};
-      appendSample(connectionTrend, active.length);
-    }
-    if (snapshot['memory'] case final num bytes) {
-      coreMemory = bytes.toInt();
-      appendSample(memoryTrend, bytes.toInt());
-    }
-    if (snapshot['memory_open'] != true) coreMemory = null;
-    if (snapshot['has_frame'] != true) {
-      active = [];
-      metrics = {};
-      frozenTopology = hoveredTopology = null;
-    }
-    if (snapshot['closed'] case final List finished) {
-      history = [...finished.cast<Item>(), ...history].take(500).toList();
-    }
-    if (sample['has_frame'] != true) hasTraffic = false;
-    var addedLogMarker = false;
-    if (prevLogStatus == '已连接' && logStatus != '已连接') {
-      final now = DateTime.now();
-      _logGapSince ??=
-          '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
-    } else if (logStatus == '已连接') {
-      if (_logGapSince != null && entries.isNotEmpty) {
-        final now = DateTime.now();
-        final end =
-            '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
-        entries.add({
-          'seq': _logSeq++,
-          'type': 'marker',
-          'time': now.millisecondsSinceEpoch,
-          'payload': '与核心的连接中断，期间的日志未收到（$_logGapSince–$end）',
-        });
-        addedLogMarker = true;
+    if (snapshot != null) {
+      if (snapshot['connections'] case final Map data) {
+        active = (data['connections'] as List? ?? []).cast<Item>();
+        metrics = data['metrics'] as Item? ?? {};
+        appendSample(connectionTrend, active.length);
       }
-      _logGapSince = null;
+      if (snapshot['memory'] case final num bytes) {
+        coreMemory = bytes.toInt();
+        appendSample(memoryTrend, bytes.toInt());
+      }
+      if (snapshot['memory_open'] != true) coreMemory = null;
+      if (snapshot['has_frame'] != true) {
+        active = [];
+        metrics = {};
+        frozenTopology = hoveredTopology = null;
+      }
+      if (snapshot['closed'] case final List finished) {
+        history = [...finished.cast<Item>(), ...history].take(500).toList();
+      }
     }
-    total += lines.length + dropped;
-    for (final raw in lines) {
-      entries.add({...raw, 'seq': _logSeq++});
-    }
-    if (entries.length > limit) {
-      entries.removeRange(0, entries.length - limit);
-    }
-    if (lines.isNotEmpty && tab == 3 && frozen == null && _logAutoScroll) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_logScroll.hasClients && _logAutoScroll) {
-          _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
+    if (sample != null && sample['has_frame'] != true) hasTraffic = false;
+    var addedLogMarker = false;
+    if (batch != null) {
+      if (prevLogStatus == '已连接' && logStatus != '已连接') {
+        final now = DateTime.now();
+        _logGapSince ??=
+            '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+      } else if (logStatus == '已连接') {
+        if (_logGapSince != null && entries.isNotEmpty) {
+          final now = DateTime.now();
+          final end =
+              '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}';
+          entries.add({
+            'seq': _logSeq++,
+            'type': 'marker',
+            'time': now.millisecondsSinceEpoch,
+            'payload': '与核心的连接中断，期间的日志未收到（$_logGapSince–$end）',
+          });
+          addedLogMarker = true;
         }
-      });
+        _logGapSince = null;
+      }
+      total += lines.length + dropped;
+      for (final raw in lines) {
+        entries.add({...raw, 'seq': _logSeq++});
+      }
+      if (entries.length > limit) {
+        entries.removeRange(0, entries.length - limit);
+      }
+      if (lines.isNotEmpty && tab == 3 && frozen == null && _logAutoScroll) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_logScroll.hasClients && _logAutoScroll) {
+            _logScroll.jumpTo(_logScroll.position.maxScrollExtent);
+          }
+        });
+      }
     }
     final hasTrafficSample = samples.isNotEmpty && trafficStatus == '已连接';
     if (hasTrafficSample) {
@@ -1325,17 +1423,26 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         appendSample(upTrend, (value['up'] as num?)?.toInt() ?? 0);
       }
     }
-    final shouldRebuild = statusChanged ||
-        (!_userSwiping &&
-            _targetPage == null &&
-            switch (tab) {
-              0 => hasConnections || hasMemory || hasTrafficSample,
-              1 => false,
-              2 => hasConnections || hasClosed,
-              3 => hasLogs || addedLogMarker,
-              _ => false,
-            });
-    if (shouldRebuild) setState(() {});
+    if (statusChanged) {
+      setState(() {});
+      return;
+    }
+    if (_userSwiping || _targetPage != null) return;
+    switch (tab) {
+      case 0:
+        if (hasConnections || hasMemory || hasTrafficSample) {
+          _overviewTick.value++;
+        }
+      case 2:
+        if (hasConnections || hasClosed) {
+          _connectionsTick.value++;
+        }
+      case 3:
+        if (hasLogs || addedLogMarker) {
+          _logsTick.value++;
+          _headerDataTick.value++;
+        }
+    }
   }
 
   void disconnect() {
@@ -1370,11 +1477,13 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       setState(connect);
-      _tailscale.retryIfDisconnected();
+      _tailscale.resume();
     } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       if (timer != null) poll();
       disconnect();
+      _tailscale.suspend();
     }
   }
 
@@ -1394,6 +1503,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     _ruleTabMeta.dispose();
     _connTabCounts.dispose();
     _settingsTick.dispose();
+    _overviewTick.dispose();
+    _connectionsTick.dispose();
+    _logsTick.dispose();
+    _headerDataTick.dispose();
     _pageFade.dispose();
     _logScroll.dispose();
     _logSearchFocus.dispose();
@@ -2467,7 +2580,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         inset.left,
         GlassSubpageHeader.totalHeight(context) + 8,
         inset.right,
-        96 + MediaQuery.viewPaddingOf(context).bottom,
+        GlassBottomNav.clearanceOf(context),
       ),
       children: [
         GlassCard(
@@ -3180,7 +3293,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final wide = MediaQuery.sizeOf(context).width >= 640;
     final clearance = MediaQuery.viewInsetsOf(context).bottom > 0
         ? 0.0
-        : 80.0 + math.max(16.0, MediaQuery.viewPaddingOf(context).bottom + 8);
+        : GlassBottomNav.clearanceOf(context);
     final picker = PopupMenuButton<String>(
       initialValue: level,
       onSelected: selectLevel,
@@ -3405,7 +3518,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                         logStatus != '已连接' &&
                         apiUnreachable)
                     ? SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(24, 24, 24, 112),
+                        padding: EdgeInsets.fromLTRB(24, 24, 24, clearance + 16),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -3602,7 +3715,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                       },
                       child: ListView.separated(
                         controller: _logScroll,
-                        padding: EdgeInsets.fromLTRB(inset.left, 0, inset.right, clearance + 8),
+                        padding: EdgeInsets.fromLTRB(inset.left, 0, inset.right, clearance),
                         itemCount: shown.length,
                         separatorBuilder: (_, __) => const SizedBox(height: 6),
                         itemBuilder: (context, index) {
@@ -3760,7 +3873,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                     if (!_logAutoScroll)
                       Positioned(
                         right: 12,
-                        bottom: clearance + 12,
+                        bottom: clearance > 0 ? clearance - 8 : 12,
                         child: GestureDetector(
                           onTap: () {
                             setState(() => _logAutoScroll = true);
@@ -3964,7 +4077,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   Widget _page(int index) {
     final gate = _gate(index);
     final content = switch (index) {
-      0 => overview(),
+      0 => ValueListenableBuilder<int>(
+        valueListenable: _overviewTick,
+        builder: (_, __, ___) => overview(),
+      ),
       1 || 4 => CatalogPage(
         key: ValueKey((endpointRevision, index)),
         endpoint: endpoint,
@@ -3982,40 +4098,51 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                 const {},
         onProxyChanged: index == 1 ? _onProxyChanged : null,
       ),
-      2 => ConnectionsPage(
-        key: ValueKey(endpointRevision),
-        endpoint: endpoint,
-        secret: secret,
-        status: connectionStatus,
-        sort: preferences['connectionSort'] as String? ?? '',
-        onSort: (key) {
-          preferences['connectionSort'] = key;
-        },
-        active: active,
-        history: history,
-        download: metrics['download'] as num? ?? 0,
-        upload: metrics['upload'] as num? ?? 0,
-        showClosed: _connectionsClosed,
-        tabCounts: _connTabCounts,
-        onScrollProgress: (p) => _setPageScrollProgress(index, p),
+      2 => ValueListenableBuilder<int>(
+        valueListenable: _connectionsTick,
+        builder: (_, __, ___) => ConnectionsPage(
+          key: ValueKey(endpointRevision),
+          endpoint: endpoint,
+          secret: secret,
+          status: connectionStatus,
+          sort: preferences['connectionSort'] as String? ?? '',
+          onSort: (key) {
+            preferences['connectionSort'] = key;
+          },
+          active: active,
+          history: history,
+          download: metrics['download'] as num? ?? 0,
+          upload: metrics['upload'] as num? ?? 0,
+          showClosed: _connectionsClosed,
+          tabCounts: _connTabCounts,
+          onScrollProgress: (p) => _setPageScrollProgress(index, p),
+        ),
       ),
-      _ => logPage(),
+      _ => ValueListenableBuilder<int>(
+        valueListenable: _logsTick,
+        builder: (_, __, ___) => logPage(),
+      ),
     };
-    return _PagerPanel(key: _pageKeys[index], child: NotificationListener<ScrollNotification>(
-      onNotification: (event) {
-        if (index != 3 && event.metrics.axis == Axis.vertical && event.depth == 0) {
-          final raw = ((event.metrics.pixels - event.metrics.minScrollExtent) / 32.0).clamp(0.0, 1.0);
-          final next = raw * raw * (3.0 - 2.0 * raw);
-          final prev = _scrollProgress[index];
-          if ((prev - next).abs() > 0.015 || (next == 0 && prev != 0) || (next == 1 && prev != 1)) {
-            _scrollProgress[index] = next;
-            _headerScroll.value++;
+    return _PagerPanel(
+      key: _pageKeys[index],
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (event) {
+          if (event.depth == 0) {
+            _updateScrollMetrics(index, event.metrics, deferred: true);
           }
-        }
-        return false;
-      },
-      child: GlassApiGate(mask: gate, child: content),
-    ));
+          return false;
+        },
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (event) {
+            if (event.depth == 0) {
+              _updateScrollMetrics(index, event.metrics);
+            }
+            return false;
+          },
+          child: GlassApiGate(mask: gate, child: content),
+        ),
+      ),
+    );
   }
 
   Widget? _buildHeaderLeading(BuildContext context, int activeIdx) {
@@ -4026,8 +4153,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       if (meta.providersAvailable) {
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(vertical: 6),
           child: GlassSegmented<bool>(
             compact: true,
+            floating: true,
             items: const [(false, '代理组'), (true, '提供商')],
             counts: {false: meta.mainCount, true: meta.providerCount},
             value: _proxyProviders,
@@ -4035,15 +4164,19 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           ),
         );
       }
-      return Text(
-        '代理',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          fontSize: 16,
-          fontWeight: FontWeight.w600,
-          letterSpacing: -0.2,
-          color: c.ink,
+      return GlassHeaderPill(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        child: Text(
+          '代理',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.2,
+            color: c.ink,
+          ),
         ),
       );
     }
@@ -4051,8 +4184,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       final counts = _connTabCounts.value;
       return SingleChildScrollView(
         scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 6),
         child: GlassSegmented<bool>(
           compact: true,
+          floating: true,
           items: const [(false, '活跃'), (true, '已关闭')],
           counts: {false: counts.activeCount, true: counts.historyCount},
           value: _connectionsClosed,
@@ -4061,37 +4196,50 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       );
     }
     if (activeIdx == 3) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '日志',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              letterSpacing: -0.2,
-              color: c.ink,
+      return GlassHeaderPill(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '日志',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.2,
+                color: c.ink,
+              ),
             ),
-          ),
-          const SizedBox(width: 8),
-          GlassBackdropPill(
-            _logHeaderCount(),
-            muted: true,
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-            style: const TextStyle(
-              fontSize: 12,
-              fontFeatures: [FontFeature.tabularFigures()],
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+              decoration: BoxDecoration(
+                color: c.ink.withValues(alpha: c.dark ? 0.14 : 0.08),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                _logHeaderCount(),
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w500,
+                  color: c.ink.withValues(alpha: 0.72),
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       );
     }
     final meta = _ruleTabMeta.value;
     if (meta.providersAvailable) {
       return SingleChildScrollView(
         scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 6),
         child: GlassSegmented<bool>(
           compact: true,
+          floating: true,
           items: const [(false, '规则'), (true, '规则集')],
           counts: {false: meta.mainCount, true: meta.providerCount},
           value: _ruleProviders,
@@ -4099,22 +4247,25 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         ),
       );
     }
-    return Text(
-      '规则',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        fontSize: 16,
-        fontWeight: FontWeight.w600,
-        letterSpacing: -0.2,
-        color: c.ink,
+    return GlassHeaderPill(
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 13),
+      child: Text(
+        '规则',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+          letterSpacing: -0.2,
+          color: c.ink,
+        ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final st = _headerStatus();
     return PopScope(
       canPop: !showSetupWizard && tab == 0,
       onPopInvokedWithResult: (popped, _) {
@@ -4136,24 +4287,53 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                         children: [
                           Positioned.fill(
                             child: AnimatedBuilder(
-                              animation: _pageFade,
-                              builder: (_, child) {
-                                final t = _pageFade.value;
-                                final curved = const Cubic(0.16, 1.0, 0.3, 1.0).transform(t);
-                                final opacity = Curves.easeOut.transform(
-                                  (t / 0.65).clamp(0.0, 1.0).toDouble(),
-                                );
-                                final dx = _tabDir * 28.0 * (1.0 - curved);
-                                final scale = 0.985 + 0.015 * curved;
-                                return Opacity(
-                                  opacity: opacity,
-                                  child: Transform.translate(
-                                    offset: Offset(dx, 0),
-                                    child: Transform.scale(scale: scale, child: child),
-                                  ),
+                              animation: Listenable.merge([
+                                _pager,
+                                _headerScroll,
+                              ]),
+                              builder: (ctx, child) {
+                                final pos = _pager.positions.length == 1 && _pager.position.haveDimensions
+                                    ? (_pager.page ?? tab.toDouble())
+                                    : tab.toDouble();
+                                final lo = pos.floor().clamp(0, _scrollProgress.length - 1);
+                                final hi = pos.ceil().clamp(0, _scrollProgress.length - 1);
+                                final frac = (pos - lo).clamp(0.0, 1.0);
+                                final edgeProgress =
+                                    _scrollProgress[lo] + (_scrollProgress[hi] - _scrollProgress[lo]) * frac;
+                                final keyboardOpen = MediaQuery.viewInsetsOf(ctx).bottom > 0;
+                                final loBot = _gate(lo) == null ? _bottomScrollProgress[lo] : 0.0;
+                                final hiBot = _gate(hi) == null ? _bottomScrollProgress[hi] : 0.0;
+                                final bottomEdgeProgress = keyboardOpen
+                                    ? 0.0
+                                    : loBot + (hiBot - loBot) * frac;
+                                return GlassTopScrollEdge(
+                                  progress: edgeProgress,
+                                  topInset: MediaQuery.paddingOf(ctx).top,
+                                  bottomProgress: bottomEdgeProgress,
+                                  bottomGap: GlassBottomNav.bottomGapOf(ctx),
+                                  bottomBarHeight: GlassBottomNav.barHeight,
+                                  child: child!,
                                 );
                               },
-                              child: NotificationListener<ScrollNotification>(
+                              child: AnimatedBuilder(
+                                animation: _pageFade,
+                                builder: (_, child) {
+                                  final t = _pageFade.value;
+                                  final curved = const Cubic(0.16, 1.0, 0.3, 1.0).transform(t);
+                                  final opacity = Curves.easeOut.transform(
+                                    (t / 0.65).clamp(0.0, 1.0).toDouble(),
+                                  );
+                                  final dx = _tabDir * 28.0 * (1.0 - curved);
+                                  final scale = 0.985 + 0.015 * curved;
+                                  return Opacity(
+                                    opacity: opacity,
+                                    child: Transform.translate(
+                                      offset: Offset(dx, 0),
+                                      child: Transform.scale(scale: scale, child: child),
+                                    ),
+                                  );
+                                },
+                                child: NotificationListener<ScrollNotification>(
                                 onNotification: (event) {
                                   if (event.depth != 0) return false;
                                   if (event is ScrollStartNotification &&
@@ -4206,6 +4386,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                                 ),
                               ),
                             ),
+                            ),
                           ),
                           Positioned(
                             top: 0,
@@ -4218,8 +4399,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                                 _proxyTabMeta,
                                 _ruleTabMeta,
                                 _connTabCounts,
+                                _headerDataTick,
                               ]),
                               builder: (ctx, __) {
+                                final st = _headerStatus();
                                 final pos = _pager.positions.length == 1 && _pager.position.haveDimensions
                                     ? (_pager.page ?? tab.toDouble())
                                     : tab.toDouble();
@@ -4371,11 +4554,30 @@ class _FlowChartState extends State<_FlowChart>
     if (!hovering) updateFlow();
   }
 
+  static bool _flowGeometryChanged(Item a, Item b) {
+    final aNodes = (a['nodes'] as List? ?? const []).cast<Item>();
+    final bNodes = (b['nodes'] as List? ?? const []).cast<Item>();
+    if (aNodes.length != bNodes.length) return true;
+    final byId = <(int, String), Item>{
+      for (final n in aNodes) (n['layer'] as int, n['name'] as String): n,
+    };
+    for (final n in bNodes) {
+      final old = byId[(n['layer'] as int, n['name'] as String)];
+      if (old == null) return true;
+      if (((old['y'] as num).toDouble() - (n['y'] as num).toDouble()).abs() > 0.008 ||
+          ((old['h'] as num).toDouble() - (n['h'] as num).toDouble()).abs() > 0.008) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void updateFlow() {
     if (identical(current, widget.flow)) return;
+    final shouldAnimate = _flowGeometryChanged(current, widget.flow);
     previous = current;
     current = widget.flow;
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (!shouldAnimate || MediaQuery.disableAnimationsOf(context)) {
       motion.value = 1;
     } else {
       motion.forward(from: 0);
@@ -4475,12 +4677,12 @@ class _FlowChartState extends State<_FlowChart>
 
 class _FlowPainter extends CustomPainter {
   _FlowPainter(
-    Item flow,
-    Item previous,
+    this.flow,
+    this.previous,
     this.t,
     this.colors,
     this.chartSize,
-    Offset? pointer,
+    this.pointer,
     this.fontFamily,
     this.textScaler,
   ) : nodes = (flow['nodes'] as List).cast<Item>(),
@@ -4492,13 +4694,16 @@ class _FlowPainter extends CustomPainter {
     for (final edge in (previous['edges'] as List? ?? const []).cast<List>()) {
       oldLinks[edgeId(edge, oldNodes)] = edge;
     }
-    if (pointer != null) select(pointer);
+    if (pointer != null) select(pointer!);
   }
+  final Item flow;
+  final Item previous;
   final List<List> edges;
   final List<Item> nodes;
   final double t;
   final SingboardColors colors;
   final Size chartSize;
+  final Offset? pointer;
   final String? fontFamily;
   final TextScaler textScaler;
   final oldPositions = <(int, String), Item>{};
@@ -4662,5 +4867,14 @@ class _FlowPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_FlowPainter old) => true;
+  bool shouldRepaint(_FlowPainter old) =>
+      !identical(old.flow, flow) ||
+      !identical(old.previous, previous) ||
+      (old.t - t).abs() > 0.001 ||
+      old.colors.dark != colors.dark ||
+      (old.colors.darkMix - colors.darkMix).abs() > 0.001 ||
+      old.chartSize != chartSize ||
+      old.pointer != pointer ||
+      old.fontFamily != fontFamily ||
+      old.textScaler != textScaler;
 }

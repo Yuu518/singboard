@@ -29,6 +29,7 @@ class TailscaleController extends ChangeNotifier {
   bool? _lastShareEnabled;
   String? _targetUrl;
   bool _connected = false;
+  bool _suspended = false;
   bool _localBackend = false;
   bool _coreKnownStopped = false;
   Future<void> _disconnectOp = Future<void>.value();
@@ -139,7 +140,29 @@ class TailscaleController extends ChangeNotifier {
   }
 
   void retryIfDisconnected() {
-    if (_canRetryWhenDisconnected) {
+    if (!_suspended && _canRetryWhenDisconnected) {
+      unawaited(sync());
+    }
+  }
+
+  void suspend() {
+    if (_suspended) return;
+    _suspended = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void resume() {
+    if (!_suspended) {
+      retryIfDisconnected();
+      return;
+    }
+    _suspended = false;
+    if (_connected && _statusHandle != null) {
+      _startPolling(_generation);
+    } else if (_canRetryWhenDisconnected) {
       unawaited(sync());
     }
   }
@@ -278,17 +301,18 @@ class TailscaleController extends ChangeNotifier {
 
   void _startPolling(int epoch) {
     _pollTimer?.cancel();
+    if (_suspended) return;
     _pollTimer = Timer.periodic(_pollInterval, (_) {
       _drainStatus(epoch);
     });
   }
 
   void _scheduleRetry() {
-    if (_localCoreStopped) return;
+    if (_localCoreStopped || _suspended) return;
     _retryTimer?.cancel();
     _retryTimer = Timer(_retryDelay, () {
       _retryTimer = null;
-      if (_canRetryWhenDisconnected) {
+      if (!_suspended && _canRetryWhenDisconnected) {
         unawaited(sync());
       }
     });

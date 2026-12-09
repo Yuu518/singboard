@@ -203,6 +203,7 @@ pub(crate) fn draw_scene(
     frame: &mut FrameState,
     scene: &Scene,
 ) -> Result<()> {
+    frame.liquid_backdrop.begin_frame();
     let result = draw_scene_masked(target, pipelines, frame, scene, None);
     crate::fast::rounded_clip::bind(target, &mut frame.rounded_masks, None)?;
     result
@@ -312,24 +313,33 @@ pub(crate) fn draw_scene_masked(
         };
         match batch {
             PrimitiveBatch::Shadows(range) if !occlusion.is_empty() => {
-                crate::fast::occlusion::visible_runs(range, |i| {
+                let res = crate::fast::occlusion::visible_runs(range.clone(), |i| {
                     occlusion.hides_shadow(&scene.shadows[i])
                 })
                 .into_iter()
                 .try_for_each(|run| {
                     draw.instances(&pipelines.shadow_pipeline, run.start, run.len(), None)
-                })
+                });
+                for shadow in &scene.shadows[range] {
+                    if shadow.inset == true.into() || shadow.clip_bounds.is_empty() {
+                        liquid_backdrop.mark_dirty_bounds(&shadow.bounds, &shadow.content_mask);
+                    }
+                }
+                res
             }
             PrimitiveBatch::Shadows(range) => {
-                draw.instances(&pipelines.shadow_pipeline, range.start, range.len(), None)
+                let res = draw.instances(&pipelines.shadow_pipeline, range.start, range.len(), None);
+                for shadow in &scene.shadows[range] {
+                    if shadow.inset == true.into() || shadow.clip_bounds.is_empty() {
+                        liquid_backdrop.mark_dirty_bounds(&shadow.bounds, &shadow.content_mask);
+                    }
+                }
+                res
             }
             PrimitiveBatch::LiquidGlasses(range) => {
                 draw.state.unbind_texture(device_context);
-                let captured = liquid_backdrop.capture(
-                    target.device,
-                    device_context,
-                    &scene.liquid_glasses[range.clone()],
-                )?;
+                let glasses = &scene.liquid_glasses[range.clone()];
+                let captured = liquid_backdrop.capture(target.device, device_context, glasses)?;
                 let res = if let Some(view) = captured {
                     let view = Some(view);
                     draw.instances(
@@ -342,52 +352,73 @@ pub(crate) fn draw_scene_masked(
                     Ok(())
                 };
                 draw.state.unbind_texture(device_context);
+                for glass in glasses {
+                    liquid_backdrop.mark_dirty_bounds(&glass.bounds, &glass.content_mask);
+                }
                 res
             }
             PrimitiveBatch::Quads(range) if !occlusion.is_empty() => {
                 // Hidden quads are skipped; the depth buffer culls what a
                 // partly covered one has under later opaque rectangles.
-                crate::fast::occlusion::visible_runs(range, |i| {
+                let res = crate::fast::occlusion::visible_runs(range.clone(), |i| {
                     occlusion.hides_quad(&scene.quads[i])
                 })
                 .into_iter()
                 .try_for_each(|run| {
                     draw.instances(&pipelines.quad_pipeline, run.start, run.len(), None)
-                })
+                });
+                for quad in &scene.quads[range] {
+                    liquid_backdrop.mark_dirty_bounds(&quad.bounds, &quad.content_mask);
+                }
+                res
             }
             PrimitiveBatch::Quads(range) => {
-                draw.instances(&pipelines.quad_pipeline, range.start, range.len(), None)
+                let res = draw.instances(&pipelines.quad_pipeline, range.start, range.len(), None);
+                for quad in &scene.quads[range] {
+                    liquid_backdrop.mark_dirty_bounds(&quad.bounds, &quad.content_mask);
+                }
+                res
             }
             PrimitiveBatch::Paths(range) => {
                 let tiles_start = path_tile_cursor;
-                path_tile_cursor += scene.paths[range]
+                path_tile_cursor += scene.paths[range.clone()]
                     .iter()
                     .map(PaintedPath::tile_count)
                     .sum::<usize>();
-                draw.instances(
+                let res = draw.instances(
                     &pipelines.path_tile_pipeline,
                     tiles_start,
                     path_tile_cursor - tiles_start,
                     None,
-                )
+                );
+                for path in &scene.paths[range] {
+                    liquid_backdrop.mark_dirty_bounds(&path.painted_bounds(), path.content_mask());
+                }
+                res
             }
-            PrimitiveBatch::Underlines(range) => draw.instances(
-                &pipelines.underline_pipeline,
-                range.start,
-                range.len(),
-                None,
-            ),
+            PrimitiveBatch::Underlines(range) => {
+                let res = draw.instances(
+                    &pipelines.underline_pipeline,
+                    range.start,
+                    range.len(),
+                    None,
+                );
+                for underline in &scene.underlines[range] {
+                    liquid_backdrop.mark_dirty_bounds(&underline.bounds, &underline.content_mask);
+                }
+                res
+            }
             PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                 // The atlas has released the texture; upstream skips the batch.
                 let Some([view]) = target.atlas.get_texture_view(texture_id) else {
                     continue;
                 };
                 let pipeline = &pipelines.mono_sprites;
-                if occlusion.is_empty() {
+                let res = if occlusion.is_empty() {
                     draw.instances(pipeline, range.start, range.len(), Some(&view))
                 } else {
                     let sprites = &scene.monochrome_sprites;
-                    crate::fast::occlusion::visible_runs(range, |i| {
+                    crate::fast::occlusion::visible_runs(range.clone(), |i| {
                         let s = &sprites[i];
                         occlusion.hides_glyph(
                             s.order,
@@ -398,7 +429,17 @@ pub(crate) fn draw_scene_masked(
                     })
                     .into_iter()
                     .try_for_each(|run| draw.instances(pipeline, run.start, run.len(), Some(&view)))
+                };
+                for sprite in &scene.monochrome_sprites[range] {
+                    let is_unit = sprite.transformation.rotation_scale == [[1.0, 0.0], [0.0, 1.0]]
+                        && sprite.transformation.translation == [0.0, 0.0];
+                    if is_unit {
+                        liquid_backdrop.mark_dirty_bounds(&sprite.bounds, &sprite.content_mask);
+                    } else {
+                        liquid_backdrop.mark_dirty_unmasked(&sprite.content_mask.bounds);
+                    }
                 }
+                res
             }
             PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                 // The atlas has released the texture; upstream skips the batch.
@@ -406,11 +447,11 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.subpixel_sprites;
-                if occlusion.is_empty() {
+                let res = if occlusion.is_empty() {
                     draw.instances(pipeline, range.start, range.len(), Some(&view))
                 } else {
                     let sprites = &scene.subpixel_sprites;
-                    crate::fast::occlusion::visible_runs(range, |i| {
+                    crate::fast::occlusion::visible_runs(range.clone(), |i| {
                         let s = &sprites[i];
                         occlusion.hides_glyph(
                             s.order,
@@ -421,13 +462,23 @@ pub(crate) fn draw_scene_masked(
                     })
                     .into_iter()
                     .try_for_each(|run| draw.instances(pipeline, run.start, run.len(), Some(&view)))
+                };
+                for sprite in &scene.subpixel_sprites[range] {
+                    let is_unit = sprite.transformation.rotation_scale == [[1.0, 0.0], [0.0, 1.0]]
+                        && sprite.transformation.translation == [0.0, 0.0];
+                    if is_unit {
+                        liquid_backdrop.mark_dirty_bounds(&sprite.bounds, &sprite.content_mask);
+                    } else {
+                        liquid_backdrop.mark_dirty_unmasked(&sprite.content_mask.bounds);
+                    }
                 }
+                res
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range }
                 if composite::is_layer_texture(texture_id) =>
             {
                 let sprites = &scene.polychrome_sprites;
-                composite::tile_runs(sprites, range).try_for_each(|run| {
+                let res = composite::tile_runs(sprites, range.clone()).try_for_each(|run| {
                     let Some(view) =
                         composite::texture_for_run(layers, texture_id, &sprites[run.clone()])
                     else {
@@ -438,7 +489,11 @@ pub(crate) fn draw_scene_masked(
                     let drawn = draw.instances(pipeline, run.start, run.len(), Some(view));
                     draw.sampler = sampler;
                     drawn
-                })
+                });
+                for sprite in &sprites[range] {
+                    liquid_backdrop.mark_dirty_bounds(&sprite.bounds, &sprite.content_mask);
+                }
+                res
             }
             PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                 // The atlas has released the texture; upstream skips the batch.
@@ -446,15 +501,19 @@ pub(crate) fn draw_scene_masked(
                     continue;
                 };
                 let pipeline = &pipelines.poly_sprites;
-                if occlusion.is_empty() {
+                let res = if occlusion.is_empty() {
                     draw.instances(pipeline, range.start, range.len(), Some(&view))
                 } else {
-                    crate::fast::occlusion::visible_runs(range, |i| {
+                    crate::fast::occlusion::visible_runs(range.clone(), |i| {
                         occlusion.hides_sprite(&scene.polychrome_sprites[i])
                     })
                     .into_iter()
                     .try_for_each(|run| draw.instances(pipeline, run.start, run.len(), Some(&view)))
+                };
+                for sprite in &scene.polychrome_sprites[range] {
+                    liquid_backdrop.mark_dirty_bounds(&sprite.bounds, &sprite.content_mask);
                 }
+                res
             }
             // Upstream draws nothing for surfaces on Windows either.
             PrimitiveBatch::Surfaces(_) => Ok(()),
