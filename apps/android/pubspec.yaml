@@ -21,5 +21,6 @@ flutter:
     - assets/favicon.png
     - assets/glass_grain.png
   shaders:
+    - assets/glass_backdrop.frag
     - assets/glass_lens.frag
     - assets/glass_wallpaper.frag

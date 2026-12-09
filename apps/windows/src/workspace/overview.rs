@@ -1894,20 +1894,31 @@ impl Workspace {
                 }
 
                 if let (Some((_, message)), Some((x, y))) = (&focus, self.topology_pointer) {
-                    label_layer = label_layer.child(div().absolute()
-                        .left(px(x.min((inner_w - 190.).max(0.))))
-                        .top(px((y + 10.).min((chart_h - 67.).max(0.))))
-                        .max_w(px(190.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette.rim())
-                        .shadow_sm()
-                        .bg(palette.card(false))
-                        .text_color(palette.ink())
-                        .px(px(12.))
-                        .py(px(8.))
-                        .text_size(crate::theme::text_px(12.))
-                        .child(node_label(message.clone())));
+                    let tip_palette = crate::theme::Palette::modal(cx);
+                    let tint = crate::glass::current_tint(cx);
+                    label_layer = label_layer.child(
+                        div()
+                            .absolute()
+                            .left(px(x.min((inner_w - 190.).max(0.))))
+                            .top(px((y + 10.).min((chart_h - 67.).max(0.))))
+                            .max_w(px(190.))
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(tip_palette.rim())
+                            .shadow(crate::glass::modal_shadows(tip_palette.0))
+                            .text_color(tip_palette.ink())
+                            .child(crate::glass::popover_layer(tip_palette.popover(tint), px(9.)))
+                            .child(crate::glass::grain_layer(px(9.)))
+                            .child(
+                                div()
+                                    .relative()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .text_size(crate::theme::text_px(12.))
+                                    .child(node_label(message.clone())),
+                            ),
+                    );
                 }
                 topo_card = topo_card.child(
                     div()

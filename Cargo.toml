@@ -1,12 +1,15 @@
 [workspace]
-members = ["crates/core", "apps/windows", "crates/service-host", "crates/gpui-pre"]
+members = ["crates/core", "apps/windows", "crates/service-host", "crates/gpui-pre", "crates/gpui-pre-macros"]
 resolver = "2"
 
 [workspace.dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.17", default-features = false }
+gpui = { package = "gpui-fast", version = "=0.1.22", default-features = false }
 
 [patch.crates-io]
 gpui-pre = { path = "crates/gpui-pre" }
+gpui-pre-macros = { path = "crates/gpui-pre-macros" }
+gpui-fast = { path = "crates/vendor/gpui-fast" }
+gpui-fast-d3d11 = { path = "crates/vendor/gpui-fast-d3d11" }
 
 [profile.release]
 strip = true

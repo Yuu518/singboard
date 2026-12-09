@@ -969,7 +969,7 @@ impl Workspace {
             _ => return None,
         };
         let width = if matches!(dialog, ConfigDialog::ConfirmDelete { .. }) { 420. } else { 480. };
-        let p = crate::theme::Palette::get(cx);
+        let p = crate::theme::Palette::modal(cx);
         let tint = self.glass_tint;
         let scrim = dialog::scrim_color(p.0);
         let dialog_card = |w: f32| {
@@ -978,12 +978,11 @@ impl Workspace {
                 .max_w_full()
                 .rounded(px(22.))
                 .overflow_hidden()
-                .bg(p.popover(tint))
                 .relative()
                 .border_1()
                 .border_color(p.rim())
                 .shadow(crate::glass::modal_shadows(p.0))
-                .child(crate::glass::card_layer(p.popover(tint), px(21.), 0.70))
+                .child(crate::glass::floating_layer(p.popover(tint), px(21.), 0.54))
                 .child(crate::glass::grain_layer(px(21.)))
                 .p_5()
                 .flex()
@@ -1038,18 +1037,29 @@ impl Workspace {
                                     .child(
                                         div()
                                             .id("cfg-dlg-browse")
+                                            .relative()
+                                            .overflow_hidden()
                                             .cursor_pointer()
                                             .h(crate::theme::text_px(32.))
-                                            .px_3()
                                             .rounded_full()
                                             .bg(p.fill())
-                                            .hover(|s| s.bg(p.fill_strong()))
-                                            .flex()
-                                            .items_center()
-                                            .text_sm()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.accent())
-                                            .child("浏览")
+                                            .border_1()
+                                            .border_color(p.control_rim())
+                                            .child(crate::glass::control_layer(p, px(999.), true))
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .h_full()
+                                                    .px_3()
+                                                    .rounded_full()
+                                                    .hover(|s| s.bg(p.fill_strong()))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.ink())
+                                                    .child("浏览"),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.browse_dialog_file(window, cx);
                                             })),
@@ -1259,18 +1269,29 @@ impl Workspace {
                                         el.child(
                                             div()
                                                 .id("cfg-dlg-browse-edit")
+                                                .relative()
+                                                .overflow_hidden()
                                                 .cursor_pointer()
                                                 .h(crate::theme::text_px(32.))
-                                                .px_3()
                                                 .rounded_full()
                                                 .bg(p.fill())
-                                                .hover(|s| s.bg(p.fill_strong()))
-                                                .flex()
-                                                .items_center()
-                                                .text_sm()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.accent())
-                                                .child("浏览")
+                                                .border_1()
+                                                .border_color(p.control_rim())
+                                                .child(crate::glass::control_layer(p, px(999.), true))
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .h_full()
+                                                        .px_3()
+                                                        .rounded_full()
+                                                        .hover(|s| s.bg(p.fill_strong()))
+                                                        .flex()
+                                                        .items_center()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.ink())
+                                                        .child("浏览"),
+                                                )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.browse_dialog_file(window, cx);
                                                 })),
@@ -1464,7 +1485,7 @@ impl Workspace {
                         .hover(|s| s.bg(palette.fill_strong()))
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent())
+                        .text_color(palette.ink())
                         .child(label),
                 )
         };
@@ -1541,21 +1562,30 @@ impl Workspace {
                 let p_select = profile.clone();
                 div()
                     .id(("cfg-select", idx))
+                    .relative()
+                    .overflow_hidden()
                     .flex_none()
                     .cursor_pointer()
                     .h(crate::theme::text_px(24.))
-                    .px_3()
                     .rounded_full()
                     .bg(palette.fill())
                     .border_1()
                     .border_color(palette.control_rim())
-                    .hover(|s| s.bg(palette.fill_strong()))
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent())
-                    .child(if is_busy { "校验中…" } else { "使用" })
+                    .child(crate::glass::control_layer(palette, px(999.), true))
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .px_3()
+                            .rounded_full()
+                            .hover(|s| s.bg(palette.fill_strong()))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.ink())
+                            .child(if is_busy { "校验中…" } else { "使用" }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_profile(p_select.clone(), cx);
                     }))
@@ -1852,7 +1882,7 @@ impl Workspace {
                                 .rounded(px(6.))
                                 .hover(|s| s.bg(palette.hover()))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent())
+                                .text_color(palette.ink())
                                 .child("立即重启核心")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pending_restart = None;

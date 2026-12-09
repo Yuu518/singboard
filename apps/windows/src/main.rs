@@ -33,6 +33,10 @@ use workspace::{Page, Workspace};
 struct Overview {
     title_opacity: f32,
     title_tick: std::time::Instant,
+    nav_pos: f32,
+    nav_vel: f32,
+    nav_tick: std::time::Instant,
+    nav_initialized: bool,
     modal_fade: f32,
     modal_tick: std::time::Instant,
     workspace: Entity<Workspace>,
@@ -40,6 +44,7 @@ struct Overview {
     brand: Arc<gpui::Image>,
     wallpaper: Wallpaper,
     background: Arc<RenderImage>,
+    prev_background: Option<Arc<RenderImage>>,
     material_busy: bool,
     visible: bool,
     stream: Option<Subscription>,
@@ -87,11 +92,41 @@ fn image_layer(image: Arc<RenderImage>, fit: ObjectFit) -> Img {
 
 impl Render for Overview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = theme::Palette::get(cx);
-        if self.wallpaper.set_dark(palette.0) {
+        let theme_progress = theme::Appearance::tick_theme_transition(cx.reduce_motion(), cx);
+        let dark = cx.global::<theme::Appearance>().dark;
+        if self.wallpaper.set_dark(dark) {
             let old = std::mem::replace(&mut self.background, self.wallpaper.background());
-            cx.drop_image(old, Some(window));
+            if theme_progress.is_some() && !cx.reduce_motion() {
+                if let Some(stale) = self.prev_background.replace(old) {
+                    cx.drop_image(stale, Some(window));
+                }
+            } else {
+                cx.drop_image(old, Some(window));
+            }
         }
+        if theme_progress.is_some() {
+            window.request_animation_frame();
+        } else if let Some(stale) = self.prev_background.take() {
+            cx.drop_image(stale, Some(window));
+        }
+        let tint = self.workspace.read(cx).glass_tint;
+        theme::Appearance::sync_adaptive_ink(
+            self.wallpaper.adaptive_ink(tint),
+            self.wallpaper.modal_ink(),
+            cx,
+        );
+        let palette = theme::Palette::get(cx);
+        if theme_progress.is_some() {
+            let ui_theme = gpui_component::Theme::global_mut(cx);
+            ui_theme.foreground = Hsla::from(palette.ink());
+            ui_theme.muted_foreground = Hsla::from(palette.muted());
+            ui_theme.caret = Hsla::from(palette.accent());
+        }
+        window.set_glyph_shadow(if self.wallpaper.custom && palette.uses_light_ink() {
+            Some(hsla(0., 0., 0., 0.56))
+        } else {
+            None
+        });
         self.update_card_backdrop(window, cx);
         let modal_open = !self.wizard.read(cx).visible && self.workspace.read(cx).has_modal();
         let modal_target = if modal_open { 1. } else { 0. };
@@ -146,7 +181,25 @@ impl Render for Overview {
             .font_family(theme::system_ui_font())
             .text_color(palette.ink())
             .bg(palette.page())
-            .child(image_layer(self.background.clone(), ObjectFit::Cover))
+            .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, _, cx| {
+                if !cx.reduce_motion() && glass::update_pointer(Some(event.position), cx) {
+                    cx.notify();
+                }
+            }))
+            .when_some(self.prev_background.clone(), |root, prev| {
+                root.child(image_layer(prev, ObjectFit::Cover))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .when(
+                        self.prev_background.is_some() && theme_progress.is_some(),
+                        |el| el.opacity(theme_progress.unwrap_or(1.)),
+                    )
+                    .child(image_layer(self.background.clone(), ObjectFit::Cover)),
+            )
             .when_some(blurred_bg, |root, image| {
                 root.child(
                     div()
@@ -352,7 +405,7 @@ fn run() -> Result<(), String> {
     let mut workspace = Workspace::new(&base, &secret, &prefs, initial_connect, !hidden)?;
     workspace.page = start;
     workspace.custom_wallpaper = wallpaper.custom;
-    workspace.glass_tint = prefs.glass_tint.unwrap_or(0.5);
+    workspace.glass_tint = prefs.glass_tint.unwrap_or(0.25);
     if !hidden {
         workspace.prewarm(start);
         wallpaper.prewarm_material(workspace.glass_tint, size(px(1100.), px(720.)));
@@ -390,99 +443,137 @@ fn run() -> Result<(), String> {
             let show_wizard = !hidden && !initial_connect;
             let wizard_prefs = prefs.clone();
             let bounds = window_state::restore(cx);
-            let mut overview_entity = None;
-            let mut pending = Some((wallpaper, stream));
             let max_window_attempts = if hidden { 10 } else { 1 };
-            let mut opened = None;
-            for attempt in 0..max_window_attempts {
-                if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                let result = cx.open_window(
-                    WindowOptions {
-                        show: !hidden,
-                        focus: !hidden,
-                        window_bounds: Some(bounds),
-                        window_min_size: Some(size(px(800.), px(500.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("singboard".into()),
-                            appears_transparent: true,
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    |window, cx| {
-                        let (wallpaper, stream) = pending.take().expect("主窗口初始化状态");
-                        window.on_window_should_close(cx, |window, cx| {
-                            close_window(window, cx);
-                            false
-                        });
-                        let custom = wallpaper.custom;
-                        theme::Appearance::apply(window, custom, cx);
-                        let wizard = cx.new(|cx| {
-                            setup_wizard::SetupWizard::new(
-                                &wizard_prefs,
-                                workspace.clone(),
-                                show_wizard,
-                                window,
-                                cx,
-                            )
-                        });
-                        let view = cx.new(|cx| {
-                            cx.observe_window_appearance(window, |view: &mut Overview, window, cx| {
-                                theme::Appearance::apply(window, view.wallpaper.custom, cx);
-                            })
-                            .detach();
-                            cx.observe_window_activation(window, |view: &mut Overview, window, cx| {
-                                if window.is_window_active() {
-                                    theme::Appearance::sync_text_scale(window, view.wallpaper.custom, cx);
-                                }
-                            })
-                            .detach();
-                            cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-                            cx.observe(&wizard, |_, _, cx| cx.notify()).detach();
-                            Overview {
-                                title_opacity: 0.,
-                                title_tick: std::time::Instant::now(),
-                                modal_fade: 0.,
-                                modal_tick: std::time::Instant::now(),
-                                workspace: workspace.clone(),
-                                wizard,
-                                brand: Arc::new(gpui::Image::from_bytes(
-                                    ImageFormat::Png,
-                                    include_bytes!("../../android/assets/favicon.png").to_vec(),
-                                )),
-                                background: wallpaper.background(),
-                                material_busy: false,
-                                visible: !hidden,
-                                wallpaper,
-                                stream,
-                            }
-                        });
-                        overview_entity = Some(view.clone());
-                        cx.new(|cx| gpui_component::Root::new(view, window, cx))
-                    },
-                );
-                match result {
-                    Ok(handle) => {
-                        opened = Some(handle);
-                        break;
+            let pending = Arc::new(std::sync::Mutex::new(Some((wallpaper, stream))));
+            let overview_slot: Arc<std::sync::Mutex<Option<Entity<Overview>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            cx.spawn(async move |cx| {
+                let mut opened = None;
+                for attempt in 0..max_window_attempts {
+                    if attempt > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(500))
+                            .await;
                     }
-                    Err(error) => {
-                        if pending.is_none() || attempt + 1 == max_window_attempts {
-                            log_startup_error(&format!("创建 GPUI 窗口失败：{error}"));
-                            cx.quit();
-                            return;
+                    let pending_cb = pending.clone();
+                    let overview_cb = overview_slot.clone();
+                    let workspace_cb = workspace.clone();
+                    let wizard_prefs_cb = wizard_prefs.clone();
+                    let task = cx.update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                show: !hidden,
+                                focus: !hidden,
+                                inactive_frame_interval: None,
+                                window_bounds: Some(bounds),
+                                window_min_size: Some(size(px(800.), px(500.))),
+                                titlebar: Some(TitlebarOptions {
+                                    title: Some("singboard".into()),
+                                    appears_transparent: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            move |window, cx| {
+                                let (wallpaper, stream) = pending_cb
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .expect("主窗口初始化状态");
+                                window.on_window_should_close(cx, |window, cx| {
+                                    close_window(window, cx);
+                                    false
+                                });
+                                let custom = wallpaper.custom;
+                                theme::Appearance::apply(window, custom, cx);
+                                let wizard = cx.new(|cx| {
+                                    setup_wizard::SetupWizard::new(
+                                        &wizard_prefs_cb,
+                                        workspace_cb.clone(),
+                                        show_wizard,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                let view = cx.new(|cx| {
+                                    cx.observe_window_appearance(
+                                        window,
+                                        |view: &mut Overview, window, cx| {
+                                            theme::Appearance::apply(
+                                                window,
+                                                view.wallpaper.custom,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .detach();
+                                    cx.observe_window_activation(
+                                        window,
+                                        |view: &mut Overview, window, cx| {
+                                            if window.is_window_active() {
+                                                theme::Appearance::sync_text_scale(
+                                                    window,
+                                                    view.wallpaper.custom,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .detach();
+                                    cx.observe(&workspace_cb, |_, _, cx| cx.notify()).detach();
+                                    cx.observe(&wizard, |_, _, cx| cx.notify()).detach();
+                                    Overview {
+                                        title_opacity: 0.,
+                                        title_tick: std::time::Instant::now(),
+                                        nav_pos: 0.,
+                                        nav_vel: 0.,
+                                        nav_tick: std::time::Instant::now(),
+                                        nav_initialized: false,
+                                        modal_fade: 0.,
+                                        modal_tick: std::time::Instant::now(),
+                                        workspace: workspace_cb.clone(),
+                                        wizard,
+                                        brand: Arc::new(gpui::Image::from_bytes(
+                                            ImageFormat::Png,
+                                            include_bytes!("../../android/assets/favicon.png")
+                                                .to_vec(),
+                                        )),
+                                        background: wallpaper.background(),
+                                        prev_background: None,
+                                        material_busy: false,
+                                        visible: !hidden,
+                                        wallpaper,
+                                        stream,
+                                    }
+                                });
+                                *overview_cb.lock().unwrap() = Some(view.clone());
+                                cx.new(|cx| gpui_component::Root::new(view, window, cx))
+                            },
+                        )
+                    });
+                    match task.await {
+                        Ok(handle) => {
+                            opened = Some(handle);
+                            break;
+                        }
+                        Err(error) => {
+                            let consumed = pending.lock().unwrap().is_none();
+                            if consumed || attempt + 1 == max_window_attempts {
+                                log_startup_error(&format!("创建 GPUI 窗口失败：{error}"));
+                                cx.update(|cx| cx.quit());
+                                return;
+                            }
                         }
                     }
                 }
-            }
-            let Some(handle) = opened else {
-                cx.quit();
-                return;
-            };
-            let overview = overview_entity.expect("主视图已创建");
-            cx.spawn(async move |cx| {
+                let Some(handle) = opened else {
+                    cx.update(|cx| cx.quit());
+                    return;
+                };
+                let Some(overview) = overview_slot.lock().unwrap().take() else {
+                    cx.update(|cx| cx.quit());
+                    return;
+                };
                 let mut tray_retry = std::time::Instant::now();
                 let mut tray_attempts = 0u32;
                 let mut revision = settings::Settings::revision();
@@ -589,7 +680,7 @@ fn run() -> Result<(), String> {
                                         state.font_scale = appearance.font_scale;
                                         theme::Appearance::apply(window, panel.wallpaper.custom, cx);
                                     }
-                                    let tint_val = prefs.glass_tint.unwrap_or(0.5);
+                                    let tint_val = prefs.glass_tint.unwrap_or(0.25);
                                     panel.workspace.update(cx, |state, cx| {
                                         state.glass_tint = tint_val;
                                         cx.notify();
@@ -612,7 +703,10 @@ fn run() -> Result<(), String> {
                                             &mut panel.background,
                                             next_wp.background(),
                                         );
-                                        cx.drop_image(old_bg, Some(window));
+                                        cx.drop_image(old_bg, Some(&mut *window));
+                                        if let Some(stale) = panel.prev_background.take() {
+                                            cx.drop_image(stale, Some(&mut *window));
+                                        }
                                         panel.wallpaper = next_wp;
                                         panel.workspace.update(cx, |state, cx| {
                                             state.custom_wallpaper = custom;

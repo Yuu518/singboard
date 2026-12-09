@@ -1,0 +1,16 @@
+[package]
+name = "gpui-pre-macros"
+version = "0.3.16"
+edition = "2024"
+publish = false
+
+[lib]
+name = "gpui_macros"
+path = "lib.rs"
+
+[dependencies]
+upstream = { package = "gpui-fast-macros", version = "=0.1.22" }
+
+[features]
+default = []
+inspector = []

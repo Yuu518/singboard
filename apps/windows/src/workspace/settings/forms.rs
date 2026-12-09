@@ -1251,8 +1251,11 @@ impl Workspace {
                                         .px_2p5()
                                         .py_1()
                                         .rounded_full()
-                                        .bg(p.primary_soft())
-                                        .text_color(p.accent())
+                                        .bg(p.fill())
+                                        .border_1()
+                                        .border_color(p.control_rim())
+                                        .hover(|s| s.bg(p.fill_strong()))
+                                        .text_color(p.ink())
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child("自动发现本地配置")
@@ -1368,8 +1371,11 @@ impl Workspace {
                                                     .px_2p5()
                                                     .py(px(2.))
                                                     .rounded_full()
-                                                    .bg(p.primary_soft())
-                                                    .text_color(p.accent())
+                                                    .bg(p.fill())
+                                                    .border_1()
+                                                    .border_color(p.control_rim())
+                                                    .hover(|s| s.bg(p.fill_strong()))
+                                                    .text_color(p.ink())
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child("从文件导入")
@@ -2326,7 +2332,7 @@ impl Workspace {
     }
 
     pub(crate) fn render_settings_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let p = Palette::get(cx);
+        let p = Palette::modal(cx);
         let (dialog, leaving) = match (&self.settings_layout.dialog, &self.leaving_dialog) {
             (Some(dialog), _) => (dialog, false),
             (None, Some((_, dialog::LeavingDialog::Settings(dialog)))) => (dialog, true),

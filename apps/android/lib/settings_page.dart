@@ -334,39 +334,41 @@ class _SettingsPageState extends State<SettingsPage>
     final disabled = onTap == null;
     final fg = disabled
         ? c.muted.withValues(alpha: 0.55)
-        : (danger ? c.error : c.primary);
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        decoration: BoxDecoration(
-          color: ghost ? Colors.transparent : c.fill,
-          borderRadius: BorderRadius.circular(10),
-          border: ghost ? null : Border.all(color: c.hairline, width: 0.5),
-        ),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Opacity(
-              opacity: loading ? 0 : 1,
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: fg,
-                ),
+        : (danger ? c.dangerInk : c.ink);
+    final body = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Opacity(
+            opacity: loading ? 0 : 1,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                color: fg,
               ),
             ),
-            if (loading)
-              SizedBox(
-                width: 15,
-                height: 15,
-                child: CircularProgressIndicator(strokeWidth: 2, color: fg),
-              ),
-          ],
-        ),
+          ),
+          if (loading)
+            SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(strokeWidth: 2, color: fg),
+            ),
+        ],
       ),
+    );
+    return GestureDetector(
+      onTap: onTap,
+      child: ghost
+          ? body
+          : GlassControl(
+              radius: 999,
+              tint: danger ? c.dangerSoft : null,
+              child: body,
+            ),
     );
   }
 
@@ -491,7 +493,6 @@ class _SettingsPageState extends State<SettingsPage>
     ).animate(curved);
     _fontPreviewEntry = OverlayEntry(
       builder: (ctx) {
-        final c = SingboardColors.of(ctx);
         final mq = MediaQuery.of(ctx);
         final ratio = _fontScale / widget.fontScale.clamp(0.9, 1.4);
         final previewScaler = TextScaler.linear(
@@ -507,132 +508,134 @@ class _SettingsPageState extends State<SettingsPage>
             followerAnchor: Alignment.bottomCenter,
             offset: const Offset(0, -14),
             child: IgnorePointer(
-              child: FadeTransition(
-                opacity: curved,
-                child: SlideTransition(
-                  position: slide,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: c.surface,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: c.hairline),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: c.dark ? 0.42 : 0.16),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8),
-                          ),
-                        ],
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                '字号预览',
-                                textScaler: TextScaler.noScaling,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: c.muted,
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.primarySoft,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  _fontScaleLabel(_fontScale),
+              child: AnimatedBuilder(
+                animation: curved,
+                builder: (_, child) {
+                  final opacity = curved.value.clamp(0.0, 1.0);
+                  if (opacity <= 0.001) {
+                    return const SizedBox.shrink();
+                  }
+                  return Opacity(
+                    opacity: opacity,
+                    child: SlideTransition(position: slide, child: child),
+                  );
+                },
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: GlassCard(
+                    popover: true,
+                    radius: 16,
+                    padding: const EdgeInsets.all(14),
+                    child: Builder(
+                      builder: (popoverCtx) {
+                        final c = SingboardColors.of(popoverCtx);
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  '字号预览',
                                   textScaler: TextScaler.noScaling,
                                   style: TextStyle(
                                     fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.selectionInk,
+                                    fontWeight: FontWeight.w500,
+                                    color: c.muted,
                                   ),
                                 ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          MediaQuery(
-                            data: mq.copyWith(textScaler: previewScaler),
-                            child: Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: c.fill,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Container(
-                                            width: 7,
-                                            height: 7,
-                                            decoration: BoxDecoration(
-                                              color: c.success,
-                                              shape: BoxShape.circle,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Text(
-                                            '香港节点 01',
-                                            style: TextStyle(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600,
-                                              color: c.ink,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      Text(
-                                        '42ms',
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: c.muted,
-                                        ),
-                                      ),
-                                    ],
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
                                   ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    '概览 · 代理 · 连接 · 规则 · 设置',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: c.ink,
-                                    ),
+                                  decoration: BoxDecoration(
+                                    color: c.primarySoft,
+                                    borderRadius: BorderRadius.circular(999),
                                   ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    '松开滑块后应用到整个界面',
+                                  child: Text(
+                                    _fontScaleLabel(_fontScale),
+                                    textScaler: TextScaler.noScaling,
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: c.muted,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.selectionInk,
                                     ),
                                   ),
-                                ],
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            MediaQuery(
+                              data: mq.copyWith(textScaler: previewScaler),
+                              child: Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: c.fill,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                              width: 7,
+                                              height: 7,
+                                              decoration: BoxDecoration(
+                                                color: c.success,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              '香港节点 01',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w600,
+                                                color: c.ink,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        Text(
+                                          '42ms',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: c.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '概览 · 代理 · 连接 · 规则 · 设置',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: c.ink,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '松开滑块后应用到整个界面',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: c.muted,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ),
@@ -1436,15 +1439,16 @@ class _SettingsPageState extends State<SettingsPage>
                           vertical: 5,
                         ),
                         decoration: BoxDecoration(
-                          color: c.primarySoft,
+                          color: c.fill,
                           borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: c.hairline, width: 0.6),
                         ),
                         child: Text(
                           '自动发现',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
-                            color: c.selectionInk,
+                            color: c.ink,
                           ),
                         ),
                       ),
@@ -1532,15 +1536,16 @@ class _SettingsPageState extends State<SettingsPage>
                           vertical: 3,
                         ),
                         decoration: BoxDecoration(
-                          color: c.primarySoft,
+                          color: c.fill,
                           borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: c.hairline, width: 0.6),
                         ),
                         child: Text(
                           '从文件导入',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w500,
-                            color: c.selectionInk,
+                            color: c.ink,
                           ),
                         ),
                       ),
@@ -2996,46 +3001,32 @@ class _SelectMenuRoute extends PopupRoute<String> {
     Animation<double> animation,
     Animation<double> secondaryAnimation,
   ) {
-    final c = SingboardColors.of(context);
     final layout = _layout(context);
     final baseStyle = Theme.of(context).textTheme.bodyMedium ?? const TextStyle();
     return RepaintBoundary(
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: layout.maxHeight),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: c.surface.withValues(alpha: c.dark ? 0.94 : 0.97),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: c.hairline, width: 0.6),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withValues(alpha: c.dark ? 0.38 : 0.12),
-                blurRadius: 22,
-                offset: const Offset(0, 8),
-              ),
-              BoxShadow(
-                color: Colors.black.withValues(alpha: c.dark ? 0.20 : 0.05),
-                blurRadius: 4,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(13.5),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(5),
-              child: Material(
-                type: MaterialType.transparency,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final entry in options.entries)
-                      _buildOption(context, c, baseStyle, entry),
-                  ],
+        child: GlassCard(
+          popover: true,
+          radius: 14,
+          padding: const EdgeInsets.all(5),
+          child: Builder(
+            builder: (popoverCtx) {
+              final c = SingboardColors.of(popoverCtx);
+              return SingleChildScrollView(
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final entry in options.entries)
+                        _buildOption(popoverCtx, c, baseStyle, entry),
+                    ],
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ),
       ),
@@ -3059,6 +3050,12 @@ class _SelectMenuRoute extends PopupRoute<String> {
       child: InkWell(
         onTap: () => Navigator.of(context).pop(entry.key),
         borderRadius: BorderRadius.circular(9),
+        hoverColor: c.dark
+            ? Colors.white.withValues(alpha: 0.14)
+            : Colors.black.withValues(alpha: 0.09),
+        highlightColor: c.dark
+            ? Colors.white.withValues(alpha: 0.18)
+            : Colors.black.withValues(alpha: 0.12),
         child: SizedBox(
           height: 36,
           child: Padding(
@@ -3119,6 +3116,9 @@ class _SelectMenuRoute extends PopupRoute<String> {
               final opacity = closing
                   ? Curves.easeOut.transform(t)
                   : Curves.easeOut.transform((t / 0.6).clamp(0.0, 1.0).toDouble());
+              if (opacity <= 0.001) {
+                return const SizedBox.shrink();
+              }
               final scale = 0.94 + 0.06 * curved;
               final dy = shift * (1.0 - curved);
               return Opacity(

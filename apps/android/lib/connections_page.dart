@@ -945,7 +945,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
             controller: _scrollCtrl,
             padding: EdgeInsets.fromLTRB(
               panelGutter(context) + MediaQuery.viewPaddingOf(context).left,
-              6,
+              GlassSubpageHeader.totalHeight(context) + 6,
               panelGutter(context) + MediaQuery.viewPaddingOf(context).right,
               120 + MediaQuery.paddingOf(context).bottom,
             ),

@@ -19,7 +19,7 @@ import 'tools_page.dart';
 
 final _theme = ValueNotifier(ThemeMode.system);
 final _fontScale = ValueNotifier<double>(1.0);
-final _glassTint = ValueNotifier<double>(0.5);
+final _glassTint = ValueNotifier<double>(0.25);
 final _wallpaper = ValueNotifier<String?>(null);
 final _wallpaperRev = ValueNotifier<int>(0);
 const _platformChannel = MethodChannel('singboard/config');
@@ -147,6 +147,8 @@ class Panel extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       scrollBehavior: const _GlassScrollBehavior(),
       themeMode: _theme.value,
+      themeAnimationDuration: const Duration(milliseconds: 320),
+      themeAnimationCurve: Curves.easeInOutCubic,
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
@@ -154,6 +156,11 @@ class Panel extends StatelessWidget {
           brightness: Brightness.light,
         ),
         scaffoldBackgroundColor: Colors.transparent,
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            textStyle: const TextStyle(shadows: []),
+          ),
+        ),
         pageTransitionsTheme: const PageTransitionsTheme(
           builders: {
             TargetPlatform.android: GlassPageTransitionsBuilder(),
@@ -171,6 +178,11 @@ class Panel extends StatelessWidget {
           brightness: Brightness.dark,
         ),
         scaffoldBackgroundColor: Colors.transparent,
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            textStyle: const TextStyle(shadows: []),
+          ),
+        ),
         pageTransitionsTheme: const PageTransitionsTheme(
           builders: {
             TargetPlatform.android: GlassPageTransitionsBuilder(),
@@ -1056,7 +1068,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         _ => ThemeMode.system,
       };
       final tint = prefs['glassTint'];
-      _glassTint.value = tint is num ? tint.toDouble().clamp(0.0, 1.0) : 0.5;
+      _glassTint.value = tint is num ? tint.toDouble().clamp(0.0, 1.0) : 0.25;
       final fontScale = prefs['fontScale'];
       _fontScale.value =
           fontScale is num ? fontScale.toDouble().clamp(0.9, 1.4) : 1.0;
@@ -2451,7 +2463,12 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         ),
     ];
     return ListView(
-      padding: EdgeInsets.fromLTRB(inset.left, 8, inset.right, 96 + MediaQuery.viewPaddingOf(context).bottom),
+      padding: EdgeInsets.fromLTRB(
+        inset.left,
+        GlassSubpageHeader.totalHeight(context) + 8,
+        inset.right,
+        96 + MediaQuery.viewPaddingOf(context).bottom,
+      ),
       children: [
         GlassCard(
           radius: 22,
@@ -3267,7 +3284,12 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     return Column(
       children: [
         Padding(
-          padding: EdgeInsets.fromLTRB(inset.left, 6, inset.right, 10),
+          padding: EdgeInsets.fromLTRB(
+            inset.left,
+            GlassSubpageHeader.totalHeight(context) + 6,
+            inset.right,
+            10,
+          ),
           child: wide
               ? Row(
                   children: [
@@ -4110,42 +4132,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                     Scaffold(
                       backgroundColor: Colors.transparent,
                       extendBody: true,
-                      body: Column(
+                      body: Stack(
                         children: [
-                          AnimatedBuilder(
-                            animation: Listenable.merge([
-                              _pager,
-                              _headerScroll,
-                              _proxyTabMeta,
-                              _ruleTabMeta,
-                              _connTabCounts,
-                            ]),
-                            builder: (ctx, __) {
-                              final pos = _pager.positions.length == 1 && _pager.position.haveDimensions
-                                  ? (_pager.page ?? tab.toDouble())
-                                  : tab.toDouble();
-                              final lo = pos.floor().clamp(0, _scrollProgress.length - 1);
-                              final hi = pos.ceil().clamp(0, _scrollProgress.length - 1);
-                              final frac = (pos - lo).clamp(0.0, 1.0);
-                              final headerProgress =
-                                  _scrollProgress[lo] + (_scrollProgress[hi] - _scrollProgress[lo]) * frac;
-                              final activeIdx = pos.round().clamp(0, _titles.length - 1);
-                              return GlassAppHeader(
-                                title: 'singboard',
-                                leading: _buildHeaderLeading(ctx, activeIdx),
-                                scrollProgress: headerProgress,
-                                showStatusPill: true,
-                                statusPillOpacity: pos.clamp(0.0, 1.0),
-                                compactStatusPill: activeIdx == 1 || activeIdx == 2 || activeIdx == 4,
-                                connected: st.connected,
-                                busy: st.busy,
-                                statusText: st.statusText,
-                                onStatusTap: st.onStatusTap,
-                                onSettingsTap: _openSettings,
-                              );
-                            },
-                          ),
-                          Expanded(
+                          Positioned.fill(
                             child: AnimatedBuilder(
                               animation: _pageFade,
                               builder: (_, child) {
@@ -4216,6 +4205,44 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                                   itemBuilder: (_, i) => _page(i),
                                 ),
                               ),
+                            ),
+                          ),
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            child: AnimatedBuilder(
+                              animation: Listenable.merge([
+                                _pager,
+                                _headerScroll,
+                                _proxyTabMeta,
+                                _ruleTabMeta,
+                                _connTabCounts,
+                              ]),
+                              builder: (ctx, __) {
+                                final pos = _pager.positions.length == 1 && _pager.position.haveDimensions
+                                    ? (_pager.page ?? tab.toDouble())
+                                    : tab.toDouble();
+                                final lo = pos.floor().clamp(0, _scrollProgress.length - 1);
+                                final hi = pos.ceil().clamp(0, _scrollProgress.length - 1);
+                                final frac = (pos - lo).clamp(0.0, 1.0);
+                                final headerProgress =
+                                    _scrollProgress[lo] + (_scrollProgress[hi] - _scrollProgress[lo]) * frac;
+                                final activeIdx = pos.round().clamp(0, _titles.length - 1);
+                                return GlassAppHeader(
+                                  title: 'singboard',
+                                  leading: _buildHeaderLeading(ctx, activeIdx),
+                                  scrollProgress: headerProgress,
+                                  showStatusPill: true,
+                                  statusPillOpacity: pos.clamp(0.0, 1.0),
+                                  compactStatusPill: activeIdx == 1 || activeIdx == 2 || activeIdx == 4,
+                                  connected: st.connected,
+                                  busy: st.busy,
+                                  statusText: st.statusText,
+                                  onStatusTap: st.onStatusTap,
+                                  onSettingsTap: _openSettings,
+                                );
+                              },
                             ),
                           ),
                         ],
@@ -4409,25 +4436,28 @@ class _FlowChartState extends State<_FlowChart>
                         math.max(0.0, size.height - 65),
                       ),
                       child: IgnorePointer(
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: widget.colors.surface,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Container(
-                            constraints: const BoxConstraints(maxWidth: 184),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 184),
+                          child: GlassCard(
+                            popover: true,
+                            radius: 10,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 12,
                               vertical: 8,
                             ),
-                            child: Text(
-                              painter.message,
-                              maxLines: 3,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: widget.colors.ink,
-                              ),
+                            child: Builder(
+                              builder: (popoverCtx) {
+                                final tipColors = SingboardColors.of(popoverCtx);
+                                return Text(
+                                  painter.message,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: tipColors.ink,
+                                  ),
+                                );
+                              },
                             ),
                           ),
                         ),

@@ -254,13 +254,13 @@ impl Render for SetupWizard {
             self.initial_focus = false;
             window.focus(&self.working_dir.focus_handle(cx), cx);
         }
-        let p = Palette::get(cx);
+        let p = Palette::modal(cx);
         let scrim = if p.0 {
             rgba(0x0000007a)
         } else {
             rgba(0x00000044)
         };
-        let card_bg = p.card(true);
+        let tint = crate::glass::current_tint(cx);
 
         div()
             .id("setup-wizard-scrim").occlude()
@@ -277,13 +277,14 @@ impl Render for SetupWizard {
                 div()
                     .id("setup-wizard-card").overflow_y_scroll().max_h_full().w(px(576.))
                     .max_w_full()
-                    .rounded(px(18.))
-                    .bg(card_bg)
+                    .rounded(px(22.))
                     .relative()
-                    .child(crate::glass::grain_layer(px(17.)))
+                    .text_color(p.ink())
+                    .child(crate::glass::popover_layer(p.popover(tint), px(21.)))
+                    .child(crate::glass::grain_layer(px(21.)))
                     .border_1()
                     .border_color(p.rim())
-                    .shadow_xl()
+                    .shadow(crate::glass::modal_shadows(p.0))
                     .p_5()
                     .flex()
                     .flex_col()
@@ -492,10 +493,13 @@ impl Render for SetupWizard {
                                                         .px_2p5()
                                                         .py(px(2.))
                                                         .rounded_full()
-                                                        .bg(p.primary_soft())
+                                                        .bg(p.fill())
+                                                        .border_1()
+                                                        .border_color(p.control_rim())
+                                                        .hover(|s| s.bg(p.fill_strong()))
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(p.accent())
+                                                        .text_color(p.ink())
                                                         .child("从文件导入")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.import_ca_pem(window, cx);

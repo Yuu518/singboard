@@ -1,7 +1,30 @@
 part of 'glass_ui.dart';
 
-CurvedAnimation _feedbackCurve(Animation<double> source, Curve curve) =>
-    CurvedAnimation(parent: source, curve: curve, reverseCurve: curve.flipped);
+class _LiquidSpringCurve extends Curve {
+  const _LiquidSpringCurve({this.damping = 0.78, this.frequency = 11.5});
+  final double damping;
+  final double frequency;
+
+  @override
+  double transformInternal(double t) {
+    final decay = math.exp(-damping * frequency * t);
+    final omega = frequency * math.sqrt(math.max(0.01, 1.0 - damping * damping));
+    final value = 1.0 - decay * (math.cos(omega * t) + (damping * frequency / omega) * math.sin(omega * t));
+    final endDecay = math.exp(-damping * frequency);
+    final endValue = 1.0 - endDecay * (math.cos(omega) + (damping * frequency / omega) * math.sin(omega));
+    return endValue.abs() > 1e-4 ? value / endValue : value;
+  }
+}
+
+CurvedAnimation _feedbackCurve(
+  Animation<double> source,
+  Curve curve, {
+  Curve? reverseCurve,
+}) => CurvedAnimation(
+  parent: source,
+  curve: curve,
+  reverseCurve: reverseCurve ?? curve.flipped,
+);
 
 class GlassDialogButtons extends StatelessWidget {
   const GlassDialogButtons({super.key, required this.child});
@@ -95,6 +118,38 @@ class GlassConfirmDialog extends StatelessWidget {
   }
 }
 
+Widget _popoverGlassScope(BuildContext context, Widget child) {
+  final scope = GlassScope.of(context);
+  return GlassScope(
+    tint: scope.tint,
+    darkMix: scope.darkMix,
+    wallpaperPath: scope.wallpaperPath,
+    wallpaperRevision: scope.wallpaperRevision,
+    contrastingBackdrop: scope.contrastingBackdrop,
+    busyBackdrop: scope.busyBackdrop,
+    adaptiveInkLight: scope.adaptiveInkLight,
+    adaptiveInkColor: scope.adaptiveInkColor,
+    lightAdaptiveInkLight: scope.lightAdaptiveInkLight,
+    darkAdaptiveInkLight: scope.darkAdaptiveInkLight,
+    lightAdaptiveInkColor: scope.lightAdaptiveInkColor,
+    darkAdaptiveInkColor: scope.darkAdaptiveInkColor,
+    modalInkColor: scope.modalInkColor,
+    lightModalInkColor: scope.lightModalInkColor,
+    darkModalInkColor: scope.darkModalInkColor,
+    backdropToneLight: scope.backdropToneLight,
+    headerToneLight: scope.headerToneLight,
+    navBackdropRgb: scope.navBackdropRgb,
+    sourceWallpaper: scope.sourceWallpaper,
+    blurredWallpaper: scope.blurredWallpaper,
+    prevBlurredWallpaper: scope.prevBlurredWallpaper,
+    inPopover: true,
+    child: DefaultTextStyle.merge(
+      style: const TextStyle(shadows: []),
+      child: child,
+    ),
+  );
+}
+
 Future<T?> showGlassDialog<T>({
   required BuildContext context,
   required WidgetBuilder builder,
@@ -111,19 +166,29 @@ Future<T?> showGlassDialog<T>({
     traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
     barrierColor: Colors.transparent,
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-    transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 220),
-    pageBuilder: (context, _, __) => SafeArea(
-      child: themes.wrap(GlassDialogButtons(child: Builder(builder: builder))),
+    transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 280),
+    pageBuilder: (dialogContext, _, __) => SafeArea(
+      child: themes.wrap(
+        _popoverGlassScope(
+          dialogContext,
+          GlassDialogButtons(child: Builder(builder: builder)),
+        ),
+      ),
     ),
     transitionBuilder: (_, animation, __, child) {
       final opacity = (fade ??= _feedbackCurve(
         animation,
-        const Interval(0, 180 / 220, curve: Curves.ease),
-      )).value;
+        const Interval(0, 170 / 280, curve: Curves.easeOut),
+        reverseCurve: Curves.easeIn,
+      )).value.clamp(0.0, 1.0);
       final scale = (zoom ??= _feedbackCurve(
         animation,
-        const Cubic(.32, .72, 0, 1),
+        const _LiquidSpringCurve(damping: 0.78, frequency: 11.5),
+        reverseCurve: Curves.easeInCubic,
       )).value;
+      if (opacity <= 0.001) {
+        return const SizedBox.shrink();
+      }
       return Stack(
         children: [
           Positioned.fill(
@@ -142,7 +207,7 @@ Future<T?> showGlassDialog<T>({
           Positioned.fill(
             child: Opacity(
               opacity: opacity,
-              child: Transform.scale(scale: .94 + .06 * scale, child: child),
+              child: Transform.scale(scale: .92 + .08 * scale, child: child),
             ),
           ),
         ],
@@ -259,26 +324,29 @@ Future<T?> showGlassSheet<T>({
     traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
     barrierColor: Colors.transparent,
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-    transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 240),
+    transitionDuration: Duration(milliseconds: reduceMotion ? 0 : 300),
     pageBuilder: (sheetContext, _, __) => themes.wrap(
-      Align(
-        alignment: Alignment.bottomCenter,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            10,
-            MediaQuery.paddingOf(sheetContext).top + 16,
-            10,
-            MediaQuery.viewInsetsOf(sheetContext).bottom +
-                MediaQuery.paddingOf(sheetContext).bottom +
-                10,
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: Material(
-              type: MaterialType.transparency,
-              child: _GlassSheetDragDismiss(
-                enabled: barrierDismissible,
-                child: Builder(builder: builder),
+      _popoverGlassScope(
+        sheetContext,
+        Align(
+          alignment: Alignment.bottomCenter,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              10,
+              MediaQuery.paddingOf(sheetContext).top + 16,
+              10,
+              MediaQuery.viewInsetsOf(sheetContext).bottom +
+                  MediaQuery.paddingOf(sheetContext).bottom +
+                  10,
+            ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Material(
+                type: MaterialType.transparency,
+                child: _GlassSheetDragDismiss(
+                  enabled: barrierDismissible,
+                  child: Builder(builder: builder),
+                ),
               ),
             ),
           ),
@@ -288,12 +356,17 @@ Future<T?> showGlassSheet<T>({
     transitionBuilder: (_, animation, __, child) {
       final opacity = (fade ??= _feedbackCurve(
         animation,
-        const Interval(0, 180 / 240, curve: Curves.easeOut),
-      )).value;
+        const Interval(0, 180 / 300, curve: Curves.easeOut),
+        reverseCurve: Curves.easeIn,
+      )).value.clamp(0.0, 1.0);
       final offset = (slide ??= _feedbackCurve(
         animation,
-        const Cubic(.32, .72, 0, 1),
+        const _LiquidSpringCurve(damping: 0.82, frequency: 10.5),
+        reverseCurve: Curves.easeInCubic,
       )).value;
+      if (opacity <= 0.001) {
+        return const SizedBox.shrink();
+      }
       return Stack(
         children: [
           Positioned.fill(
@@ -526,83 +599,90 @@ class _GlassToastState extends State<_GlassToast>
 
   @override
   Widget build(BuildContext context) {
-    final c = SingboardColors.of(context);
-    final color = widget.error ? c.dangerInk : c.primary;
-    final content = Material(
-      type: MaterialType.transparency,
-      child: Semantics(
-        liveRegion: true,
-        child: MouseRegion(
-          onEnter: (_) => time.stop(),
-          onExit: (_) {
-            if (!closing) time.forward();
-          },
-          child: GlassCard(
-            popover: true,
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      margin: const EdgeInsets.only(top: 2),
-                      width: 20,
-                      height: 20,
-                      decoration: BoxDecoration(
-                        color: color,
-                        shape: BoxShape.circle,
+    final content = _popoverGlassScope(
+      context,
+      Builder(
+        builder: (toastContext) {
+          final c = SingboardColors.of(toastContext);
+          final color = widget.error ? c.dangerInk : c.primary;
+          return Material(
+            type: MaterialType.transparency,
+            child: Semantics(
+              liveRegion: true,
+              child: MouseRegion(
+                onEnter: (_) => time.stop(),
+                onExit: (_) {
+                  if (!closing) time.forward();
+                },
+                child: GlassCard(
+                  popover: true,
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            margin: const EdgeInsets.only(top: 2),
+                            width: 20,
+                            height: 20,
+                            decoration: BoxDecoration(
+                              color: color,
+                              shape: BoxShape.circle,
+                            ),
+                            child: PanelIcon(
+                              widget.error ? 'toast-error' : 'toast-info',
+                              size: 12,
+                              color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              widget.message,
+                              style: TextStyle(
+                                fontSize: 14,
+                                height: 1.375,
+                                color: c.ink,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 20,
+                              height: 20,
+                            ),
+                            onPressed: dismiss,
+                            icon: Semantics(
+                              label: '关闭',
+                              child: PanelIcon('x-small', size: 10, color: c.muted),
+                            ),
+                          ),
+                        ],
                       ),
-                      child: PanelIcon(
-                        widget.error ? 'toast-error' : 'toast-info',
-                        size: 12,
-                        color: Colors.white,
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        widget.message,
-                        style: TextStyle(
-                          fontSize: 14,
-                          height: 1.375,
-                          color: c.ink,
+                      const SizedBox(height: 10),
+                      AnimatedBuilder(
+                        animation: time,
+                        builder: (_, __) => ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: LinearProgressIndicator(
+                            value: 1 - time.value,
+                            minHeight: 3,
+                            color: color,
+                            backgroundColor: c.fill,
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    IconButton(
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(
-                        width: 20,
-                        height: 20,
-                      ),
-                      onPressed: dismiss,
-                      icon: Semantics(
-                        label: '关闭',
-                        child: PanelIcon('x-small', size: 10, color: c.muted),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                AnimatedBuilder(
-                  animation: time,
-                  builder: (_, __) => ClipRRect(
-                    borderRadius: BorderRadius.circular(99),
-                    child: LinearProgressIndicator(
-                      value: 1 - time.value,
-                      minHeight: 3,
-                      color: color,
-                      backgroundColor: c.fill,
-                    ),
+                    ],
                   ),
                 ),
-              ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
     return AnimatedBuilder(

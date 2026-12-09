@@ -195,21 +195,40 @@ pub(super) fn speedtest_action_pill(
     compact: bool,
     p: Palette,
 ) -> Stateful<Div> {
+    let light_on_light = !p.0 && p.uses_light_ink();
     let is_busy = progress.is_some() || busy;
-    let busy_fg = rgb(p.choose(0x004ea8, 0x7cc0ff));
+    let busy_fg = if light_on_light {
+        rgb(0x9bd0ff)
+    } else {
+        rgb(p.choose(0x004ea8, 0x7cc0ff))
+    };
     let text_fg = if is_busy { busy_fg } else { p.ink() };
     let icon_fg = if is_busy {
         busy_fg
     } else {
-        rgb(p.choose(0x0055ba, 0x70b8ff))
+        p.ink().opacity(0.78)
     };
     let bg = if is_busy {
-        rgba(p.choose(0x007aff1f, 0x0a84ff29))
+        if light_on_light {
+            rgba(0x0a84ff3d)
+        } else {
+            rgba(p.choose(0x007aff1f, 0x0a84ff29))
+        }
+    } else if light_on_light {
+        rgba(0x0e121c38)
     } else {
         rgba(p.choose(0xffffff33, 0xffffff14))
     };
-    let hover_bg = rgba(p.choose(0xffffff57, 0xffffff26));
-    let progress_bg = rgba(p.choose(0x007aff40, 0x62afff57));
+    let hover_bg = if light_on_light {
+        rgba(0x141a284d)
+    } else {
+        rgba(p.choose(0xffffff57, 0xffffff26))
+    };
+    let progress_bg = if light_on_light {
+        rgba(0x62afff5c)
+    } else {
+        rgba(p.choose(0x007aff40, 0x62afff57))
+    };
     let shadow = BoxShadow {
         color: rgba(p.choose(0x0000001f, 0x00000061)).into(),
         offset: point(px(0.), px(2.)),
@@ -217,7 +236,7 @@ pub(super) fn speedtest_action_pill(
         spread_radius: px(-3.),
         inset: false,
     };
-    let icon_size = if compact { px(11.) } else { px(12.) };
+    let icon_size = if compact { px(11.5) } else { px(13.) };
     let label: SharedString = match progress {
         Some((done, total)) => format!("{done}/{total}").into(),
         None if busy => "测速中".into(),
@@ -245,7 +264,7 @@ pub(super) fn speedtest_action_pill(
         .flex_none()
         .h(crate::theme::text_px(if compact { 23. } else { 26. }))
         .pl(if compact { px(7.5) } else { px(9.) })
-        .pr(if compact { px(9.) } else { px(10.5) })
+        .pr(if compact { px(9.) } else { px(10.) })
         .rounded_full()
         .bg(bg)
         .shadow(vec![shadow])
@@ -600,24 +619,31 @@ pub(super) fn action_btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
+        .relative()
+        .overflow_hidden()
         .h(crate::theme::text_px(32.))
-        .flex()
-        .items_center()
-        .justify_center()
         .rounded_full()
         .bg(p.fill())
         .border_1()
         .border_color(p.control_rim())
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .when(disabled, |d| d.text_color(p.muted()).opacity(0.6))
-        .when(!disabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(p.fill_strong()))
-                .text_color(p.accent())
-        })
-        .child(label.into())
+        .when(disabled, |d| d.opacity(0.6))
+        .when(!disabled, |d| d.cursor_pointer())
+        .child(crate::glass::control_layer(p, px(999.), true))
+        .child(
+            div()
+                .relative()
+                .h_full()
+                .px_3()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if disabled { p.muted() } else { p.ink() })
+                .when(!disabled, |d| d.hover(|s| s.bg(p.fill_strong())))
+                .child(label.into()),
+        )
 }
 
 pub(super) fn danger_btn(
@@ -893,7 +919,7 @@ impl Workspace {
             panel.shown = true;
             window.focus(&panel.focus, cx);
         }
-        let p = Palette::get(cx);
+        let p = Palette::modal(cx);
         let downloading = panel.download.is_some();
         let ready = panel.package.is_some();
         let mut card = popover_card(p, self.glass_tint)
@@ -1344,29 +1370,42 @@ impl Workspace {
             .child(
                 div()
                     .id("set-svc-restart")
-                    .px_3()
+                    .relative()
+                    .overflow_hidden()
                     .h(crate::theme::text_px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .rounded_full()
                     .bg(palette.fill())
                     .border_1()
                     .border_color(palette.control_rim())
-                    .text_size(crate::theme::text_px(14.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(restart_disabled, |d| d.text_color(palette.muted()).opacity(0.6))
-                    .when(!restart_disabled, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(palette.fill_strong()))
-                            .text_color(palette.accent())
-                    })
-                    .child(btn_body(
-                        "spin-svc-restart",
-                        "重启",
-                        restart_loading,
-                        palette.muted(),
-                    ))
+                    .when(restart_disabled, |d| d.opacity(0.6))
+                    .when(!restart_disabled, |d| d.cursor_pointer())
+                    .child(crate::glass::control_layer(palette, px(999.), true))
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .px_3()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(crate::theme::text_px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if restart_disabled {
+                                palette.muted()
+                            } else {
+                                palette.ink()
+                            })
+                            .when(!restart_disabled, |d| {
+                                d.hover(|s| s.bg(palette.fill_strong()))
+                            })
+                            .child(btn_body(
+                                "spin-svc-restart",
+                                "重启",
+                                restart_loading,
+                                palette.muted(),
+                            )),
+                    )
                     .when(!restart_disabled, |b| {
                         b.on_click(cx.listener(|this, _, _, cx| this.tray_service("restart", cx)))
                     }),
@@ -1537,29 +1576,42 @@ impl Workspace {
                     .child(
                         div()
                             .id("install-service")
-                            .px_3()
+                            .relative()
+                            .overflow_hidden()
                             .h(crate::theme::text_px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
                             .rounded_full()
                             .bg(palette.fill())
                             .border_1()
                             .border_color(palette.control_rim())
-                            .text_size(crate::theme::text_px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(install_disabled, |d| d.text_color(palette.muted()).opacity(0.6))
-                            .when(!install_disabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(palette.fill_strong()))
-                                    .text_color(palette.accent())
-                            })
-                            .child(btn_body(
-                                "spin-svc-install",
-                                "安装服务",
-                                install_loading,
-                                palette.muted(),
-                            ))
+                            .when(install_disabled, |d| d.opacity(0.6))
+                            .when(!install_disabled, |d| d.cursor_pointer())
+                            .child(crate::glass::control_layer(palette, px(999.), true))
+                            .child(
+                                div()
+                                    .relative()
+                                    .h_full()
+                                    .px_3()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(crate::theme::text_px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if install_disabled {
+                                        palette.muted()
+                                    } else {
+                                        palette.ink()
+                                    })
+                                    .when(!install_disabled, |d| {
+                                        d.hover(|s| s.bg(palette.fill_strong()))
+                                    })
+                                    .child(btn_body(
+                                        "spin-svc-install",
+                                        "安装服务",
+                                        install_loading,
+                                        palette.muted(),
+                                    )),
+                            )
                             .when(!install_disabled, |b| {
                                 b.on_click(cx.listener(|this, _, _, cx| {
                                     this.install_windows_service(cx);
@@ -2479,6 +2531,8 @@ impl Workspace {
                 px(96.)
             };
             let bottom_offset = base_bottom - px(6. * (1. - eased));
+            let preview_palette = Palette::modal(cx);
+            let tint = self.glass_tint;
             Some(
                 div()
                     .absolute()
@@ -2491,96 +2545,107 @@ impl Workspace {
                     .justify_center()
                     .child(
                         div()
+                            .relative()
                             .w_full()
                             .max_w(px(420.))
                             .rounded(px(16.))
-                            .bg(palette.card(false))
+                            .overflow_hidden()
                             .border_1()
-                            .border_color(palette.rim())
-                            .shadow_xl()
-                            .p(px(14.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
+                            .border_color(preview_palette.rim())
+                            .shadow(crate::glass::modal_shadows(preview_palette.0))
+                            .text_color(preview_palette.ink())
+                            .child(crate::glass::popover_layer(
+                                preview_palette.popover(tint),
+                                px(15.),
+                            ))
+                            .child(crate::glass::grain_layer(px(15.)))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.muted())
-                                            .child("字号预览"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(8.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .bg(palette.primary_soft())
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(palette.accent())
-                                            .child(font_scale_label(draft)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .rounded(px(12.))
-                                    .bg(palette.fill())
-                                    .p(px(12.))
+                                    .relative()
+                                    .p(px(14.))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.))
+                                    .gap(px(10.))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap_2()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(
-                                                        div()
-                                                            .size(px(7.))
-                                                            .rounded_full()
-                                                            .bg(palette.success_dot()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(14. * target_scale))
-                                                            .line_height(px(20. * target_scale))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(palette.ink())
-                                                            .child("香港节点 01"),
-                                                    ),
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(preview_palette.muted())
+                                                    .child("字号预览"),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12. * target_scale))
-                                                    .line_height(px(18. * target_scale))
-                                                    .text_color(palette.muted())
-                                                    .child("42ms"),
+                                                    .px(px(8.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(preview_palette.primary_soft())
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(preview_palette.accent())
+                                                    .child(font_scale_label(draft)),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13. * target_scale))
-                                            .line_height(px(19. * target_scale))
-                                            .text_color(palette.ink())
-                                            .child("概览 · 代理 · 连接 · 规则 · 设置"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12. * target_scale))
-                                            .line_height(px(17. * target_scale))
-                                            .text_color(palette.muted())
-                                            .child("松开滑块后应用到整个界面"),
+                                            .rounded(px(12.))
+                                            .bg(preview_palette.fill())
+                                            .p(px(12.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(7.))
+                                                                    .rounded_full()
+                                                                    .bg(preview_palette.success_dot()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(14. * target_scale))
+                                                                    .line_height(px(20. * target_scale))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(preview_palette.ink())
+                                                                    .child("香港节点 01"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12. * target_scale))
+                                                            .line_height(px(18. * target_scale))
+                                                            .text_color(preview_palette.muted())
+                                                            .child("42ms"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13. * target_scale))
+                                                    .line_height(px(19. * target_scale))
+                                                    .text_color(preview_palette.ink())
+                                                    .child("概览 · 代理 · 连接 · 规则 · 设置"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12. * target_scale))
+                                                    .line_height(px(17. * target_scale))
+                                                    .text_color(preview_palette.muted())
+                                                    .child("松开滑块后应用到整个界面"),
+                                            ),
                                     ),
                             ),
                     ),

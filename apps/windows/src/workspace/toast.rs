@@ -77,7 +77,7 @@ impl Render for ToastHost {
                 .closing
                 .is_some_and(|t| reduce_motion || now.saturating_duration_since(t) >= EXIT)
         });
-        let p = crate::theme::Palette::get(cx);
+        let p = crate::theme::Palette::modal(cx);
         let mut host = div()
             .id("panel-notifications")
             .role(Role::Status)
@@ -106,6 +106,7 @@ impl Render for ToastHost {
             let scale = 0.96 + 0.04 * position;
             let accent = if entry.error { p.danger() } else { p.accent() };
             let remaining = entry.remaining(now).as_secs_f32() / LIFETIME.as_secs_f32();
+            let tint = crate::glass::current_tint(cx);
             host = host.child(
                 div()
                     .id(("panel-toast", id))
@@ -121,10 +122,10 @@ impl Render for ToastHost {
                     .overflow_hidden()
                     .border_1()
                     .border_color(p.rim())
-                    .bg(p.popover(1.))
-                    .shadow_lg()
+                    .shadow(crate::glass::modal_shadows(p.0))
                     .opacity(alpha)
-                    .child(crate::glass::card_layer(p.popover(1.), px(17. * scale), 0.78))
+                    .text_color(p.ink())
+                    .child(crate::glass::popover_layer(p.popover(tint), px(17. * scale)))
                     .child(crate::glass::grain_layer(px(17. * scale)))
                     .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
                         if let Some(item) = v.entries.iter_mut().find(|item| item.id == id) {

@@ -33,6 +33,7 @@ pub enum Page {
 }
 
 const OVERVIEW_SAMPLES: usize = 60;
+const RESUME_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub const PAGES: [(Page, &str); 8] = [
     (Page::Overview, "概览"),
@@ -173,6 +174,7 @@ pub struct Workspace {
     api: Clash,
     api_enabled: bool,
     suspended: bool,
+    resumed_at: Option<std::time::Instant>,
     initialized: bool,
     pending_update_check: bool,
     log_feed: Option<Subscription>,
@@ -336,6 +338,7 @@ impl Workspace {
         self.snapshot = None;
         self.summary = Value::Null;
         self.load_error.clear();
+        self.resumed_at = None;
         self.traffic_status = "连接中";
         self.log_status = "连接中";
         self.conn_status = "连接中";
@@ -359,7 +362,7 @@ impl Workspace {
         samples: VecDeque<Traffic>,
         cx: &mut Context<Self>,
     ) {
-        if self.suspended {
+        if self.suspended || self.holds_status(status) {
             return;
         }
         let changed = status != self.traffic_status || failures != self.traffic_failures
@@ -428,6 +431,13 @@ impl Workspace {
         self.service_transition().unwrap_or_else(|| self.local_state.label())
     }
 
+    fn holds_status(&self, next: &str) -> bool {
+        next == "连接中"
+            && self
+                .resumed_at
+                .is_some_and(|at| at.elapsed() < RESUME_GRACE)
+    }
+
     fn api_connected(&self) -> bool {
         self.api_enabled && [self.traffic_status, self.conn_status, self.log_status].contains(&"已连接")
     }
@@ -479,6 +489,7 @@ impl Workspace {
         if !self.api_enabled || self.suspended {
             return;
         }
+        self.resumed_at = None;
         self.traffic_status = "连接中";
         self.conn_status = "连接中";
         self.log_status = "连接中";
@@ -641,7 +652,7 @@ impl Workspace {
         log_list.set_follow_mode(FollowMode::Tail);
         Ok(Self {
             custom_wallpaper: false,
-            glass_tint: prefs.glass_tint.unwrap_or(0.5),
+            glass_tint: prefs.glass_tint.unwrap_or(0.25),
             traffic_status: initial_status,
             traffic_failures: 0,
             conn_failures: 0,
@@ -651,6 +662,7 @@ impl Workspace {
             api: Clash::new(base, secret)?,
             api_enabled: connect,
             suspended: !active,
+            resumed_at: None,
             initialized: active,
             pending_update_check: !active && prefs.panel_auto_check_update.unwrap_or(true),
             page: Page::Overview,
@@ -942,9 +954,7 @@ impl Workspace {
         self.suspended = true;
         self.log_feed = None;
         self.conn_feed = None;
-        self.has_traffic = false;
-        self.snapshot = None;
-        self.memory = None;
+        self.resumed_at = None;
         self.frozen_topology = None;
         self.hovered_topology = None;
         self.topology_pointer = None;
@@ -953,11 +963,6 @@ impl Workspace {
         self.sites_due = None;
         self.scroll_motion = None;
         self.log_gap_since = None;
-        if self.api_enabled {
-            self.traffic_status = "连接中";
-            self.log_status = "连接中";
-            self.conn_status = "连接中";
-        }
     }
 
     pub fn resume(&mut self, cx: &mut Context<Self>) {
@@ -966,9 +971,13 @@ impl Workspace {
         }
         self.suspended = false;
         if self.api_enabled {
-            self.traffic_status = "连接中";
-            self.log_status = "连接中";
-            self.conn_status = "连接中";
+            if self.initialized {
+                self.resumed_at = Some(std::time::Instant::now());
+            } else {
+                self.traffic_status = "连接中";
+                self.log_status = "连接中";
+                self.conn_status = "连接中";
+            }
             self.log_gap_since = None;
             self.resubscribe_logs();
             if self.conn_feed.is_none() {
@@ -1052,22 +1061,39 @@ impl Workspace {
         };
         let logs = log_feed.drain();
         let connections = conn_feed.drain();
-        let next_failures = logs.failures as usize;
+        let hold_logs = self.holds_status(logs.status);
+        let hold_conn = self.holds_status(connections.status);
+        let log_status = if hold_logs { self.log_status } else { logs.status };
+        let next_failures = if hold_logs {
+            self.log_failures
+        } else {
+            logs.failures as usize
+        };
+        let conn_status = if hold_conn {
+            self.conn_status
+        } else {
+            connections.status
+        };
+        let conn_failures = if hold_conn {
+            self.conn_failures
+        } else {
+            connections.failures
+        };
         let log_changed = !logs.logs.is_empty()
-            || logs.status != self.log_status
+            || log_status != self.log_status
             || next_failures != self.log_failures;
         let prev_log_status = self.log_status;
         let conn_changed = connections.memory.is_some()
-            || (!connections.has_frame && self.snapshot.is_some())
-            || (!connections.memory_open && self.memory.is_some())
-            || connections.failures != self.conn_failures
+            || (!hold_conn && !connections.has_frame && self.snapshot.is_some())
+            || (!hold_conn && !connections.memory_open && self.memory.is_some())
+            || conn_failures != self.conn_failures
             || connections.connections.is_some()
-            || connections.status != self.conn_status;
-        let reconnected = self.conn_status != "已连接" && connections.status == "已连接";
-        self.log_status = logs.status;
+            || conn_status != self.conn_status;
+        let reconnected = self.conn_status != "已连接" && conn_status == "已连接";
+        self.log_status = log_status;
         self.log_failures = next_failures;
-        self.conn_status = connections.status;
-        self.conn_failures = connections.failures;
+        self.conn_status = conn_status;
+        self.conn_failures = conn_failures;
         if prev_log_status == "已连接" && self.log_status != "已连接" {
             self.log_gap_since.get_or_insert_with(local_hhmmss);
         } else if self.log_status == "已连接" {
@@ -1106,7 +1132,7 @@ impl Workspace {
             self.memory = Some(memory);
             self.history_memory.push_front(memory);
             self.history_memory.truncate(OVERVIEW_SAMPLES);
-        } else if !connections.memory_open {
+        } else if !connections.memory_open && !hold_conn {
             self.memory = None;
         }
         let closing_expired = self.conn_ui.expire_closing();
@@ -1125,7 +1151,7 @@ impl Workspace {
             }
             self.snapshot = Some(snapshot);
         }
-        if !connections.has_frame {
+        if !connections.has_frame && !hold_conn {
             self.snapshot = None;
             self.frozen_topology = None;
             self.hovered_topology = None;
@@ -1639,7 +1665,7 @@ impl Workspace {
                                         .items_center()
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.accent())
+                                        .text_color(palette.ink())
                                         .child("前往设置"),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3102,15 +3128,11 @@ fn popover_card(palette: crate::theme::Palette, tint: f32) -> Div {
         .relative()
         .rounded(px(22.))
         .overflow_hidden()
-        .bg(palette.popover(tint))
+        .text_color(palette.ink())
         .border_1()
         .border_color(palette.rim())
         .shadow(crate::glass::modal_shadows(palette.0))
-        .child(crate::glass::card_layer(
-            palette.popover(tint),
-            px(21.),
-            0.70,
-        ))
+        .child(crate::glass::popover_layer(palette.popover(tint), px(21.)))
         .child(crate::glass::grain_layer(px(21.)))
 }
 
@@ -3119,7 +3141,7 @@ fn glass_card(palette: crate::theme::Palette, translucent: bool, tint: f32) -> D
         .relative()
         .rounded(px(18.))
         .overflow_hidden()
-        .bg(palette.card_tinted(translucent, tint))
+        .when(!translucent, |el| el.bg(palette.card(false)))
         .border_1()
         .border_color(palette.rim())
         .shadow(crate::glass::card_shadows(palette.0))
@@ -3127,7 +3149,7 @@ fn glass_card(palette: crate::theme::Palette, translucent: bool, tint: f32) -> D
             el.child(crate::glass::card_layer(
                 palette.card_tinted(true, tint),
                 px(17.),
-                0.60,
+                0.44,
             ))
         })
         .child(crate::glass::grain_layer(px(17.)))
@@ -3230,79 +3252,246 @@ impl DropdownBox {
     }
 }
 
+fn dropdown_target_corner(anchor: Anchor) -> Anchor {
+    match anchor {
+        Anchor::TopLeft => Anchor::BottomLeft,
+        Anchor::TopRight => Anchor::BottomRight,
+        Anchor::TopCenter => Anchor::BottomCenter,
+        Anchor::BottomLeft => Anchor::TopLeft,
+        Anchor::BottomRight => Anchor::TopRight,
+        Anchor::BottomCenter => Anchor::TopCenter,
+        other => other,
+    }
+}
+
+fn set_dropdown_open(state: &Entity<bool>, open: bool, cx: &mut App) {
+    state.update(cx, |value, cx| {
+        if *value != open {
+            *value = open;
+            cx.notify();
+        }
+    });
+}
+
 impl RenderOnce for DropdownBox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         use gpui_component::{
             ElementExt as _,
-            button::{Button, ButtonVariants as _},
-            menu::{DropdownMenu as _, PopupMenuItem},
+            button::{Button, ButtonCustomVariant, ButtonVariants as _},
         };
 
-        let width_state = window.use_keyed_state(
-            (ElementId::from(self.id), "dropdown-width"),
+        let trigger_state = window.use_keyed_state(
+            (ElementId::from(self.id), "dropdown-trigger"),
             cx,
-            |_, _| std::rc::Rc::new(std::cell::Cell::new(px(0.))),
+            |_, _| std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default())),
         );
-        let width_cell = width_state.read(cx).clone();
-        let measure_cell = width_cell.clone();
+        let trigger_cell = trigger_state.read(cx).clone();
+        let measure_cell = trigger_cell.clone();
+        let open_state =
+            window.use_keyed_state((ElementId::from(self.id), "dropdown-open"), cx, |_, _| false);
+        let open = *open_state.read(cx);
+        let focus = window
+            .use_keyed_state((ElementId::from(self.id), "dropdown-focus"), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
         let items = self.items;
         let anchor = self.anchor;
+        let id = self.id;
+        let palette = self.palette;
+        let active_bg = palette.fill_strong();
+        let trigger_variant = ButtonCustomVariant::new(cx)
+            .color(transparent_black().into())
+            .hover(palette.hover().into())
+            .active(active_bg.into())
+            .foreground(palette.ink().into())
+            .hover_foreground(palette.ink().into());
+        let toggle_state = open_state.clone();
+        let toggle_focus = focus.clone();
+        let trigger = Button::new(id)
+            .custom(trigger_variant)
+            .w_full()
+            .h(crate::theme::text_px(32.))
+            .px(self.padding_x)
+            .rounded(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(self.gap)
+                    .child(div().min_w_0().truncate().text_sm().child(self.label))
+                    .child(
+                        svg()
+                            .path("select-caret")
+                            .size(px(15.))
+                            .text_color(palette.muted()),
+                    ),
+            )
+            .on_click(move |_, window, cx| {
+                let next = !*toggle_state.read(cx);
+                set_dropdown_open(&toggle_state, next, cx);
+                if next {
+                    window.focus(&toggle_focus, cx);
+                }
+            });
+
+        let menu = open.then(|| {
+            let modal = crate::theme::Palette::modal(cx);
+            let tint = crate::glass::current_tint(cx);
+            let target = trigger_cell.get();
+            let trigger_w = target.size.width;
+            let default_max = rems(31.25).to_pixels(window.rem_size());
+            let min_w = if trigger_w > px(0.) {
+                trigger_w
+            } else {
+                rems(8.).to_pixels(window.rem_size())
+            };
+            let max_w = trigger_w.max(default_max);
+            let max_h = (window.window_bounds().get_bounds().size.height * 0.5)
+                .min(rems(28.125).to_pixels(window.rem_size()));
+            let has_checked = items.iter().any(|(_, checked, _)| *checked);
+            let gap = match anchor {
+                Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => px(-4.),
+                _ => px(4.),
+            };
+
+            let mut list = div()
+                .id(SharedString::from(format!("dropdown-items:{id}")))
+                .p(px(5.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w(min_w)
+                .max_w(max_w)
+                .max_h(max_h)
+                .overflow_y_scroll();
+
+            let hover_bg = if modal.0 {
+                rgba(0xffffff22)
+            } else {
+                rgba(0x00000018)
+            };
+            let selected_hover_bg = if modal.0 {
+                rgba(0x0a84ff48)
+            } else {
+                rgba(0x007aff36)
+            };
+
+            for (ix, (label, checked, on_pick)) in items.iter().enumerate() {
+                let on_pick = on_pick.clone();
+                let pick_state = open_state.clone();
+                let checked = *checked;
+                list = list.child(
+                    div()
+                        .id((SharedString::from(format!("dropdown-item:{id}")), ix))
+                        .role(Role::MenuItem)
+                        .cursor_pointer()
+                        .h(crate::theme::text_px(30.))
+                        .px(px(10.))
+                        .rounded(px(9.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_sm()
+                        .when(checked, |el| {
+                            el.bg(modal.primary_soft())
+                                .hover(|s| s.bg(selected_hover_bg))
+                                .text_color(modal.accent())
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!checked, |el| {
+                            el.text_color(modal.ink()).hover(|s| s.bg(hover_bg))
+                        })
+                        .when(has_checked, |el| {
+                            el.child(if checked {
+                                svg()
+                                    .path("check")
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(modal.accent())
+                                    .into_any_element()
+                            } else {
+                                div().w(px(13.)).flex_none().into_any_element()
+                            })
+                        })
+                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            on_pick(window, cx);
+                            set_dropdown_open(&pick_state, false, cx);
+                        }),
+                );
+            }
+
+            let outside_state = open_state.clone();
+            let outside_trigger = trigger_cell.clone();
+            let escape_state = open_state.clone();
+            deferred(
+                anchored()
+                    .attach(target, dropdown_target_corner(anchor))
+                    .anchor(anchor)
+                    .offset(point(px(0.), gap))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("dropdown-menu:{id}")))
+                            .relative()
+                            .role(Role::Menu)
+                            .occlude()
+                            .track_focus(&focus)
+                            .rounded(px(14.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(modal.rim())
+                            .shadow(crate::glass::modal_shadows(modal.0))
+                            .text_color(modal.ink())
+                            .on_mouse_down_out(move |event, _, cx| {
+                                if outside_trigger.get().contains(&event.position) {
+                                    return;
+                                }
+                                set_dropdown_open(&outside_state, false, cx);
+                            })
+                            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                                if event.keystroke.key == "escape" {
+                                    set_dropdown_open(&escape_state, false, cx);
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(crate::glass::popover_layer(modal.popover(tint), px(13.)))
+                            .child(crate::glass::grain_layer(px(13.)))
+                            .child(div().relative().child(list)),
+                    ),
+            )
+            .with_priority(1)
+        });
 
         div()
             .relative()
-            .overflow_hidden()
             .when_some(self.width, |d, w| d.w(w))
             .when(self.full_width, |d| d.w_full())
             .when_some(self.min_width, |d, w| d.min_w(w))
             .h(crate::theme::text_px(32.))
-            .rounded(px(10.))
-            .bg(self.palette.fill())
-            .border_1()
-            .border_color(self.palette.control_rim())
-            .on_prepaint(move |bounds, _, _| {
-                measure_cell.set(bounds.size.width);
-            })
-            .child(crate::glass::control_layer(self.palette, px(9.), false))
             .child(
-                Button::new(self.id)
-                    .ghost()
-                    .w_full()
-                    .h(crate::theme::text_px(32.))
-                    .px(self.padding_x)
+                div()
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
                     .rounded(px(10.))
-                    .text_color(self.palette.ink())
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(self.gap)
-                            .child(div().min_w_0().truncate().text_sm().child(self.label))
-                            .child(
-                                svg()
-                                    .path("select-caret")
-                                    .size(px(15.))
-                                    .text_color(self.palette.muted()),
-                            ),
-                    )
-                    .dropdown_menu_with_anchor(anchor, move |mut menu, window, _| {
-                        let trigger_w = width_cell.get();
-                        if trigger_w > px(0.) {
-                            let default_max = rems(31.25).to_pixels(window.rem_size());
-                            menu = menu.min_w(trigger_w).max_w(trigger_w.max(default_max));
-                        }
-                        for (label, checked, on_pick) in &items {
-                            let on_pick = on_pick.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label.clone())
-                                    .checked(*checked)
-                                    .on_click(move |_, window, cx| on_pick(window, cx)),
-                            );
-                        }
-                        menu
-                    }),
+                    .bg(palette.fill())
+                    .border_1()
+                    .border_color(palette.control_rim())
+                    .on_prepaint(move |bounds, _, _| {
+                        measure_cell.set(bounds);
+                    })
+                    .child(crate::glass::control_layer(palette, px(9.), false))
+                    .child(trigger),
             )
+            .children(menu)
     }
 }
 

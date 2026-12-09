@@ -239,7 +239,7 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                               },
                         style: TextButton.styleFrom(
                           padding: EdgeInsets.zero,
-                          foregroundColor: c.selectionInk,
+                          foregroundColor: c.ink,
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -249,7 +249,7 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                             PanelIcon(
                               'external-link',
                               size: 11,
-                              color: c.selectionInk,
+                              color: c.ink,
                             ),
                           ],
                         ),

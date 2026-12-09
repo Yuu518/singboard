@@ -181,10 +181,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     final margin = MediaQuery.sizeOf(context).width < 360
         ? 12.0
         : (widget.items.length <= 5 ? 16.0 : 24.0);
-    final barAlpha = scope.alpha(
-      0.08 + 0.22 * scope.tint + 0.40 * scope.tint * scope.tint,
-      .58,
-    );
+    final barAlpha = scope.floatingAlpha(c.dark);
     final navSel = scope.navSelectionStyle(c, barAlpha: barAlpha);
     Widget row(bool accent) => Padding(
       padding: const EdgeInsets.all(4),
@@ -299,35 +296,57 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                       height: 64,
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(32),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: c.dark ? .32 : .12,
-                            ),
-                            blurRadius: 20,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
+                        boxShadow: c.dark
+                            ? [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: .32),
+                                  blurRadius: 8,
+                                  spreadRadius: -2,
+                                  offset: const Offset(0, 2),
+                                ),
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: .50),
+                                  blurRadius: 24,
+                                  spreadRadius: -6,
+                                  offset: const Offset(0, 8),
+                                ),
+                              ]
+                            : [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: .12),
+                                  blurRadius: 20,
+                                  offset: const Offset(0, 4),
+                                ),
+                              ],
                       ),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(32),
                         child: _GlassFilter(
-                          blur: _glassBlurSigma(scope.tint),
-                          rim: 20,
-                          amount: 10,
-                          spread: 0.04,
+                          blur: _glassFloatingBlurSigma(scope.tint),
+                          rim: 22,
+                          amount: 14,
+                          spread: 0.055,
+                          lightShift: (2 * box.center.dx / width - 1).clamp(
+                            -1.0,
+                            1.0,
+                          ),
                           child: CustomPaint(
                             foregroundPainter: _GlassRimPainter(
                               radius: 32,
                               dark: c.dark,
+                              darkMix: scope.darkMix,
                               specular: _glassLensStrength(scope.tint),
+                              lightShift: (2 * box.center.dx / width - 1).clamp(
+                                -1.0,
+                                1.0,
+                              ),
                             ),
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
                                 DecoratedBox(
                                   decoration: BoxDecoration(
-                                    color: c.glassRgb.withValues(
+                                    color: c.floatingGlassRgb.withValues(
                                       alpha: barAlpha,
                                     ),
                                     image: scope.grain,
@@ -373,6 +392,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                       foregroundPainter: _GlassRimPainter(
                                         radius: 99,
                                         dark: c.dark,
+                                        darkMix: scope.darkMix,
                                         specular: 0.35 + 0.65 * press,
                                         borderColor: Color.lerp(
                                           navSel.border,

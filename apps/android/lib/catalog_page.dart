@@ -1932,11 +1932,7 @@ class _CatalogPageState extends State<CatalogPage> {
                         height: tileHeight,
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: selected
-                              ? c.primarySoft
-                              : (c.dark
-                                  ? const Color(0x14FFFFFF)
-                                  : const Color(0x38FFFFFF)),
+                          color: selected ? c.primarySoft : c.tile,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
                             color: selected || testing
@@ -2245,9 +2241,7 @@ class _CatalogPageState extends State<CatalogPage> {
                           height: tileHeight,
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
-                            color: c.dark
-                                ? const Color(0x14FFFFFF)
-                                : const Color(0x38FFFFFF),
+                            color: c.tile,
                             borderRadius: BorderRadius.circular(12),
                             border: Border.all(
                               color: testing ? c.selectionBorder : c.hairline,
@@ -3397,7 +3391,7 @@ class _CatalogPageState extends State<CatalogPage> {
       controller: _scrollCtrl,
       padding: EdgeInsets.fromLTRB(
         panelGutter(context) + viewPad.left,
-        6,
+        GlassSubpageHeader.totalHeight(context) + 6,
         panelGutter(context) + viewPad.right,
         120 + bottomPad,
       ),

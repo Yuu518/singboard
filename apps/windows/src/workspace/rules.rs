@@ -2497,7 +2497,7 @@ impl Workspace {
             _ => return None,
         };
         let tint = self.glass_tint;
-        let palette = crate::theme::Palette::get(cx);
+        let palette = crate::theme::Palette::modal(cx);
         let r = &inspect.rule;
         let is_final = r["condition"].as_str() == Some("最终回退");
         let inspect_uuid = rule_uuid(r).map(str::to_owned);
@@ -3021,7 +3021,7 @@ impl Workspace {
             _ => return None,
         };
         let tint = self.glass_tint;
-        let palette = crate::theme::Palette::get(cx);
+        let palette = crate::theme::Palette::modal(cx);
         let uses = self
             .rules
             .iter()
@@ -3260,7 +3260,7 @@ impl Workspace {
                                             "rule-detail-entries",
                                             d.shown.len(),
                                             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                                                let p = crate::theme::Palette::get(cx);
+                                                let p = crate::theme::Palette::modal(cx);
                                                 let d = match (
                                                     &this.rule_browser.detail,
                                                     &this.leaving_dialog,

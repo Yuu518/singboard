@@ -806,7 +806,7 @@ impl Workspace {
             return None;
         }
         let tint = self.glass_tint;
-        let palette = crate::theme::Palette::get(cx);
+        let palette = crate::theme::Palette::modal(cx);
         let query = self
             .filter
             .as_ref()

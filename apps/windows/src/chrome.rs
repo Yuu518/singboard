@@ -132,14 +132,13 @@ impl Overview {
             .w(px(208.))
             .rounded(px(22.))
             .overflow_hidden()
-            .bg(palette.floating(tint))
             .border_1()
             .border_color(palette.rim())
             .shadow(crate::glass::float_shadows(palette.0))
             .flex()
             .flex_col()
             .text_color(palette.ink())
-            .child(crate::glass::card_layer(palette.floating(tint), px(21.), 0.55))
+            .child(crate::glass::floating_layer(palette.floating(tint), px(21.), 0.38))
             .child(crate::glass::grain_layer(px(21.)))
             .child(
                 div()
@@ -159,15 +158,81 @@ impl Overview {
             );
         let has_tailscale = ws.has_tailscale_endpoints();
         let nav_sel = crate::glass::nav_selection_style(palette, tint, cx);
-        let mut nav = div().px_2().py_1().flex().flex_col().gap(px(2.)).flex_1();
-        for (i, (page, label)) in PAGES.into_iter().enumerate() {
-            if page == super::workspace::Page::Tailscale && !has_tailscale {
-                continue;
+        let visible_pages: Vec<(usize, super::workspace::Page, &str)> = PAGES
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (page, _))| *page != super::workspace::Page::Tailscale || has_tailscale)
+            .map(|(i, (page, label))| (i, page, label))
+            .collect();
+        let target_idx = visible_pages
+            .iter()
+            .position(|(_, page, _)| *page == active)
+            .unwrap_or(0) as f32;
+        let nav_dt = self.nav_tick.elapsed().as_secs_f32().min(0.05);
+        self.nav_tick = std::time::Instant::now();
+        if !self.nav_initialized || cx.reduce_motion() {
+            self.nav_pos = target_idx;
+            self.nav_vel = 0.;
+            self.nav_initialized = true;
+        } else {
+            let stiffness = 460.0f32;
+            let damping = 0.78f32;
+            let resistance = 2.0 * damping * stiffness.sqrt();
+            let mut rem = nav_dt;
+            while rem > 0.0 {
+                let h = rem.min(1.0 / 240.0);
+                let accel = -stiffness * (self.nav_pos - target_idx) - resistance * self.nav_vel;
+                self.nav_vel += accel * h;
+                self.nav_pos += self.nav_vel * h;
+                rem -= h;
             }
+            if (self.nav_pos - target_idx).abs() < 0.001 && self.nav_vel.abs() < 0.01 {
+                self.nav_pos = target_idx;
+                self.nav_vel = 0.;
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        let max_idx = (visible_pages.len().saturating_sub(1)) as f32;
+        let clamped_pos = self.nav_pos.clamp(-0.18, max_idx + 0.18);
+        let speed = (self.nav_vel.abs() / 12.0).clamp(0.0, 1.0);
+        let text_scale = crate::theme::effective_text_scale(cx);
+        let item_h = 35.0 * text_scale;
+        let stride = item_h + 2.0;
+        let stretch_y = speed * 4.5;
+        let pill_top = 4.0 + clamped_pos * stride - stretch_y * 0.5;
+        let pill_h = item_h + stretch_y;
+        let mut nav = div()
+            .relative()
+            .px_2()
+            .py_1()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .top(px(pill_top))
+                    .h(px(pill_h))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .child(crate::glass::nav_pill_layer(
+                        nav_sel.bg,
+                        nav_sel.border,
+                        px(12.),
+                        speed,
+                        palette.0,
+                    )),
+            );
+        for (i, page, label) in visible_pages {
             let selected = page == active;
             nav = nav.child(
                 div()
                     .id(("nav", i))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -178,10 +243,7 @@ impl Overview {
                     .text_size(crate::theme::text_px(13.))
                     .cursor_pointer()
                     .when(selected, |item| {
-                        item.bg(nav_sel.bg)
-                            .border_1()
-                            .border_color(nav_sel.border)
-                            .text_color(nav_sel.ink)
+                        item.text_color(nav_sel.ink)
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!selected, |item| item.hover(|s| s.bg(palette.hover())))
@@ -218,7 +280,8 @@ impl Overview {
             );
         }
         let pill_mix = (1. - tint.clamp(0., 1.)).clamp(0., 1.);
-        let pill_bg = if palette.0 {
+        let dark_pill = palette.uses_light_ink();
+        let pill_bg = if dark_pill {
             Rgba {
                 r: 1.,
                 g: 1.,
@@ -234,7 +297,7 @@ impl Overview {
                 a: 0.11 + 0.17 * pill_mix,
             }
         };
-        let pill_hover = if palette.0 {
+        let pill_hover = if dark_pill {
             Rgba {
                 r: 1.,
                 g: 1.,
@@ -250,12 +313,12 @@ impl Overview {
                 a: 0.18 + 0.24 * pill_mix,
             }
         };
-        let pill_border = if palette.0 {
+        let pill_border = if dark_pill {
             Rgba {
                 r: 1.,
                 g: 1.,
                 b: 1.,
-                a: 0.11 + 0.08 * pill_mix,
+                a: 0.15 + 0.10 * pill_mix,
             }
         } else {
             let v = pill_mix;
@@ -267,39 +330,21 @@ impl Overview {
             }
         };
         let pill_shadows = if palette.0 {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.16 + 0.14 * pill_mix),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(8.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 1., 0.10 + 0.08 * pill_mix),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(1.5),
-                    spread_radius: px(0.),
-                    inset: true,
-                },
-            ]
+            vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.16 + 0.14 * pill_mix),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(8.),
+                spread_radius: px(-2.),
+                inset: false,
+            }]
         } else {
-            vec![
-                BoxShadow {
-                    color: hsla(0., 0., 0., 0.04 + 0.06 * pill_mix),
-                    offset: point(px(0.), px(2.)),
-                    blur_radius: px(8.),
-                    spread_radius: px(-2.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0., 0., 1., 0.25 + 0.45 * pill_mix),
-                    offset: point(px(0.), px(1.)),
-                    blur_radius: px(1.5),
-                    spread_radius: px(0.),
-                    inset: true,
-                },
-            ]
+            vec![BoxShadow {
+                color: hsla(0., 0., 0., 0.04 + 0.06 * pill_mix),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(8.),
+                spread_radius: px(-2.),
+                inset: false,
+            }]
         };
         sidebar = sidebar.child(nav).child(
             div().p_3().flex().child(
@@ -381,7 +426,7 @@ impl Overview {
                     inset: false,
                 },
                 BoxShadow {
-                    color: hsla(0., 0., 1., if palette.0 { 0.16 } else { 0.62 }),
+                    color: hsla(0., 0., 1., if palette.0 { 0.24 } else { 0.62 }),
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(1.5),
                     spread_radius: px(0.),

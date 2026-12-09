@@ -753,14 +753,13 @@ impl Render for Editor {
             .w_full()
             .rounded(px(18.))
             .overflow_hidden()
-            .bg(palette.card_tinted(true, tint))
             .border_1()
             .border_color(palette.rim())
             .shadow(crate::glass::card_shadows(palette.0))
             .child(crate::glass::card_layer(
                 palette.card_tinted(true, tint),
                 px(17.),
-                0.60,
+                0.44,
             ))
             .child(crate::glass::grain_layer(px(17.)))
             .child(
@@ -789,9 +788,11 @@ impl Render for Editor {
                             .rounded(px(12.))
                             .overflow_hidden()
                             .bg(if palette.0 {
-                                rgba(0x1c1c2048)
+                                rgba(0x10131e58)
+                            } else if palette.uses_light_ink() {
+                                rgba(0xffffff1c)
                             } else {
-                                rgba(0xffffff42)
+                                rgba(0xffffff38)
                             })
                             .border_1()
                             .border_color(palette.control_rim())
@@ -800,6 +801,7 @@ impl Render for Editor {
                                     .h_full()
                                     .appearance(false)
                                     .bordered(false)
+                                    .text_color(palette.ink())
                                     .disabled(self.busy),
                             ),
                     ),

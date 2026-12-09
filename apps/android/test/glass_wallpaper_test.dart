@@ -223,4 +223,48 @@ void main() {
     expect(identical(observedBlur, lightBlur), isFalse);
     expect(tester.takeException(), isNull);
   });
+
+  test('浅色模式触发白字时使用轻暗透玻璃且弹窗仍保持浅色白玻璃', () {
+    const smokedColors = SingboardColors(
+      false,
+      wallpaper: true,
+      adaptiveInkLight: true,
+      adaptiveInkColor: Color(0xFFF9FAFC),
+    );
+    expect(smokedColors.glassRgb, const Color(0xFF0E121C));
+    expect(smokedColors.floatingGlassRgb, const Color(0xFF101420));
+    expect(smokedColors.controlGlassRgb, const Color(0xFF0C101A));
+    expect(smokedColors.popoverGlassRgb, const Color(0xFFFFFFFF));
+
+    const brightColors = SingboardColors(
+      false,
+      wallpaper: true,
+      adaptiveInkLight: false,
+      adaptiveInkColor: Color(0xFF1C1C1E),
+    );
+    expect(brightColors.glassRgb, const Color(0xFFFFFFFF));
+    expect(brightColors.floatingGlassRgb, const Color(0xFFFFFFFF));
+
+    const smokedScope = GlassScope(
+      tint: 0.25,
+      wallpaperPath: 'test.png',
+      wallpaperRevision: 1,
+      busyBackdrop: true,
+      adaptiveInkLight: true,
+      lightAdaptiveInkLight: true,
+      child: SizedBox.shrink(),
+    );
+    expect(smokedScope.cardAlpha(false), greaterThan(0.24));
+    expect(smokedScope.cardAlpha(false), lessThan(0.30));
+
+    const brightScope = GlassScope(
+      tint: 0.25,
+      wallpaperPath: 'test.png',
+      wallpaperRevision: 1,
+      adaptiveInkLight: false,
+      lightAdaptiveInkLight: false,
+      child: SizedBox.shrink(),
+    );
+    expect(brightScope.cardAlpha(false), lessThan(0.16));
+  });
 }

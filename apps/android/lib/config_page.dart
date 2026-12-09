@@ -536,21 +536,20 @@ class _ConfigPageState extends State<ConfigPage> {
                             const SizedBox(width: 8),
                             GestureDetector(
                               onTap: busy ? null : () => act('apply', p),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 11,
-                                  vertical: 4,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: c.fill,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  '应用到核心',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: c.selectionInk,
+                              child: GlassControl(
+                                radius: 999,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                    vertical: 4,
+                                  ),
+                                  child: Text(
+                                    '应用到核心',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: c.ink,
+                                    ),
                                   ),
                                 ),
                               ),

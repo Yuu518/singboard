@@ -262,17 +262,75 @@ pub fn open(win_ratio: f32, window: &mut Window, cx: &mut App) {
                     let busy = view.read(cx).busy;
                     let width = (window.viewport_size().width - px(32.)).min(px(820.));
                     dialog
-                        .title("编辑背景")
+                        .bg(transparent_black())
+                        .border_0()
+                        .p_0()
+                        .rounded(px(22.))
                         .width(width)
                         .overlay_closable(false)
                         .keyboard(!busy)
-                        .close_button(!busy)
+                        .close_button(false)
                         .child(view.clone())
                 });
             }
-            Err(error) => window.open_dialog(cx, move |dialog, _, _| {
-                dialog.title("读取背景图片失败").child(error.clone())
-            }),
+            Err(error) => {
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let palette = Palette::modal(cx);
+                    let tint = crate::glass::current_tint(cx);
+                    dialog
+                        .bg(transparent_black())
+                        .border_0()
+                        .p_0()
+                        .rounded(px(22.))
+                        .close_button(false)
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .rounded(px(22.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(palette.rim())
+                                .shadow(crate::glass::modal_shadows(palette.0))
+                                .text_color(palette.ink())
+                                .font_family(crate::theme::system_ui_font())
+                                .child(crate::glass::popover_layer(palette.popover(tint), px(21.)))
+                                .child(crate::glass::grain_layer(px(21.)))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .p(px(20.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(palette.ink())
+                                                .child("读取背景图片失败"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(palette.muted())
+                                                .child(error.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    tool_btn("close-wp-err", "关闭", palette)
+                                                        .on_click(|_, window, cx| {
+                                                            window.close_dialog(cx);
+                                                        }),
+                                                ),
+                                        ),
+                                ),
+                        )
+                });
+            }
         });
     })
     .detach();
@@ -612,8 +670,11 @@ fn tool_btn(id: impl Into<ElementId>, label: &'static str, palette: Palette) -> 
         .py_1()
         .rounded(px(10.))
         .bg(palette.fill())
+        .border_1()
+        .border_color(palette.control_rim())
         .hover(|s| s.bg(palette.fill_strong()))
         .text_sm()
+        .text_color(palette.ink())
         .cursor_pointer()
         .flex()
         .items_center()
@@ -633,7 +694,8 @@ fn tool_btn(id: impl Into<ElementId>, label: &'static str, palette: Palette) -> 
 
 impl Render for WallpaperEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::get(cx);
+        let palette = Palette::modal(cx);
+        let tint = crate::glass::current_tint(cx);
         let mut preset_row = div()
             .flex()
             .flex_wrap()
@@ -754,39 +816,89 @@ impl Render for WallpaperEditor {
                     },
                     palette,
                 )
+                .border_color(transparent_black())
                 .bg(palette.primary_fill())
+                .hover(|s| s.bg(palette.primary_fill().opacity(0.9)))
                 .text_color(rgb(0xffffff))
                 .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             );
-        div()
-            .w_full()
-            .font_family(crate::theme::system_ui_font())
+        let header = div()
             .flex()
-            .flex_col()
-            .gap_3()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.ink())
+                    .child("编辑背景"),
+            )
+            .when(!self.busy, |row| {
+                row.child(
+                    div()
+                        .id("close-wallpaper-editor")
+                        .size(px(28.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(palette.fill()))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .child(
+                            svg()
+                                .path("close-detail")
+                                .size(px(14.))
+                                .text_color(palette.muted()),
+                        ),
+                )
+            });
+        div()
+            .relative()
+            .w_full()
+            .rounded(px(22.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(palette.rim())
+            .shadow(crate::glass::modal_shadows(palette.0))
+            .font_family(crate::theme::system_ui_font())
             .text_color(palette.ink())
+            .child(crate::glass::popover_layer(palette.popover(tint), px(21.)))
+            .child(crate::glass::grain_layer(px(21.)))
             .child(
                 div()
-                    .h((window.viewport_size().height * 0.58).min(px(460.)))
-                    .min_h(px(120.))
-                    .w_full()
-                    .rounded(px(14.))
-                    .overflow_hidden()
-                    .bg(palette.fill())
-                    .when_some(self.preview.clone(), |el, preview| {
-                        el.child(self.crop_stage(preview, cx))
-                    }),
-            )
-            .child(
-                div()
+                    .relative()
+                    .p(px(20.))
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
                     .gap_3()
-                    .child(controls)
-                    .child(preset_row),
+                    .child(header)
+                    .child(
+                        div()
+                            .h((window.viewport_size().height * 0.56).min(px(460.)))
+                            .min_h(px(120.))
+                            .w_full()
+                            .rounded(px(14.))
+                            .overflow_hidden()
+                            .bg(palette.fill())
+                            .border_1()
+                            .border_color(palette.control_rim())
+                            .when_some(self.preview.clone(), |el, preview| {
+                                el.child(self.crop_stage(preview, cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(controls)
+                            .child(preset_row),
+                    )
+                    .child(footer),
             )
-            .child(footer)
     }
 }
 

@@ -14,11 +14,17 @@ use windows_sys::Win32::{
     },
 };
 
-struct TrayWindow(Option<WindowHandle<TrayMenu>>);
+struct TrayWindow {
+    handle: Option<WindowHandle<TrayMenu>>,
+    opening: bool,
+}
 impl Global for TrayWindow {}
 
 pub fn init(cx: &mut App) {
-    cx.set_global(TrayWindow(None));
+    cx.set_global(TrayWindow {
+        handle: None,
+        opening: false,
+    });
 }
 
 struct TrayMenu {
@@ -80,7 +86,7 @@ fn place(window: &Window, x: i32, y: i32, scale: f32) -> bool {
 }
 
 pub fn open(x: i32, y: i32, panel: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut App) {
-    let existing = cx.global::<TrayWindow>().0;
+    let existing = cx.global::<TrayWindow>().handle;
     if let Some(handle) = existing
         && handle
             .update(cx, |menu, window, cx| {
@@ -90,9 +96,13 @@ pub fn open(x: i32, y: i32, panel: AnyWindowHandle, workspace: Entity<Workspace>
     {
         return;
     }
+    if cx.global::<TrayWindow>().opening {
+        return;
+    }
+    cx.global_mut::<TrayWindow>().opening = true;
     let (bw, bh) = popup_size(crate::theme::effective_text_scale(cx));
     let bounds = Bounds::centered(None, size(px(bw), px(bh)), cx);
-    if let Ok(handle) = cx.open_window(
+    let task = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_background: WindowBackgroundAppearance::Transparent,
@@ -105,7 +115,7 @@ pub fn open(x: i32, y: i32, panel: AnyWindowHandle, workspace: Entity<Workspace>
             is_minimizable: false,
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             cx.new(|cx| {
                 cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                 cx.observe_window_activation(window, |_, window, _| {
@@ -124,10 +134,19 @@ pub fn open(x: i32, y: i32, panel: AnyWindowHandle, workspace: Entity<Workspace>
                 }
             })
         },
-    ) {
-        cx.global_mut::<TrayWindow>().0 = Some(handle);
-        let _ = handle.update(cx, |menu, window, cx| menu.present(x, y, window, cx));
-    }
+    );
+    cx.spawn(async move |cx| {
+        let opened = task.await;
+        let _ = cx.update(|cx| {
+            let state = cx.global_mut::<TrayWindow>();
+            state.opening = false;
+            if let Ok(handle) = opened {
+                state.handle = Some(handle);
+                let _ = handle.update(cx, |menu, window, cx| menu.present(x, y, window, cx));
+            }
+        });
+    })
+    .detach();
 }
 
 impl TrayMenu {
@@ -203,7 +222,7 @@ impl TrayMenu {
 impl Render for TrayMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(16. * crate::theme::effective_text_scale(cx)));
-        let p = Palette::get(cx);
+        let p = Palette::modal(cx);
         let running = self.workspace.read(cx).local_state == CoreState::Running;
         let item = |i: usize, label: &'static str| {
             div()

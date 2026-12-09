@@ -847,7 +847,7 @@ impl Workspace {
                         .id(("provider-card", pi))
                         .top(px(-1.5 * hover_t))
                         .shadow(crate::glass::card_hover_shadows(palette.0, hover_t))
-                        .border_color(crate::glass::card_hover_rim(palette.0, hover_t))
+                        .border_color(crate::glass::card_hover_rim(palette, hover_t))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
                             this.proxy_ui.set_hover(true, &provider_hover_name, *hovered);
                             cx.notify();
@@ -1256,7 +1256,7 @@ impl Workspace {
                 .id(("proxy-card", gi))
                 .top(px(-1.5 * hover_t))
                 .shadow(crate::glass::card_hover_shadows(palette.0, hover_t))
-                .border_color(crate::glass::card_hover_rim(palette.0, hover_t))
+                .border_color(crate::glass::card_hover_rim(palette, hover_t))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     this.proxy_ui.set_hover(false, &hover_name, *hovered);
                     if *hovered {

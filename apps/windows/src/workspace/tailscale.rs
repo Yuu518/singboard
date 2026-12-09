@@ -1645,7 +1645,7 @@ impl Workspace {
     }
 
     pub(super) fn render_tailscale_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = Palette::get(cx);
+        let p = Palette::modal(cx);
         let tint = self.glass_tint;
         let sel_chip = adaptive_selection_chip(p, cx);
         let dialog = self.tailscale.dialog.as_ref()?;
@@ -1819,8 +1819,11 @@ impl Workspace {
                                                 .px_2p5()
                                                 .py(px(2.))
                                                 .rounded_full()
-                                                .bg(p.primary_soft())
-                                                .text_color(p.accent())
+                                                .bg(p.fill())
+                                                .border_1()
+                                                .border_color(p.control_rim())
+                                                .hover(|s| s.bg(p.fill_strong()))
+                                                .text_color(p.ink())
                                                 .text_xs()
                                                 .child("复制")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1893,8 +1896,11 @@ impl Workspace {
                                                         .px_2p5()
                                                         .py(px(2.))
                                                         .rounded_full()
-                                                        .bg(p.primary_soft())
-                                                        .text_color(p.accent())
+                                                        .bg(p.fill())
+                                                        .border_1()
+                                                        .border_color(p.control_rim())
+                                                        .hover(|s| s.bg(p.fill_strong()))
+                                                        .text_color(p.ink())
                                                         .text_xs()
                                                         .child("复制")
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2366,11 +2372,7 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .relative()
-                                                .text_color(if p.0 {
-                                                    rgb(0x6ee787)
-                                                } else {
-                                                    rgb(0x116329)
-                                                })
+                                                .text_color(p.success_ink())
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(if network_name.is_empty() {
@@ -2533,16 +2535,8 @@ impl Workspace {
         );
 
         let segmented = {
-            let thumb_bg = if p.0 {
-                rgba(0xffffff26)
-            } else {
-                rgba(0xffffff8c)
-            };
-            let thumb_border = if p.0 {
-                rgba(0xffffff33)
-            } else {
-                rgba(0xffffffb8)
-            };
+            let thumb_bg = p.thumb();
+            let thumb_border = p.thumb_rim();
             let tab_btn = |id: &'static str,
                            tab: TailscaleTab,
                            label: String,

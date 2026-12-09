@@ -583,7 +583,7 @@ class _TailscalePageState extends State<TailscalePage> {
               },
               child: Text(
                 '复制',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.selectionInk),
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.ink),
               ),
             ),
           ],
@@ -1001,7 +1001,7 @@ class _TailscalePageState extends State<TailscalePage> {
         (selfPeer['dnsName']?.toString() ?? '').replaceAll(RegExp(r'\.$'), '');
     final exitChoices = peers.where((p) => p['exitNodeOption'] == true).toList();
     final scope = GlassScope.of(context);
-    final networkInk = c.dark ? const Color(0xFF6EE787) : const Color(0xFF116329);
+    final networkInk = c.successInk;
 
     return GlassCard(
       padding: const EdgeInsets.all(14),
