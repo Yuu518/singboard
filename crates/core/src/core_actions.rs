@@ -3,16 +3,66 @@ use crate::{
     settings::Settings,
     tools::{Reply, Values, value},
 };
+use serde::Serialize;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Serialize)]
+pub struct CoreProgressState {
+    pub text: String,
+    pub phase: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub cancellable: bool,
+}
+
 static PROGRESS: std::sync::Mutex<Option<(String, u64, u64)>> = std::sync::Mutex::new(None);
-pub fn progress() -> String {
-    PROGRESS
+static ACTIVE_CANCEL: std::sync::Mutex<Option<(String, update::UpdateCancel)>> =
+    std::sync::Mutex::new(None);
+
+struct ActiveCancelGuard(update::UpdateCancel);
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = ACTIVE_CANCEL.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|(_, active)| active.ptr_eq(&self.0))
+        {
+            *slot = None;
+        }
+        if let Ok(mut value) = PROGRESS.lock() {
+            *value = None;
+        }
+    }
+}
+
+pub fn cancel_update(ticket: Option<&str>) -> bool {
+    ACTIVE_CANCEL
         .lock()
         .ok()
-        .and_then(|p| p.clone())
-        .map(|(phase, n, total)| {
+        .and_then(|slot| {
+            let (active_ticket, cancel) = slot.as_ref()?;
+            if let Some(expected) = ticket
+                && !expected.is_empty()
+                && active_ticket != expected
+            {
+                return None;
+            }
+            Some(cancel.cancel())
+        })
+        .unwrap_or(false)
+}
+
+pub fn progress_state() -> CoreProgressState {
+    let current = PROGRESS.lock().ok().and_then(|p| p.clone());
+    let cancellable = ACTIVE_CANCEL
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|(_, c)| c.can_cancel()))
+        .unwrap_or(false);
+    match current {
+        Some((phase, downloaded, total)) => {
             let label = match phase.as_str() {
                 "download" => "正在下载",
                 "extract" => "正在解压",
@@ -20,17 +70,36 @@ pub fn progress() -> String {
                 "replace" => "正在替换",
                 s => s,
             };
-            if total > 0 {
+            let text = if total > 0 {
                 format!(
                     "{label}   {:.1} / {:.1} MiB",
-                    n as f64 / 1048576.,
+                    downloaded as f64 / 1048576.,
                     total as f64 / 1048576.
                 )
             } else {
                 label.into()
+            };
+            CoreProgressState {
+                text,
+                phase,
+                downloaded,
+                total,
+                cancellable,
             }
-        })
-        .unwrap_or_else(|| "正在准备核心更新…".into())
+        }
+        None => CoreProgressState {
+            text: "正在准备核心更新…".into(),
+            phase: String::new(),
+            downloaded: 0,
+            total: 0,
+            cancellable,
+        },
+    }
+}
+
+#[allow(dead_code)]
+pub fn progress() -> String {
+    progress_state().text
 }
 async fn detect_installed_version(dir: &Path, target: &Path, fallback: &str) -> Option<String> {
     #[cfg(windows)]
@@ -79,7 +148,24 @@ pub async fn run(
         _ => "SagerNet/sing-box",
     };
     let token = (!get("token").is_empty()).then(|| get("token").to_owned());
-    let info = update::check_core_update(repo.into(), get("channel").into(), token).await?;
+    let (cancel, _guard) = match ticket {
+        Some(t) => {
+            let cancel = update::UpdateCancel::new();
+            if let Ok(mut value) = PROGRESS.lock() {
+                *value = None;
+            }
+            if let Ok(mut slot) = ACTIVE_CANCEL.lock() {
+                *slot = Some((t.to_owned(), cancel.clone()));
+            }
+            (Some(cancel.clone()), Some(ActiveCancelGuard(cancel)))
+        }
+        None => (None, None),
+    };
+    let info = tokio::select! {
+        biased;
+        _ = update::wait_cancel(cancel.as_ref()) => return Err(update::CANCELLED_MESSAGE.into()),
+        res = update::check_core_update(repo.into(), get("channel").into(), token) => res?,
+    };
     Settings::edit(dir, |p| {
         p.core_update_source = get("source").into();
         p.core_update_custom_repo = get("repo").into();
@@ -87,7 +173,7 @@ pub async fn run(
         p.core_update_mirror = get("mirror").into();
         Ok(())
     })?;
-    handle_release(dir, repo, v, info, ticket).await
+    handle_release(dir, repo, v, info, ticket, cancel).await
 }
 
 async fn handle_release(
@@ -96,10 +182,15 @@ async fn handle_release(
     v: &Values,
     info: update::CoreUpdateInfo,
     ticket: Option<&str>,
+    cancel: Option<update::UpdateCancel>,
 ) -> Result<Reply, String> {
     let get = |key: &str| value(v, key);
     let target = PathBuf::from(get("core").trim());
-    let installed = detect_installed_version(dir, &target, get("installed")).await;
+    let installed = tokio::select! {
+        biased;
+        _ = update::wait_cancel(cancel.as_ref()) => return Err(update::CANCELLED_MESSAGE.into()),
+        res = detect_installed_version(dir, &target, get("installed")) => res,
+    };
     let order = installed
         .as_deref()
         .and_then(|cur| update::compare_installed_core(cur, &info.version));
@@ -141,6 +232,7 @@ async fn handle_release(
                 *value = Some((phase.into(), n, total));
             }
         }),
+        cancel,
     };
     let mirror = (!get("mirror").is_empty()).then(|| get("mirror").trim().into());
     if ticket.is_none() {
@@ -163,7 +255,9 @@ async fn handle_release(
             refresh: false,
         });
     }
-    *PROGRESS.lock().unwrap() = None;
+    if let Ok(mut value) = PROGRESS.lock() {
+        *value = None;
+    }
     let result =
         update::platform::perform_core_update(context, &info, &mirror, get("core").trim().into())
             .await?;
@@ -202,7 +296,7 @@ mod tests {
         };
         for (bytes, reinstall) in [(b"MZold!", true), (b"MZnew!", false)] {
             std::fs::write(&core, bytes).unwrap();
-            let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None)
+            let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None, None)
                 .await
                 .unwrap();
             assert_eq!(reply.ticket.is_some(), reinstall, "{}", reply.text);
@@ -211,7 +305,7 @@ mod tests {
                 let mut replaced = info.clone();
                 replaced.asset_digest = format!("sha256:{:x}", Sha256::digest(b"MZnext"));
                 let error =
-                    handle_release(dir.path(), "example/core", &values, replaced, Some(&ticket))
+                    handle_release(dir.path(), "example/core", &values, replaced, Some(&ticket), None)
                         .await
                         .err()
                         .unwrap();
@@ -220,12 +314,12 @@ mod tests {
         }
         std::fs::write(&core, b"MZold!").unwrap();
         values.insert("installed".into(), "1.14.5".into());
-        let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None)
+        let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None, None)
             .await
             .unwrap();
         assert!(reply.ticket.is_none());
         values.insert("installed".into(), "1.14.3".into());
-        let reply = handle_release(dir.path(), "example/core", &values, info, None)
+        let reply = handle_release(dir.path(), "example/core", &values, info, None, None)
             .await
             .unwrap();
         assert!(reply.ticket.is_some() && !reply.text.contains("重新安装"));

@@ -16,6 +16,11 @@ use std::{
 enum Command {
     Tools,
     CoreProgress,
+    CoreProgressState,
+    CancelCoreUpdate {
+        #[serde(default)]
+        ticket: String,
+    },
     NetworkOverview,
     NetworkCacheLoad {
         endpoint: String,
@@ -491,6 +496,11 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
         Command::Format{text}=>json!(crate::editor::format(&text)?),
         Command::Modules{text}=>json!(crate::editor::modules(&text)?.into_iter().map(|(name,range)|json!({"name":name,"start":text[..range.start].encode_utf16().count(),"end":text[..range.end].encode_utf16().count()})).collect::<Vec<_>>()),
         Command::CoreProgress=>json!(crate::core_actions::progress()),
+        Command::CoreProgressState=>json!(crate::core_actions::progress_state()),
+        Command::CancelCoreUpdate{ticket}=>{
+            let key = (!ticket.is_empty()).then_some(ticket.as_str());
+            json!(crate::core_actions::cancel_update(key))
+        }
         Command::NetworkOverview=>crate::tools::network_overview().await,
         Command::NetworkCacheLoad { endpoint, core_started_at } => {
             json!(crate::tools::load_network_cache(&dir, &endpoint, core_started_at))

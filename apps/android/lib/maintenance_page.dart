@@ -111,7 +111,11 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
           }) ??
           '';
     } catch (e) {
-      message = e is PlatformException ? (e.message ?? e.code) : e.toString();
+      message = e is PlatformException
+          ? (e.message ?? e.code)
+          : e is StateError
+          ? e.message
+          : e.toString();
     } finally {
       timer?.cancel();
       downloadTicket = null;
@@ -277,7 +281,11 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
                                     });
                                 }
                               },
-                        child: Text(busy && package == null ? '取消下载' : '稍后'),
+                        child: Text(
+                          busy && package == null
+                              ? (cancelling ? '正在取消…' : '取消下载')
+                              : '稍后',
+                        ),
                       ),
                       FilledButton(
                         onPressed: busy ? null : install,
@@ -350,6 +358,11 @@ class _CoreUpdateDialog extends StatefulWidget {
 class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   bool busy = false;
   bool polling = false;
+  bool cancelling = false;
+  bool cancellable = false;
+  String phase = '';
+  int downloaded = 0;
+  int total = 0;
   String progress = '正在准备核心更新…';
   String error = '';
   Timer? timer;
@@ -360,20 +373,56 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
     super.dispose();
   }
 
+  Future<void> _cancel() async {
+    if (!busy || cancelling || !cancellable) return;
+    setState(() => cancelling = true);
+    try {
+      final cancelled = await configRequest(widget.dir, 'cancel_core_update', {
+        'ticket': widget.ticket,
+      });
+      if (mounted && cancelled != true) {
+        setState(() {
+          cancelling = false;
+          cancellable = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          cancelling = false;
+          error = e is StateError ? e.message : e.toString();
+        });
+      }
+    }
+  }
+
   Future<void> _confirm() async {
     if (busy) return;
     setState(() {
       busy = true;
+      cancelling = false;
+      cancellable = false;
+      phase = '';
+      downloaded = 0;
+      total = 0;
       error = '';
       progress = '正在准备核心更新…';
     });
-    timer = Timer.periodic(const Duration(milliseconds: 350), (_) async {
+    timer = Timer.periodic(const Duration(milliseconds: 250), (_) async {
       if (polling) return;
       polling = true;
       try {
-        final text = await configRequest(widget.dir, 'core_progress');
-        if (mounted && busy && text is String && text.isNotEmpty) {
-          setState(() => progress = text);
+        final state = await configRequest(widget.dir, 'core_progress_state');
+        if (mounted && busy && state is Map) {
+          setState(() {
+            final text = state['text'];
+            if (text is String && text.isNotEmpty) progress = text;
+            phase = state['phase'] as String? ?? '';
+            downloaded = (state['downloaded'] as num?)?.toInt() ?? 0;
+            total = (state['total'] as num?)?.toInt() ?? 0;
+            cancellable = state['cancellable'] == true;
+            if (!cancellable) cancelling = false;
+          });
         }
       } catch (_) {
         timer?.cancel();
@@ -395,6 +444,11 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
       if (mounted) {
         setState(() {
           busy = false;
+          cancelling = false;
+          cancellable = false;
+          phase = '';
+          downloaded = 0;
+          total = 0;
           error = e is StateError ? e.message : e.toString();
         });
       }
@@ -466,9 +520,23 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                       : '更新会先停止核心，替换后自动重启，期间代理短暂中断。',
                   style: TextStyle(fontSize: 14, color: c.muted),
                 ),
+                if (busy) ...[
+                  const SizedBox(height: 6),
+                  LinearProgressIndicator(
+                    value: phase == 'download' && total > 0
+                        ? (downloaded / total).clamp(0.0, 1.0).toDouble()
+                        : null,
+                  ),
+                ],
                 if (error.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Text(error, style: TextStyle(fontSize: 12, color: c.error)),
+                  Text(
+                    error,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: error == '已取消下载' ? c.muted : c.error,
+                    ),
+                  ),
                 ],
                 const SizedBox(height: 14),
                 SizedBox(
@@ -478,12 +546,17 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      if (!busy)
-                        TextButton(
-                          autofocus: true,
-                          onPressed: () => Navigator.pop(context),
-                          child: const Text('稍后'),
+                      TextButton(
+                        autofocus: true,
+                        onPressed: !busy
+                            ? () => Navigator.pop(context)
+                            : (cancellable && !cancelling ? _cancel : null),
+                        child: Text(
+                          !busy
+                              ? '稍后'
+                              : (cancelling ? '正在取消…' : '取消下载'),
                         ),
+                      ),
                       FilledButton(
                         onPressed: busy ? null : _confirm,
                         child: Text(busy ? '更新中…' : '立即更新'),

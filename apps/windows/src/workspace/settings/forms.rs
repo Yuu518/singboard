@@ -300,6 +300,7 @@ impl Workspace {
                                 ticket,
                                 values: values_copy,
                                 busy: false,
+                                cancelling: false,
                                 error: String::new(),
                             });
                         } else {
@@ -2666,11 +2667,19 @@ impl Workspace {
                 ticket,
                 values,
                 busy,
+                cancelling,
                 error,
             } => {
                 let ticket_val = ticket.clone();
+                let cancel_ticket = ticket.clone();
                 let values_val = values.clone();
                 let is_busy = *busy;
+                let is_cancelling = *cancelling;
+                let progress = is_busy.then(crate::core_actions::progress_state);
+                let can_cancel = progress
+                    .as_ref()
+                    .is_some_and(|state| state.cancellable)
+                    && !is_cancelling;
                 div()
                     .flex()
                     .flex_col()
@@ -2707,38 +2716,87 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .line_height(crate::theme::text_px(20.))
-                            .text_color(p.muted())
-                            .child(if is_busy {
-                                crate::core_actions::progress()
-                            } else {
-                                "更新会先停止核心，替换后自动重启，期间代理短暂中断。".into()
-                            }),
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(crate::theme::text_px(20.))
+                                    .text_color(p.muted())
+                                    .child(match &progress {
+                                        Some(state) => state.text.clone(),
+                                        None => "更新会先停止核心，替换后自动重启，期间代理短暂中断。".into(),
+                                    }),
+                            )
+                            .when_some(
+                                progress
+                                    .as_ref()
+                                    .filter(|state| state.phase == "download" && state.total > 0),
+                                |el, state| {
+                                    el.child(
+                                        div().w_full().h(px(5.)).rounded_full().bg(p.fill()).child(
+                                            div()
+                                                .h_full()
+                                                .rounded_full()
+                                                .bg(p.primary_fill())
+                                                .w(relative(
+                                                    (state.downloaded as f32 / state.total.max(1) as f32)
+                                                        .min(1.),
+                                                )),
+                                        ),
+                                    )
+                                },
+                            ),
                     )
                     .when(!error.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(p.danger()).child(error.clone()))
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(if error == crate::commands::update::CANCELLED_MESSAGE {
+                                    p.muted()
+                                } else {
+                                    p.danger()
+                                })
+                                .child(error.clone()),
+                        )
                     })
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .when(!is_busy, |el| {
-                                el.child(
-                                    div()
-                                        .id("dlg-core-cancel")
-                                        .cursor_pointer()
-                                        .px_3()
-                                        .py(px(6.))
-                                        .rounded_lg()
-                                        .hover(|s| s.bg(p.hover()))
-                                        .text_sm()
-                                        .child("稍后")
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.close_settings_dialog(cx);
-                                            cx.notify();
-                                        })),
+                            .child(if is_busy {
+                                action_btn(
+                                    "dlg-core-cancel-download",
+                                    if is_cancelling {
+                                        "正在取消…"
+                                    } else {
+                                        "取消下载"
+                                    },
+                                    !can_cancel,
+                                    p,
+                                )
+                                .when(can_cancel, |b| {
+                                    b.on_click(cx.listener(move |v, _, _, cx| {
+                                        let cancelled =
+                                            crate::core_actions::cancel_update(Some(&cancel_ticket));
+                                        if let Some(SettingsDialog::ConfirmCoreUpdate {
+                                            cancelling,
+                                            ..
+                                        }) = &mut v.settings_layout.dialog
+                                        {
+                                            *cancelling = cancelled;
+                                        }
+                                        cx.notify();
+                                    }))
+                                })
+                            } else {
+                                action_btn("dlg-core-cancel", "稍后", false, p).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.close_settings_dialog(cx);
+                                        cx.notify();
+                                    }),
                                 )
                             })
                             .child(
@@ -2756,14 +2814,17 @@ impl Workspace {
                                     b.on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(SettingsDialog::ConfirmCoreUpdate {
                                             busy,
+                                            cancelling,
                                             error,
                                             ..
                                         }) = &mut v.settings_layout.dialog
                                         {
                                             *busy = true;
+                                            *cancelling = false;
                                             error.clear();
                                         }
                                         let t = ticket_val.clone();
+                                        let drop_ticket = ticket_val.clone();
                                         let vals = values_val.clone();
                                         let job = singboard_core::runtime().spawn(async move {
                                             let dir = crate::service::data_dir()?;
@@ -2781,6 +2842,9 @@ impl Workspace {
                                                     .timer(std::time::Duration::from_millis(120))
                                                     .await;
                                                 if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                                                    crate::core_actions::cancel_update(Some(
+                                                        &drop_ticket,
+                                                    ));
                                                     return;
                                                 }
                                             }
@@ -2801,12 +2865,14 @@ impl Workspace {
                                                         if let Some(
                                                             SettingsDialog::ConfirmCoreUpdate {
                                                                 busy,
+                                                                cancelling,
                                                                 error,
                                                                 ..
                                                             },
                                                         ) = &mut v.settings_layout.dialog
                                                         {
                                                             *busy = false;
+                                                            *cancelling = false;
                                                             *error = e;
                                                         }
                                                     }

@@ -69,6 +69,7 @@ pub(super) enum SettingsDialog {
         ticket: String,
         values: Values,
         busy: bool,
+        cancelling: bool,
         error: String,
     },
 }
@@ -873,6 +874,16 @@ impl Workspace {
         cx.notify();
     }
 
+    fn cancel_panel_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(panel) = self.settings_layout.panel_update.as_mut()
+            && let Some((_, task)) = panel.download.take()
+        {
+            task.abort();
+            panel.error = crate::commands::update::CANCELLED_MESSAGE.into();
+            cx.notify();
+        }
+    }
+
     fn dismiss_panel_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.settings_layout.panel_update.take() {
             if let Some((_, task)) = &panel.download {
@@ -1003,7 +1014,11 @@ impl Workspace {
                 d.child(
                     div()
                         .text_xs()
-                        .text_color(p.danger())
+                        .text_color(if panel.error == crate::commands::update::CANCELLED_MESSAGE {
+                            p.muted()
+                        } else {
+                            p.danger()
+                        })
                         .child(panel.error.clone()),
                 )
             });
@@ -1035,7 +1050,17 @@ impl Workspace {
                 .when(panel.keyboard && panel.key_action == 1, |d| {
                     d.border_1().border_color(p.accent())
                 })
-                .on_click(cx.listener(|v, _, w, cx| v.dismiss_panel_update(w, cx))),
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.settings_layout
+                        .panel_update
+                        .as_ref()
+                        .is_some_and(|p| p.download.is_some())
+                    {
+                        v.cancel_panel_download(cx);
+                    } else {
+                        v.dismiss_panel_update(w, cx);
+                    }
+                })),
             )
             .when(!downloading, |d| {
                 d.child(
@@ -1083,7 +1108,13 @@ impl Workspace {
                         }
                         "enter" | "space" => match panel.key_action {
                             0 => cx.open_url("https://github.com/Yuu518/singboard/releases"),
-                            1 => v.dismiss_panel_update(w, cx),
+                            1 => {
+                                if panel.download.is_some() {
+                                    v.cancel_panel_download(cx);
+                                } else {
+                                    v.dismiss_panel_update(w, cx);
+                                }
+                            }
                             _ => v.confirm_panel_update(cx),
                         },
                         _ => return,

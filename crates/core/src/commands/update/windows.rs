@@ -205,13 +205,22 @@ pub async fn perform_core_update(
     let (dlls, core_hash) = prepare_core(&app, info, mirror).await.map_err(cleanup)?;
 
     // 步骤 3：健全性检查（staging 里 dll 就在 exe 旁边，加载依赖不受影响）
-    let version = probe_core_version(&staged_exe).await.map_err(cleanup)?;
+    let version = tokio::select! {
+        biased;
+        _ = super::wait_cancel(app.cancel.as_ref()) => {
+            return Err(cleanup(super::CANCELLED_MESSAGE.into()));
+        }
+        res = probe_core_version(&staged_exe) => res.map_err(cleanup)?,
+    };
 
     // One consent covers replacement, restart and any rollback.
     let mut files = vec![(CORE_NAME.to_string(), core_hash)];
     for name in dlls {
         let hash = crate::service::helper::sha256_file(&files_dir.join(&name)).map_err(cleanup)?;
         files.push((name, hash));
+    }
+    if let Some(cancel) = &app.cancel {
+        cancel.lock_for_replace().map_err(cleanup)?;
     }
     emit_progress(&app, CORE_PROGRESS_EVENT, "replace", 0, 0);
     let operation = crate::service::admin::Operation::UpdateCore {
@@ -325,6 +334,7 @@ mod tests {
         let app = UpdateContext {
             directory: dir.path().into(),
             progress: Box::new(|_, _, _| {}),
+            cancel: None,
         };
         let installed = dir.path().join(CORE_NAME);
         std::fs::write(&installed, b"old core").unwrap();

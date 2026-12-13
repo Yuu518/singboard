@@ -265,6 +265,9 @@ pub async fn perform_core_update(
 
     prepare_core(&app, info, mirror).await.map_err(cleanup)?;
 
+    if let Some(cancel) = &app.cancel {
+        cancel.lock_for_replace().map_err(cleanup)?;
+    }
     emit_progress(&app, CORE_PROGRESS_EVENT, "replace", 0, 0);
     let staged = staging.join("files").join(CORE_NAME);
     let result = swap_core(&staged, &target).await;

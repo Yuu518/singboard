@@ -6,9 +6,95 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+pub const CANCELLED_MESSAGE: &str = "已取消下载";
+
+const CANCEL_ACTIVE: u8 = 0;
+const CANCEL_CANCELLED: u8 = 1;
+const CANCEL_LOCKED: u8 = 2;
+
+#[derive(Clone)]
+pub struct UpdateCancel {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    notify: tokio::sync::watch::Sender<bool>,
+}
+
+impl UpdateCancel {
+    pub fn new() -> Self {
+        let (notify, _) = tokio::sync::watch::channel(false);
+        Self {
+            state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(CANCEL_ACTIVE)),
+            notify,
+        }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub fn cancel(&self) -> bool {
+        match self.state.compare_exchange(
+            CANCEL_ACTIVE,
+            CANCEL_CANCELLED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let _ = self.notify.send_replace(true);
+                true
+            }
+            Err(CANCEL_CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == CANCEL_CANCELLED
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == CANCEL_ACTIVE
+    }
+
+    pub fn lock_for_replace(&self) -> Result<(), String> {
+        match self.state.compare_exchange(
+            CANCEL_ACTIVE,
+            CANCEL_LOCKED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) | Err(CANCEL_LOCKED) => Ok(()),
+            Err(_) => Err(CANCELLED_MESSAGE.into()),
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.notify.subscribe();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+}
+
+pub(crate) fn check_cancelled(cancel: Option<&UpdateCancel>) -> Result<(), String> {
+    if cancel.is_some_and(UpdateCancel::is_cancelled) {
+        Err(CANCELLED_MESSAGE.into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) async fn wait_cancel(cancel: Option<&UpdateCancel>) {
+    match cancel {
+        Some(c) => c.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 pub struct UpdateContext {
     pub directory: std::path::PathBuf,
     pub progress: Box<dyn Fn(&str, u64, u64) + Send + Sync>,
+    pub cancel: Option<UpdateCancel>,
 }
 
 #[cfg_attr(windows, path = "update/windows.rs")]
@@ -163,6 +249,7 @@ async fn prepare_core(
     info: &CoreUpdateInfo,
     mirror: &Option<String>,
 ) -> Result<(platform::CoreFiles, String), String> {
+    check_cancelled(app.cancel.as_ref())?;
     let staging = app.directory.join("core-update");
     let reusable = {
         let staging = staging.clone();
@@ -179,6 +266,7 @@ async fn prepare_core(
         .await
         .map_err(|e| format!("任务执行失败: {e}"))?
     };
+    check_cancelled(app.cancel.as_ref())?;
     if reusable.is_none() {
         if staging.exists() {
             std::fs::remove_dir_all(&staging).map_err(|e| format!("清理临时目录失败: {e}"))?;
@@ -192,11 +280,12 @@ async fn prepare_core(
             &staging.join(STAGED_ASSET_FILE),
         )
         .await?;
+        check_cancelled(app.cancel.as_ref())?;
         emit_progress(app, CORE_PROGRESS_EVENT, "extract", 0, 0);
     }
     let record_path = app.directory.join(CORE_HASH_RECORD);
     let info = info.clone();
-    tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let files = staging.join("files");
         let extracted = match reusable {
             Some(extracted) => extracted,
@@ -231,10 +320,12 @@ async fn prepare_core(
             }
             core_hash
         };
-        Ok((extracted, core_hash))
+        Ok::<_, String>((extracted, core_hash))
     })
     .await
-    .map_err(|e| format!("任务执行失败: {e}"))?
+    .map_err(|e| format!("任务执行失败: {e}"))??;
+    check_cancelled(app.cancel.as_ref())?;
+    Ok(result)
 }
 
 pub(crate) async fn core_matches_release(
@@ -840,9 +931,13 @@ pub(crate) async fn download_asset_from(
         super::network::build_client(None).map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
     let mut first_error = None;
     for url in urls {
+        check_cancelled(app.cancel.as_ref())?;
         match fetch_to_file(app, event, &client, url, token, expected_size, dest).await {
             Ok(()) => return Ok(()),
             Err(error) => {
+                if app.cancel.as_ref().is_some_and(UpdateCancel::is_cancelled) {
+                    return Err(CANCELLED_MESSAGE.into());
+                }
                 first_error.get_or_insert(error);
             }
         }
@@ -859,6 +954,7 @@ async fn fetch_to_file(
     expected_size: u64,
     dest: &Path,
 ) -> Result<(), String> {
+    check_cancelled(app.cancel.as_ref())?;
     let api = url.starts_with(GITHUB_API);
     let mut request = client.get(url).header("User-Agent", "singboard");
     if api {
@@ -867,10 +963,11 @@ async fn fetch_to_file(
             request = request.bearer_auth(token);
         }
     }
-    let mut resp = request
-        .send()
-        .await
-        .map_err(|e| format!("下载失败: {}", e))?;
+    let mut resp = tokio::select! {
+        biased;
+        _ = wait_cancel(app.cancel.as_ref()) => return Err(CANCELLED_MESSAGE.into()),
+        res = request.send() => res.map_err(|e| format!("下载失败: {}", e))?,
+    };
     if api && resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err(INVALID_TOKEN.into());
     }
@@ -891,9 +988,23 @@ async fn fetch_to_file(
     let mut downloaded: u64 = 0;
     let mut last_emit = Instant::now();
     emit_progress(app, event, "download", 0, total);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断: {}", e))? {
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = wait_cancel(app.cancel.as_ref()) => {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                return Err(CANCELLED_MESSAGE.into());
+            }
+            res = resp.chunk() => res.map_err(|e| format!("下载中断: {}", e))?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > max_size {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
             return Err(format!("下载内容超过预期大小上限（{} 字节）", max_size));
         }
         file.write_all(&chunk)
@@ -903,6 +1014,11 @@ async fn fetch_to_file(
             emit_progress(app, event, "download", downloaded, total);
             last_emit = Instant::now();
         }
+    }
+    if app.cancel.as_ref().is_some_and(UpdateCancel::is_cancelled) {
+        drop(file);
+        let _ = std::fs::remove_file(dest);
+        return Err(CANCELLED_MESSAGE.into());
     }
     file.flush()
         .await
@@ -1426,5 +1542,69 @@ mod tests {
             newest_release(releases).unwrap().tag_name,
             "v1.15.0-alpha.13-Yuu"
         );
+    }
+
+    #[test]
+    fn update_cancel_locks_out_cancellation_once_replace_starts() {
+        let cancel = UpdateCancel::new();
+        assert!(cancel.can_cancel());
+        assert!(!cancel.is_cancelled());
+        cancel.lock_for_replace().unwrap();
+        assert!(!cancel.can_cancel());
+        assert!(!cancel.cancel());
+        assert!(!cancel.is_cancelled());
+
+        let cancelled = UpdateCancel::new();
+        assert!(cancelled.cancel());
+        assert!(cancelled.is_cancelled());
+        assert!(!cancelled.can_cancel());
+        assert_eq!(cancelled.lock_for_replace().unwrap_err(), CANCELLED_MESSAGE);
+    }
+
+    #[tokio::test]
+    async fn cancelling_core_asset_download_removes_partial_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc")
+                .await;
+            let _ = hold_rx.await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("core.asset");
+        let cancel = UpdateCancel::new();
+        let (got_chunk_tx, mut got_chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = UpdateContext {
+            directory: dir.path().to_path_buf(),
+            progress: Box::new(move |phase, downloaded, _| {
+                if phase == "download" && downloaded > 0 {
+                    let _ = got_chunk_tx.send(downloaded);
+                }
+            }),
+            cancel: Some(cancel.clone()),
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}/asset");
+        let task = tokio::spawn(async move {
+            fetch_to_file(&app, CORE_PROGRESS_EVENT, &client, &url, None, 100, &dest).await
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(300), got_chunk_rx.recv()).await;
+        assert!(cancel.cancel());
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, CANCELLED_MESSAGE);
+        assert!(!dir.path().join("core.asset").exists());
+        drop(hold_tx);
     }
 }
