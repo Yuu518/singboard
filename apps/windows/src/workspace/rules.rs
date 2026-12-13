@@ -976,7 +976,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn apply_rules(&mut self, mut next: Vec<Value>) {
+    pub(super) fn apply_rules(&mut self, mut next: Vec<Value>) -> bool {
         if !self.rule_browser.toggling.is_empty() {
             let pending: HashMap<String, bool> = self
                 .rules
@@ -997,6 +997,7 @@ impl Workspace {
                 }
             }
         }
+        let changed = self.rules != next;
         self.rules = next;
         if let Some(inspect) = &mut self.rule_browser.inspect {
             let updated = if let Some(u) = rule_uuid(&inspect.rule).map(str::to_owned) {
@@ -1008,6 +1009,7 @@ impl Workspace {
                 inspect.rule = rule.clone();
             }
         }
+        changed
     }
 
     pub(super) fn rule_matches_query(&self, idx: usize, query: &str) -> bool {

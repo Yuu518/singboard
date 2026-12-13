@@ -1810,6 +1810,22 @@ pub(super) fn linked_proxy_names(
     result
 }
 
+pub(super) fn changed_group_selections(
+    prev: &[singboard_core::clash::Group],
+    next: &[singboard_core::clash::Group],
+) -> Vec<(String, String)> {
+    let previous: HashMap<&str, &str> = prev
+        .iter()
+        .map(|g| (g.name.as_str(), g.now.as_str()))
+        .collect();
+    next.iter()
+        .filter_map(|g| {
+            let old = previous.get(g.name.as_str())?;
+            (*old != g.now.as_str() && !g.now.is_empty()).then(|| (g.name.clone(), g.now.clone()))
+        })
+        .collect()
+}
+
 pub(super) fn ancestor_group_names(
     groups: &[singboard_core::clash::Group],
     group_name: &str,
@@ -1835,8 +1851,8 @@ pub(super) fn ancestor_group_names(
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedDelay, ancestor_group_names, linked_proxy_names, reconcile_group_delays,
-        reconcile_provider_delays,
+        CachedDelay, ancestor_group_names, changed_group_selections, linked_proxy_names,
+        reconcile_group_delays, reconcile_provider_delays,
     };
     use singboard_core::clash::Group;
     use std::collections::HashMap;
@@ -2001,5 +2017,24 @@ mod tests {
         assert_eq!(groups[0].nodes[0].delay, Some(45));
         assert!(!cache.contains_key("Auto"));
         assert!(!cache.contains_key("Global"));
+    }
+
+    #[test]
+    fn changed_group_selections_detects_auto_group_switches() {
+        let prev = vec![
+            group("Auto", "HK-1"),
+            group("Fallback", "JP-1"),
+            group("Proxy", "Auto"),
+        ];
+        let next = vec![
+            group("Auto", "SG-1"),
+            group("Fallback", "JP-1"),
+            group("Proxy", "Auto"),
+            group("NewGroup", "US-1"),
+        ];
+        assert_eq!(
+            changed_group_selections(&prev, &next),
+            vec![("Auto".to_owned(), "SG-1".to_owned())]
+        );
     }
 }

@@ -154,4 +154,57 @@ void main() {
     expect(delays.containsKey('Auto'), isFalse);
     expect(delays.containsKey('Global'), isFalse);
   });
+
+  test('changedGroupSelections detects switched auto groups only', () {
+    final prev = <Item>[
+      {'name': 'Auto', 'now': 'HK-1'},
+      {'name': 'Fallback', 'now': 'JP-1'},
+      {'name': 'Proxy', 'now': 'Auto'},
+    ];
+    final next = <Item>[
+      {'name': 'Auto', 'now': 'SG-1'},
+      {'name': 'Fallback', 'now': 'JP-1'},
+      {'name': 'Proxy', 'now': 'Auto'},
+      {'name': 'NewGroup', 'now': 'US-1'},
+    ];
+    expect(changedGroupSelections(prev, next), [('Auto', 'SG-1')]);
+  });
+
+  test('catalogItemsEqual compares nested proxy group payloads structurally', () {
+    final a = <Item>[
+      {
+        'name': 'Auto',
+        'kind': 'URLTest',
+        'now': 'HK-1',
+        'nodes': [
+          {'name': 'HK-1', 'delay': 40},
+          {'name': 'SG-1', 'delay': 55},
+        ],
+      },
+    ];
+    final same = <Item>[
+      {
+        'name': 'Auto',
+        'kind': 'URLTest',
+        'now': 'HK-1',
+        'nodes': [
+          {'name': 'HK-1', 'delay': 40},
+          {'name': 'SG-1', 'delay': 55},
+        ],
+      },
+    ];
+    final switched = <Item>[
+      {
+        'name': 'Auto',
+        'kind': 'URLTest',
+        'now': 'SG-1',
+        'nodes': [
+          {'name': 'HK-1', 'delay': 40},
+          {'name': 'SG-1', 'delay': 55},
+        ],
+      },
+    ];
+    expect(catalogItemsEqual(a, same), isTrue);
+    expect(catalogItemsEqual(a, switched), isFalse);
+  });
 }

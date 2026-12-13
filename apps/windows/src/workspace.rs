@@ -317,6 +317,9 @@ pub struct Workspace {
     pub(crate) toasts: Option<Entity<toast::ToastHost>>,
     busy: bool,
     refreshing: bool,
+    proxies_silent_inflight: bool,
+    proxies_silent_pending: bool,
+    rules_silent_inflight: bool,
     summary_inflight: bool,
     summary_pending: bool,
     last_summary_read: std::time::Instant,
@@ -353,6 +356,9 @@ impl Workspace {
         self.endpoint_generation += 1;
         self.busy = false;
         self.refreshing = false;
+        self.proxies_silent_inflight = false;
+        self.proxies_silent_pending = false;
+        self.rules_silent_inflight = false;
         self.summary_inflight = false;
         self.summary_pending = false;
         self.updating_providers.clear();
@@ -822,6 +828,9 @@ impl Workspace {
             toasts: None,
             busy: false,
             refreshing: false,
+            proxies_silent_inflight: false,
+            proxies_silent_pending: false,
+            rules_silent_inflight: false,
             summary_inflight: false,
             summary_pending: false,
             last_summary_read: std::time::Instant::now(),
@@ -848,7 +857,7 @@ impl Workspace {
         })
     }
 
-    fn apply_proxies(&mut self, data: Value) {
+    fn apply_proxies(&mut self, data: Value) -> (bool, bool) {
         match serde_json::from_value::<Vec<Group>>(data) {
             Ok(mut groups) => {
                 for group in &mut groups {
@@ -860,13 +869,28 @@ impl Workspace {
                         group.test_url = url.clone();
                     }
                 }
+                let changed_selections = proxies::changed_group_selections(&self.groups, &groups);
+                for (g_name, _) in &changed_selections {
+                    for ancestor in proxies::ancestor_group_names(&groups, g_name) {
+                        if !self.proxy_ui.is_node_testing(&ancestor) {
+                            self.node_delays.remove(&ancestor);
+                        }
+                    }
+                }
                 let testing = &self.proxy_ui;
                 proxies::reconcile_group_delays(&mut groups, &mut self.node_delays, |name| {
                     testing.is_node_testing(name)
                 });
-                self.groups = groups;
+                let prev_groups = std::mem::replace(&mut self.groups, groups);
+                for (g_name, now) in &changed_selections {
+                    self.sync_group_selection_delay(g_name, now);
+                }
+                (prev_groups != self.groups, !changed_selections.is_empty())
             }
-            Err(_) => self.load_error = "代理列表格式无效".into(),
+            Err(_) => {
+                self.load_error = "代理列表格式无效".into();
+                (true, false)
+            }
         }
     }
 
@@ -918,7 +942,7 @@ impl Workspace {
             self.service_checked = Some(std::time::Instant::now());
         }
         if let Some(data) = proxies {
-            self.apply_proxies(data);
+            let _ = self.apply_proxies(data);
             self.last_read = std::time::Instant::now();
         }
         if let Some(data) = providers {
@@ -1264,7 +1288,23 @@ impl Workspace {
         {
             self.refresh_summary(cx);
         }
-        if matches!(
+        if self.page == Page::Proxies && !self.show_providers {
+            if reconnected && self.groups.is_empty() {
+                if !self.refreshing {
+                    self.refresh(cx);
+                }
+            } else if reconnected || self.last_read.elapsed().as_secs() >= 3 {
+                self.refresh_proxies_silent(cx);
+            }
+        } else if self.page == Page::Rules && !self.show_providers {
+            if reconnected && self.rules.is_empty() {
+                if !self.refreshing {
+                    self.refresh(cx);
+                }
+            } else if reconnected || self.last_read.elapsed().as_secs() >= 5 {
+                self.refresh_rules_silent(cx);
+            }
+        } else if matches!(
             self.page,
             Page::Proxies | Page::Rules | Page::Logs | Page::Settings
         ) && !self.refreshing
@@ -1777,6 +1817,9 @@ impl Workspace {
         self.generation += 1;
         self.busy = false;
         self.refreshing = false;
+        self.proxies_silent_inflight = false;
+        self.proxies_silent_pending = false;
+        self.rules_silent_inflight = false;
         self.updating_providers.clear();
         self.updating_all_providers = None;
         self.proxy_ui.clear_testing();
@@ -1982,6 +2025,101 @@ impl Workspace {
         .detach();
     }
 
+    fn refresh_proxies_silent(&mut self, cx: &mut Context<Self>) {
+        if !self.api_enabled || self.page != Page::Proxies || self.show_providers {
+            return;
+        }
+        if self.proxies_silent_inflight {
+            self.proxies_silent_pending = true;
+            return;
+        }
+        self.proxies_silent_inflight = true;
+        self.proxies_silent_pending = false;
+        self.last_read = std::time::Instant::now();
+        let generation = self.generation;
+        let api = self.api.clone();
+        let task =
+            singboard_core::runtime().spawn(async move { api.execute(Command::Proxies).await });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.proxies_silent_inflight = false;
+                match result {
+                    Ok(data) => {
+                        let error_cleared = !this.load_error.is_empty();
+                        this.load_error.clear();
+                        let (changed, selection_changed) = this.apply_proxies(data);
+                        this.check_cached_proxy_fingerprint(cx);
+                        if selection_changed {
+                            this.refresh_summary(cx);
+                        }
+                        if changed || error_cleared {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        if this.groups.is_empty() && this.load_error != error {
+                            this.load_error = error;
+                            cx.notify();
+                        }
+                    }
+                }
+                if this.proxies_silent_pending {
+                    this.proxies_silent_pending = false;
+                    this.refresh_proxies_silent(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_rules_silent(&mut self, cx: &mut Context<Self>) {
+        if !self.api_enabled
+            || self.page != Page::Rules
+            || self.show_providers
+            || self.rules_silent_inflight
+            || self.refreshing
+        {
+            return;
+        }
+        self.rules_silent_inflight = true;
+        self.last_read = std::time::Instant::now();
+        let generation = self.generation;
+        let api = self.api.clone();
+        let task =
+            singboard_core::runtime().spawn(async move { api.execute(Command::Rules).await });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.rules_silent_inflight = false;
+                match result {
+                    Ok(data) => {
+                        let error_cleared = !this.load_error.is_empty();
+                        this.load_error.clear();
+                        let changed =
+                            this.apply_rules(data["rules"].as_array().cloned().unwrap_or_default());
+                        if changed || error_cleared {
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        if this.rules.is_empty() && this.load_error != error {
+                            this.load_error = error;
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.last_read = std::time::Instant::now();
         if self.page == Page::Config {
@@ -2134,11 +2272,15 @@ impl Workspace {
                     }
                     Ok(data) => match command {
                         Command::Proxies => {
-                            this.apply_proxies(data);
+                            let (_, selection_changed) = this.apply_proxies(data);
                             this.check_cached_proxy_fingerprint(cx);
+                            if selection_changed {
+                                this.refresh_summary(cx);
+                            }
                         }
                         Command::Rules => {
-                            this.apply_rules(data["rules"].as_array().cloned().unwrap_or_default());
+                            let _ = this
+                                .apply_rules(data["rules"].as_array().cloned().unwrap_or_default());
                         }
                         Command::ToggleRule { uuid } => {
                             this.rule_browser.toggling.remove(&uuid);
@@ -2490,6 +2632,9 @@ impl Workspace {
         let ipv6 = self.ipv6.then(|| self.ipv6_nodes.contains(selected_name));
         let ancestors = proxies::ancestor_group_names(&self.groups, group_name);
         for target in ancestors {
+            if self.proxy_ui.is_node_testing(&target) {
+                continue;
+            }
             if let Some(v) = ipv6 {
                 if v {
                     self.ipv6_nodes.insert(target.clone());
@@ -2553,6 +2698,7 @@ impl Workspace {
                     }
                 }
                 this.release_proxy_order();
+                this.refresh_proxies_silent(cx);
                 cx.notify();
             });
         })
@@ -2567,6 +2713,7 @@ impl Workspace {
         let Some(group) = self.groups.iter().find(|g| g.name == group_name) else {
             return;
         };
+        let is_auto = !group.kind.eq_ignore_ascii_case("selector");
         let url = group.test_url.clone();
         let mut seen = std::collections::HashSet::new();
         let nodes: Vec<String> = group
@@ -2578,6 +2725,30 @@ impl Workspace {
             .collect();
         if nodes.is_empty() {
             return;
+        }
+        if is_auto {
+            let generation = self.generation;
+            let api = self.api.clone();
+            let req_group = group_name.clone();
+            let req_url = url.clone();
+            let task = singboard_core::runtime().spawn(async move {
+                let _ = api
+                    .execute(Command::GroupDelay {
+                        name: req_group,
+                        url: req_url,
+                        ipv6: false,
+                    })
+                    .await;
+            });
+            cx.spawn(async move |weak, cx| {
+                let _ = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.refresh_proxies_silent(cx);
+                    }
+                });
+            })
+            .detach();
         }
         self.test_nodes_batch(false, group_name, url, nodes, cx);
     }
@@ -2668,6 +2839,7 @@ impl Workspace {
                 } else {
                     this.proxy_ui.testing_groups.remove(&target);
                     this.release_proxy_order();
+                    this.refresh_proxies_silent(cx);
                 }
                 cx.notify();
             });
@@ -2683,6 +2855,9 @@ impl Workspace {
                 self.generation += 1;
                 self.busy = false;
                 self.refreshing = false;
+                self.proxies_silent_inflight = false;
+                self.proxies_silent_pending = false;
+                self.rules_silent_inflight = false;
                 self.updating_providers.clear();
                 self.updating_all_providers = None;
                 self.proxy_ui.clear_testing();

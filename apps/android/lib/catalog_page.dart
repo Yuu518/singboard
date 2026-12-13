@@ -42,6 +42,46 @@ int? serverDelayOfNode(Item node) {
   return null;
 }
 
+List<(String, String)> changedGroupSelections(List<Item> prev, List<Item> next) {
+  final previous = <String, String>{
+    for (final g in prev)
+      if ((g['name']?.toString() ?? '').isNotEmpty)
+        g['name'].toString(): g['now']?.toString() ?? '',
+  };
+  final changed = <(String, String)>[];
+  for (final g in next) {
+    final name = g['name']?.toString() ?? '';
+    final now = g['now']?.toString() ?? '';
+    if (name.isEmpty || now.isEmpty) continue;
+    final old = previous[name];
+    if (old != null && old != now) {
+      changed.add((name, now));
+    }
+  }
+  return changed;
+}
+
+bool catalogItemsEqual(dynamic a, dynamic b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!catalogItemsEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || !catalogItemsEqual(a[key], b[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a == b;
+}
+
 void reconcileLoadedDelays({
   required Map<String, int?> delays,
   required Map<String, int?> failedBaselines,
@@ -258,7 +298,7 @@ class CatalogPage extends StatefulWidget {
   State<CatalogPage> createState() => _CatalogPageState();
 }
 
-class _CatalogPageState extends State<CatalogPage> {
+class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   static const _fieldLabels = <String, String>{
     'domain': '域名',
     'domain_suffix': '域名后缀',
@@ -423,6 +463,10 @@ class _CatalogPageState extends State<CatalogPage> {
   Timer? undoTimer;
   Timer? ruleTimer;
   Timer? ageTimer;
+  Timer? pollTimer;
+  bool _appPaused = false;
+  bool _silentInflight = false;
+  bool _silentPending = false;
   int matchRevision = 0;
   Set<String> matched = {};
   final togglingRules = <String>{};
@@ -468,6 +512,7 @@ class _CatalogPageState extends State<CatalogPage> {
     query = '';
     _searchCtrl.clear();
     _syncAgeTimer();
+    _syncPollTimer();
     if (!widget.proxies) scheduleMatch();
     final target = providers ? _providerScrollOffset : _mainScrollOffset;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -484,10 +529,48 @@ class _CatalogPageState extends State<CatalogPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final life = WidgetsBinding.instance.lifecycleState;
+    _appPaused = life == AppLifecycleState.paused ||
+        life == AppLifecycleState.hidden ||
+        life == AppLifecycleState.detached;
     providers = widget.showProviders;
     sortByLatency = widget.preferences['proxySortLatency'] == true;
     expanded.addAll((widget.preferences['expandedProxyGroups'] as List? ?? []).whereType<String>());
     if (widget.enabled) load();
+    _syncPollTimer();
+  }
+
+  void _syncPollTimer() {
+    pollTimer?.cancel();
+    pollTimer = null;
+    if (!mounted || _appPaused || !widget.enabled || !widget.active || providers) {
+      return;
+    }
+    final interval = widget.proxies
+        ? const Duration(seconds: 3)
+        : const Duration(seconds: 5);
+    pollTimer = Timer.periodic(interval, (_) {
+      unawaited(_refreshItemsSilent());
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (!_appPaused) return;
+      _appPaused = false;
+      _syncPollTimer();
+      if (widget.enabled && widget.active && !providers) {
+        unawaited(_refreshItemsSilent());
+      }
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      if (_appPaused) return;
+      _appPaused = true;
+      _syncPollTimer();
+    }
   }
 
   void _syncAgeTimer() {
@@ -524,6 +607,8 @@ class _CatalogPageState extends State<CatalogPage> {
         widget.endpoint != old.endpoint || widget.secret != old.secret;
     if (endpointChanged || widget.reconnectGeneration != old.reconnectGeneration) {
       _resetTesting();
+      _silentInflight = false;
+      _silentPending = false;
       togglingRules.clear();
       providerUpdateGeneration++;
       updatingProviders.clear();
@@ -548,20 +633,143 @@ class _CatalogPageState extends State<CatalogPage> {
     if (widget.active != old.active) {
       _syncAgeTimer();
     }
+    if (widget.enabled != old.enabled ||
+        widget.active != old.active ||
+        widget.showProviders != old.showProviders ||
+        endpointChanged ||
+        widget.reconnectGeneration != old.reconnectGeneration) {
+      _syncPollTimer();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     undoTimer?.cancel();
     ruleTimer?.cancel();
     ageTimer?.cancel();
+    pollTimer?.cancel();
     _scrollCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
 
+  void _prepareLoadedItems(List<Item> next) {
+    if (widget.proxies) {
+      final urls = widget.preferences['groupTestUrls'] as Map?;
+      for (final group in next) {
+        final url =
+            urls?[group['name']] ?? widget.preferences['latencyTestUrl'];
+        if (url is String && url.isNotEmpty) group['test_url'] = url;
+      }
+    } else if (togglingRules.isNotEmpty) {
+      final pending = <String, bool>{
+        for (final item in items)
+          if (togglingRules.contains(_ruleUuid(item)))
+            _ruleUuid(item): _isRuleDisabled(item),
+      };
+      for (final item in next) {
+        final u = _ruleUuid(item);
+        if (pending.containsKey(u)) item['disabled'] = pending[u];
+      }
+    }
+  }
+
+  bool _applyLoadedProxies(List<Item> next, List<Item> nextProviders) {
+    final changedSelections = changedGroupSelections(items, next);
+    for (final (gName, _) in changedSelections) {
+      for (final ancestor in _ancestorGroupNamesIn(next, gName)) {
+        if (!_isNodeTesting(ancestor)) {
+          delays.remove(ancestor);
+          _failedDelayBaselines.remove(ancestor);
+        }
+      }
+    }
+    items = next;
+    reconcileLoadedDelays(
+      delays: delays,
+      failedBaselines: _failedDelayBaselines,
+      groups: next,
+      providers: nextProviders,
+      isTesting: _isNodeTesting,
+    );
+    for (final (gName, now) in changedSelections) {
+      for (final g in items) {
+        if (g['name']?.toString() == gName) {
+          _syncGroupSelectionDelay(g, now);
+          break;
+        }
+      }
+    }
+    return changedSelections.isNotEmpty;
+  }
+
+  Future<void> _refreshItemsSilent() async {
+    if (!mounted || !widget.enabled || !widget.active || providers) return;
+    if (_silentInflight) {
+      _silentPending = true;
+      return;
+    }
+    _silentInflight = true;
+    _silentPending = false;
+    final revision = generation;
+    final ep = widget.endpoint;
+    final sec = widget.secret;
+    try {
+      final op = widget.proxies ? 'proxies' : 'rules';
+      final response = await clashRequest(ep, sec, op);
+      if (!mounted ||
+          revision != generation ||
+          ep != widget.endpoint ||
+          sec != widget.secret) {
+        return;
+      }
+      final next = ((widget.proxies ? response : response['rules']) as List)
+          .cast<Item>();
+      _prepareLoadedItems(next);
+      if (widget.proxies) {
+        final selectionChanged =
+            changedGroupSelections(items, next).isNotEmpty;
+        if (!catalogItemsEqual(items, next) ||
+            selectionChanged ||
+            error.isNotEmpty) {
+          setState(() {
+            _applyLoadedProxies(next, providerItems);
+            error = '';
+          });
+          _syncTabMeta();
+          if (selectionChanged) {
+            widget.onProxyChanged?.call();
+          }
+        }
+      } else if (!catalogItemsEqual(items, next) || error.isNotEmpty) {
+        setState(() {
+          items = next;
+          error = '';
+        });
+        _syncTabMeta();
+        if (query.isNotEmpty) scheduleMatch();
+      }
+    } catch (_) {
+    } finally {
+      _silentInflight = false;
+      if (_silentPending &&
+          mounted &&
+          revision == generation &&
+          ep == widget.endpoint &&
+          sec == widget.secret &&
+          widget.enabled &&
+          widget.active &&
+          !providers) {
+        _silentPending = false;
+        unawaited(_refreshItemsSilent());
+      }
+    }
+  }
+
   Future<void> load({bool silent = false}) async {
     final revision = ++generation;
+    _silentPending = false;
     if (!silent) {
       setState(() {
         busy = true;
@@ -574,14 +782,7 @@ class _CatalogPageState extends State<CatalogPage> {
       if (!mounted || revision != generation) return;
       final next = ((widget.proxies ? response : response['rules']) as List)
           .cast<Item>();
-      if (widget.proxies) {
-        final urls = widget.preferences['groupTestUrls'] as Map?;
-        for (final group in next) {
-          final url =
-              urls?[group['name']] ?? widget.preferences['latencyTestUrl'];
-          if (url is String && url.isNotEmpty) group['test_url'] = url;
-        }
-      }
+      _prepareLoadedItems(next);
       List<Item> nextProviders = providerItems;
       var providerApiReady = providersAvailable;
       try {
@@ -603,27 +804,12 @@ class _CatalogPageState extends State<CatalogPage> {
         }
       }
       if (!mounted || revision != generation) return;
+      var selectionChanged = false;
       setState(() {
-        if (!widget.proxies && togglingRules.isNotEmpty) {
-          final pending = <String, bool>{
-            for (final item in items)
-              if (togglingRules.contains(_ruleUuid(item)))
-                _ruleUuid(item): _isRuleDisabled(item),
-          };
-          for (final item in next) {
-            final u = _ruleUuid(item);
-            if (pending.containsKey(u)) item['disabled'] = pending[u];
-          }
-        }
-        items = next;
         if (widget.proxies) {
-          reconcileLoadedDelays(
-            delays: delays,
-            failedBaselines: _failedDelayBaselines,
-            groups: next,
-            providers: nextProviders,
-            isTesting: _isNodeTesting,
-          );
+          selectionChanged = _applyLoadedProxies(next, nextProviders);
+        } else {
+          items = next;
         }
         providerItems = nextProviders;
         providersAvailable = providerApiReady;
@@ -636,6 +822,10 @@ class _CatalogPageState extends State<CatalogPage> {
       });
       _syncTabMeta();
       _syncAgeTimer();
+      _syncPollTimer();
+      if (selectionChanged) {
+        widget.onProxyChanged?.call();
+      }
       if (!widget.proxies && query.isNotEmpty) scheduleMatch();
     } catch (e) {
       if (mounted && revision == generation && !silent) {
@@ -876,9 +1066,33 @@ class _CatalogPageState extends State<CatalogPage> {
     }
   }
 
+  Future<void> _triggerAutoGroupDelay(
+    String groupName,
+    String url,
+    int runGen,
+  ) async {
+    final ep = widget.endpoint;
+    final sec = widget.secret;
+    try {
+      await clashRequest(ep, sec, 'group_delay', {
+        'name': groupName,
+        'url': url,
+        'ipv6': false,
+      });
+    } catch (_) {}
+    if (!mounted ||
+        runGen != testGeneration ||
+        ep != widget.endpoint ||
+        sec != widget.secret) {
+      return;
+    }
+    unawaited(_refreshItemsSilent());
+  }
+
   Future<void> testGroup(Item group) async {
     final gName = group['name'].toString();
     if (testingGroups.containsKey(gName)) return;
+    final isAuto = (group['kind']?.toString() ?? '').toLowerCase() != 'selector';
     final rawNodes = (group['nodes'] as List? ?? []).cast<Item>();
     final seen = <String>{};
     final nodes = <String>[];
@@ -888,11 +1102,15 @@ class _CatalogPageState extends State<CatalogPage> {
       if (name.isNotEmpty && seen.add(name)) nodes.add(name);
     }
     if (nodes.isEmpty) return;
+    final url = group['test_url']?.toString() ?? '';
     _holdOrder(group);
+    if (isAuto) {
+      unawaited(_triggerAutoGroupDelay(gName, url, testGeneration));
+    }
     await _testNodesBatch(
       isProvider: false,
       target: gName,
-      url: group['test_url']?.toString() ?? '',
+      url: url,
       nodes: nodes,
     );
   }
@@ -982,6 +1200,9 @@ class _CatalogPageState extends State<CatalogPage> {
         _releaseOrder(target);
       }
     });
+    if (!isProvider) {
+      unawaited(_refreshItemsSilent());
+    }
   }
 
   Future<void> testNode(String testUrl, String nodeName, {Item? group}) async {
@@ -1022,6 +1243,9 @@ class _CatalogPageState extends State<CatalogPage> {
           _unmarkNodeTesting(nodeName);
           if (group != null) _releaseOrder(group['name'].toString());
         });
+        if (group != null) {
+          unawaited(_refreshItemsSilent());
+        }
       }
     }
   }
@@ -1063,7 +1287,7 @@ class _CatalogPageState extends State<CatalogPage> {
     return result;
   }
 
-  List<String> _ancestorGroupNames(String groupName) {
+  List<String> _ancestorGroupNamesIn(List<Item> source, String groupName) {
     final visited = <String>{groupName};
     final queue = <String>[groupName];
     final result = <String>[groupName];
@@ -1071,7 +1295,7 @@ class _CatalogPageState extends State<CatalogPage> {
     var idx = 0;
     while (idx < queue.length) {
       final target = queue[idx++];
-      for (final g in items) {
+      for (final g in source) {
         if (g['now']?.toString() == target) {
           final gName = g['name']?.toString() ?? '';
           if (gName.isNotEmpty && visited.add(gName)) {
@@ -1083,6 +1307,9 @@ class _CatalogPageState extends State<CatalogPage> {
     }
     return result;
   }
+
+  List<String> _ancestorGroupNames(String groupName) =>
+      _ancestorGroupNamesIn(items, groupName);
 
   int? _serverDelayByName(String name) {
     for (final group in items) {
@@ -1150,6 +1377,7 @@ class _CatalogPageState extends State<CatalogPage> {
     final ipv6Enabled = widget.preferences['ipv6TestEnabled'] == true;
     final isV6 = v6Nodes.contains(nodeName);
     for (final target in _ancestorGroupNames(gName)) {
+      if (_isNodeTesting(target)) continue;
       if (delay == 0) {
         if (!_failedDelayBaselines.containsKey(target)) {
           final cached = delays[target];
