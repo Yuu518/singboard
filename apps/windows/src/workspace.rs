@@ -181,6 +181,17 @@ impl ApiState {
     }
 }
 
+const PROVIDER_UPDATE_CONCURRENCY: usize = 6;
+
+#[derive(Default)]
+pub(super) struct ProviderUpdateState {
+    pub(super) updating: std::collections::HashSet<String>,
+    pub(super) all: Option<(usize, usize)>,
+    refresh_inflight: bool,
+    refresh_pending: bool,
+    refresh_pending_final: bool,
+}
+
 pub struct Workspace {
     pub custom_wallpaper: bool,
     pub glass_tint: f32,
@@ -228,8 +239,8 @@ pub struct Workspace {
     rules: Vec<Value>,
     rule_browser: rules::RuleBrowser,
     providers: Vec<(String, Value)>,
-    updating_providers: std::collections::HashSet<String>,
-    updating_all_providers: Option<(usize, usize)>,
+    proxy_provider_updates: ProviderUpdateState,
+    rule_provider_updates: ProviderUpdateState,
     show_providers: bool,
     snapshot: Option<Arc<Value>>,
     closed: VecDeque<Value>,
@@ -361,8 +372,8 @@ impl Workspace {
         self.rules_silent_inflight = false;
         self.summary_inflight = false;
         self.summary_pending = false;
-        self.updating_providers.clear();
-        self.updating_all_providers = None;
+        self.proxy_provider_updates = ProviderUpdateState::default();
+        self.rule_provider_updates = ProviderUpdateState::default();
         self.proxy_ui.clear_testing();
         self.node_delays.clear();
         self.ipv6_nodes.clear();
@@ -834,8 +845,8 @@ impl Workspace {
             summary_inflight: false,
             summary_pending: false,
             last_summary_read: std::time::Instant::now(),
-            updating_providers: std::collections::HashSet::new(),
-            updating_all_providers: None,
+            proxy_provider_updates: ProviderUpdateState::default(),
+            rule_provider_updates: ProviderUpdateState::default(),
             segment_sliders: std::cell::RefCell::new(std::collections::HashMap::new()),
             generation: 0,
             endpoint_generation: 0,
@@ -1820,8 +1831,6 @@ impl Workspace {
         self.proxies_silent_inflight = false;
         self.proxies_silent_pending = false;
         self.rules_silent_inflight = false;
-        self.updating_providers.clear();
-        self.updating_all_providers = None;
         self.proxy_ui.clear_testing();
         self.show_providers = false;
         if self.filter.is_none() {
@@ -2379,19 +2388,115 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn provider_update_state(&self, proxies: bool) -> &ProviderUpdateState {
+        if proxies {
+            &self.proxy_provider_updates
+        } else {
+            &self.rule_provider_updates
+        }
+    }
+
+    fn provider_update_state_mut(&mut self, proxies: bool) -> &mut ProviderUpdateState {
+        if proxies {
+            &mut self.proxy_provider_updates
+        } else {
+            &mut self.rule_provider_updates
+        }
+    }
+
+    fn is_provider_page(&self, proxies: bool) -> bool {
+        if proxies {
+            self.page == Page::Proxies
+        } else {
+            self.page == Page::Rules
+        }
+    }
+
     fn apply_providers(&mut self, data: Value, proxies: bool, cx: &mut Context<Self>) {
+        if !self.is_provider_page(proxies) {
+            return;
+        }
         self.set_providers(data, proxies);
         if !proxies && self.page == Page::Rules {
             self.schedule_rule_search(cx);
         }
     }
 
-    pub(super) fn update_provider(&mut self, proxies: bool, name: String, cx: &mut Context<Self>) {
-        if self.updating_all_providers.is_some() || self.updating_providers.contains(&name) {
+    fn refresh_providers_coalesced(
+        &mut self,
+        proxies: bool,
+        endpoint_generation: u64,
+        final_sync: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.provider_update_state_mut(proxies);
+        if state.refresh_inflight {
+            state.refresh_pending = true;
+            state.refresh_pending_final |= final_sync;
             return;
         }
-        self.updating_providers.insert(name.clone());
-        let generation = self.generation;
+        state.refresh_inflight = true;
+        state.refresh_pending = false;
+        state.refresh_pending_final = false;
+        let api = self.api.clone();
+        let list_cmd = if proxies {
+            Command::ProxyProviders
+        } else {
+            Command::RuleProviders
+        };
+        let task = singboard_core::runtime().spawn(async move { api.execute(list_cmd).await });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                if this.endpoint_generation != endpoint_generation {
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        if this.is_provider_page(proxies) {
+                            this.set_providers(data, proxies);
+                            if final_sync && !proxies {
+                                this.schedule_rule_search(cx);
+                            }
+                        }
+                        if final_sync
+                            && proxies
+                            && this.page == Page::Proxies
+                            && !this.show_providers
+                        {
+                            this.refresh_proxies_silent(cx);
+                        }
+                    }
+                    Err(_) if final_sync && this.is_provider_page(proxies) => {
+                        this.refresh(cx);
+                    }
+                    Err(_) => {}
+                }
+                let state = this.provider_update_state_mut(proxies);
+                state.refresh_inflight = false;
+                let pending = std::mem::take(&mut state.refresh_pending);
+                let pending_final = std::mem::take(&mut state.refresh_pending_final);
+                if pending {
+                    this.refresh_providers_coalesced(
+                        proxies,
+                        endpoint_generation,
+                        pending_final,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn update_provider(&mut self, proxies: bool, name: String, cx: &mut Context<Self>) {
+        let state = self.provider_update_state_mut(proxies);
+        if state.all.is_some() || state.updating.contains(&name) {
+            return;
+        }
+        state.updating.insert(name.clone());
+        let endpoint_generation = self.endpoint_generation;
         let api = self.api.clone();
         let command = if proxies {
             Command::UpdateProxyProvider { name: name.clone() }
@@ -2411,13 +2516,22 @@ impl Workspace {
         cx.spawn(async move |weak, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.endpoint_generation != endpoint_generation {
                     return;
                 }
-                this.updating_providers.remove(&name);
+                this.provider_update_state_mut(proxies).updating.remove(&name);
                 match result {
-                    Ok(Some(data)) => this.apply_providers(data, proxies, cx),
-                    Ok(None) => this.refresh(cx),
+                    Ok(Some(data)) => {
+                        this.apply_providers(data, proxies, cx);
+                        if proxies && this.page == Page::Proxies && !this.show_providers {
+                            this.refresh_proxies_silent(cx);
+                        }
+                    }
+                    Ok(None) => {
+                        if this.is_provider_page(proxies) {
+                            this.refresh(cx);
+                        }
+                    }
                     Err(error) => this.message(error, true, cx),
                 }
                 cx.notify();
@@ -2433,50 +2547,66 @@ impl Workspace {
         names: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.updating_all_providers.is_some()
-            || !self.updating_providers.is_empty()
-            || names.is_empty()
-        {
+        let state = self.provider_update_state_mut(proxies);
+        if state.all.is_some() || !state.updating.is_empty() || names.is_empty() {
             return;
         }
         let total = names.len();
-        self.updating_all_providers = Some((0, total));
+        state.all = Some((0, total));
         for name in &names {
-            self.updating_providers.insert(name.clone());
+            state.updating.insert(name.clone());
         }
-        let generation = self.generation;
+        let endpoint_generation = self.endpoint_generation;
         let api = self.api.clone();
-        let list_cmd = if proxies {
-            Command::ProxyProviders
-        } else {
-            Command::RuleProviders
-        };
+        let queue = Arc::new(std::sync::Mutex::new(VecDeque::from(names)));
+        let workers = total.min(PROVIDER_UPDATE_CONCURRENCY);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Result<(), String>)>();
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let api = api.clone();
+            let tx = tx.clone();
+            singboard_core::runtime().spawn(async move {
+                loop {
+                    let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(name) = next else {
+                        break;
+                    };
+                    let cmd = if proxies {
+                        Command::UpdateProxyProvider { name: name.clone() }
+                    } else {
+                        Command::UpdateRuleProvider { name: name.clone() }
+                    };
+                    let step = api.execute(cmd).await.map(|_| ());
+                    if tx.send((name, step)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
         cx.spawn(async move |weak, cx| {
             let mut failures = Vec::new();
-            for name in names {
-                let api_req = api.clone();
-                let req_name = name.clone();
-                let cmd = if proxies {
-                    Command::UpdateProxyProvider { name: req_name }
-                } else {
-                    Command::UpdateRuleProvider { name: req_name }
-                };
-                let step = singboard_core::runtime()
-                    .spawn(async move { api_req.execute(cmd).await })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
+            let mut any_succeeded = false;
+            while let Some((name, step)) = rx.recv().await {
+                let ok = step.is_ok();
                 if let Err(e) = step {
                     failures.push(format!("{name} · {e}"));
+                } else {
+                    any_succeeded = true;
                 }
                 let mut alive = false;
                 let _ = weak.update(cx, |this, cx| {
-                    if this.generation != generation {
+                    if this.endpoint_generation != endpoint_generation {
                         return;
                     }
                     alive = true;
-                    this.updating_providers.remove(&name);
-                    if let Some((done, total)) = &mut this.updating_all_providers {
+                    let state = this.provider_update_state_mut(proxies);
+                    state.updating.remove(&name);
+                    if let Some((done, total)) = &mut state.all {
                         *done = (*done + 1).min(*total);
+                    }
+                    if ok {
+                        this.refresh_providers_coalesced(proxies, endpoint_generation, false, cx);
                     }
                     cx.notify();
                 });
@@ -2484,21 +2614,15 @@ impl Workspace {
                     return;
                 }
             }
-            let list = singboard_core::runtime()
-                .spawn(async move { api.execute(list_cmd).await })
-                .await
-                .ok()
-                .and_then(Result::ok);
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.endpoint_generation != endpoint_generation {
                     return;
                 }
-                this.updating_all_providers = None;
-                this.updating_providers.clear();
-                if let Some(data) = list {
-                    this.apply_providers(data, proxies, cx);
-                } else {
-                    this.refresh(cx);
+                let state = this.provider_update_state_mut(proxies);
+                state.all = None;
+                state.updating.clear();
+                if any_succeeded {
+                    this.refresh_providers_coalesced(proxies, endpoint_generation, true, cx);
                 }
                 if !failures.is_empty() {
                     this.message(failures.join("\n"), true, cx);
@@ -2858,8 +2982,6 @@ impl Workspace {
                 self.proxies_silent_inflight = false;
                 self.proxies_silent_pending = false;
                 self.rules_silent_inflight = false;
-                self.updating_providers.clear();
-                self.updating_all_providers = None;
                 self.proxy_ui.clear_testing();
                 self.show_providers = !self.show_providers;
                 if self.page == Page::Rules {

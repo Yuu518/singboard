@@ -1405,10 +1405,11 @@ impl Workspace {
                             })
                             .map(|(name, _)| name.clone())
                             .collect();
-                        let progress = self.updating_all_providers;
+                        let update_state = self.provider_update_state(false);
+                        let progress = update_state.all;
                         let spinning = progress.is_some();
                         let disabled = spinning
-                            || !self.updating_providers.is_empty()
+                            || !update_state.updating.is_empty()
                             || names.is_empty();
                         let label = match progress {
                             Some((done, total)) => format!("更新中 {done}/{total}"),
@@ -1832,10 +1833,12 @@ impl Workspace {
                                                             ),
                                                     );
                                                 if !is_inline {
+                                                    let update_state =
+                                                        this.provider_update_state(false);
                                                     let updating =
-                                                        this.updating_providers.contains(name);
+                                                        update_state.updating.contains(name);
                                                     let disabled = updating
-                                                        || this.updating_all_providers.is_some();
+                                                        || update_state.all.is_some();
                                                     line = line.child(
                                                         div()
                                                             .id(("rp-update", i))

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:singboard_native/catalog_page.dart';
@@ -206,5 +208,82 @@ void main() {
     ];
     expect(catalogItemsEqual(a, same), isTrue);
     expect(catalogItemsEqual(a, switched), isFalse);
+  });
+
+  test('runProviderUpdatePool runs sliding concurrency and reports fastest first', () async {
+    final names = [for (var i = 0; i < 8; i++) 'p$i'];
+    final completers = {for (final n in names) n: Completer<void>()};
+    final started = <String>[];
+    final finished = <String>[];
+    final errors = <String, Object?>{};
+    var active = 0;
+    var peak = 0;
+
+    final poolFuture = runProviderUpdatePool(
+      names,
+      concurrency: 6,
+      task: (name) async {
+        started.add(name);
+        active++;
+        if (active > peak) peak = active;
+        try {
+          await completers[name]!.future;
+        } finally {
+          active--;
+        }
+      },
+      onItemDone: (name, err) {
+        finished.add(name);
+        errors[name] = err;
+      },
+      isCancelled: () => false,
+    );
+
+    await Future<void>.delayed(Duration.zero);
+    expect(started, ['p0', 'p1', 'p2', 'p3', 'p4', 'p5']);
+    expect(peak, 6);
+
+    completers['p3']!.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(finished, ['p3']);
+    expect(started, ['p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+
+    completers['p1']!.completeError('boom');
+    await Future<void>.delayed(Duration.zero);
+    expect(finished, ['p3', 'p1']);
+    expect(errors['p1'], 'boom');
+    expect(started.length, 8);
+
+    for (final n in ['p0', 'p2', 'p4', 'p5', 'p6', 'p7']) {
+      completers[n]!.complete();
+    }
+    await poolFuture;
+    expect(finished.length, 8);
+    expect(peak, 6);
+  });
+
+  testWidgets('GlassBackdropActionPill renders tooltip, semantics, and tap state', (
+    tester,
+  ) async {
+    var tapped = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: GlassBackdropActionPill(
+              icon: const SizedBox(width: 13, height: 13),
+              label: '全部更新',
+              tooltip: '更新全部规则提供商',
+              onTap: () => tapped++,
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('全部更新'), findsOneWidget);
+    expect(find.byType(Tooltip), findsOneWidget);
+    await tester.tap(find.text('全部更新'));
+    await tester.pumpAndSettle();
+    expect(tapped, 1);
   });
 }

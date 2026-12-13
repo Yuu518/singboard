@@ -162,6 +162,134 @@ class GlassCapsulePill extends StatelessWidget {
   }
 }
 
+class GlassBackdropActionPill extends StatelessWidget {
+  final Widget icon;
+  final String label;
+  final bool active;
+  final bool disabled;
+  final String? tooltip;
+  final String? semanticsLabel;
+  final VoidCallback? onTap;
+
+  const GlassBackdropActionPill({
+    super.key,
+    required this.icon,
+    required this.label,
+    this.active = false,
+    this.disabled = false,
+    this.tooltip,
+    this.semanticsLabel,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final scope = GlassScope.of(context);
+    final t = scope.tint.clamp(0.0, 1.0);
+    final lens = _glassLensStrength(t);
+    final fg = active ? c.selectionInk : c.ink;
+    final baseBg = scope.hasWallpaper
+        ? c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark))
+        : (c.dark ? const Color(0x42121724) : const Color(0x52FFFFFF));
+    final bg = active ? Color.alphaBlend(c.primarySoft, baseBg) : baseBg;
+    final rimPainter = _GlassRimPainter(
+      radius: 999,
+      dark: c.dark,
+      darkMix: scope.darkMix,
+      specular: lens,
+      borderColor: active ? c.selectionBorder.withValues(alpha: 0.6) : null,
+    );
+    final interactive = !disabled && onTap != null;
+    final inner = CustomPaint(
+      foregroundPainter: rimPainter,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(999),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: bg,
+            image: scope.hasWallpaper ? scope.grain : null,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(999),
+              onTap: interactive ? onTap : null,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 32),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 5,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    icon,
+                    const SizedBox(width: 5),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.2,
+                        fontWeight: FontWeight.w500,
+                        color: fg,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final wallpaper = scope.blurredWallpaper;
+    final glass = wallpaper != null
+        ? _WallpaperGlass(
+            image: wallpaper,
+            prevImage: scope.prevBlurredWallpaper,
+            radius: 999,
+            tint: t,
+            refract: true,
+            child: inner,
+          )
+        : inner;
+    Widget pill = Opacity(
+      opacity: !active && disabled ? 0.45 : 1.0,
+      child: _GlassPressScale(
+        enabled: interactive,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            boxShadow: [
+              BoxShadow(
+                color: c.dark
+                    ? const Color(0x61000000)
+                    : const Color(0x1F000000),
+                offset: const Offset(0, 2),
+                blurRadius: 10,
+                spreadRadius: -3,
+              ),
+            ],
+          ),
+          child: glass,
+        ),
+      ),
+    );
+    if (tooltip != null && tooltip!.isNotEmpty) {
+      pill = Tooltip(message: tooltip!, child: pill);
+    }
+    return Semantics(
+      button: true,
+      enabled: interactive,
+      label: semanticsLabel ?? tooltip ?? label,
+      child: pill,
+    );
+  }
+}
+
 class _GlassPressScale extends StatefulWidget {
   final Widget child;
   final bool enabled;

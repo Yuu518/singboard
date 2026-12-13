@@ -10,6 +10,37 @@ import 'config_page.dart' show configDirectory;
 
 typedef Item = Map<String, dynamic>;
 
+const int providerUpdateConcurrency = 6;
+
+Future<void> runProviderUpdatePool(
+  List<String> names, {
+  int concurrency = providerUpdateConcurrency,
+  required Future<void> Function(String name) task,
+  required void Function(String name, Object? error) onItemDone,
+  required bool Function() isCancelled,
+}) async {
+  if (names.isEmpty) return;
+  var nextIndex = 0;
+  final limit = concurrency < 1 ? 1 : concurrency;
+  final workerCount = names.length < limit ? names.length : limit;
+  Future<void> worker() async {
+    while (!isCancelled()) {
+      if (nextIndex >= names.length) return;
+      final name = names[nextIndex++];
+      Object? err;
+      try {
+        await task(name);
+      } catch (e) {
+        err = e;
+      }
+      if (isCancelled()) return;
+      onItemDone(name, err);
+    }
+  }
+
+  await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+}
+
 DateTime? _parseUpdatedAt(dynamic raw) {
   final iso = raw?.toString().trim() ?? '';
   if (iso.isEmpty) return null;
@@ -478,6 +509,8 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   final updatingProviders = <String>{};
   (int, int)? updatingAllProviders;
   int providerUpdateGeneration = 0;
+  bool _providerRefreshInflight = false;
+  bool _providerRefreshPending = false;
   bool preExpanded = false;
   int generation = 0;
   String query = '', error = '';
@@ -613,6 +646,8 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
       providerUpdateGeneration++;
       updatingProviders.clear();
       updatingAllProviders = null;
+      _providerRefreshInflight = false;
+      _providerRefreshPending = false;
       if (endpointChanged) {
         delays.clear();
         _failedDelayBaselines.clear();
@@ -987,6 +1022,48 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _refreshProvidersCoalesced(
+    int runGen,
+    String endpoint,
+    String secret,
+  ) async {
+    if (_providerRefreshInflight) {
+      _providerRefreshPending = true;
+      return;
+    }
+    _providerRefreshInflight = true;
+    _providerRefreshPending = false;
+    try {
+      final provResp = await clashRequest(
+        endpoint,
+        secret,
+        widget.proxies ? 'proxy_providers' : 'rule_providers',
+      );
+      if (!mounted || runGen != providerUpdateGeneration) return;
+      final source = provResp['providers'] as Map<String, dynamic>? ?? {};
+      final nextProviders = [
+        for (final entry in source.entries)
+          {...entry.value as Item, 'name': entry.key},
+      ];
+      final providerApiReady = !widget.proxies || nextProviders.isNotEmpty;
+      setState(() {
+        providerItems = nextProviders;
+        providersAvailable = providerApiReady;
+      });
+      _syncTabMeta();
+      _syncAgeTimer();
+    } catch (_) {
+    } finally {
+      if (mounted && runGen == providerUpdateGeneration) {
+        _providerRefreshInflight = false;
+        if (_providerRefreshPending) {
+          _providerRefreshPending = false;
+          unawaited(_refreshProvidersCoalesced(runGen, endpoint, secret));
+        }
+      }
+    }
+  }
+
   Future<void> updateAllProviders() async {
     if (updatingAllProviders != null || updatingProviders.isNotEmpty) return;
     final names = _updatableProviderNames();
@@ -997,28 +1074,38 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     final op = widget.proxies ? 'update_proxy_provider' : 'update_rule_provider';
     final total = names.length;
     var done = 0;
+    var anySucceeded = false;
     setState(() {
       updatingAllProviders = (0, total);
       updatingProviders.addAll(names);
     });
     final failures = <String>[];
     try {
-      for (final name in names) {
-        if (!mounted || runGen != providerUpdateGeneration) return;
-        try {
-          await clashRequest(endpoint, secret, op, {'name': name});
-        } catch (e) {
-          failures.add('$name · $e');
-        }
-        if (!mounted || runGen != providerUpdateGeneration) return;
-        done++;
-        setState(() {
-          updatingProviders.remove(name);
-          updatingAllProviders = (done, total);
-        });
-      }
+      await runProviderUpdatePool(
+        names,
+        task: (name) => clashRequest(endpoint, secret, op, {'name': name}),
+        onItemDone: (name, err) {
+          if (err != null) {
+            failures.add('$name · $err');
+          } else {
+            anySucceeded = true;
+          }
+          done++;
+          setState(() {
+            updatingProviders.remove(name);
+            updatingAllProviders = (done, total);
+          });
+          if (err == null) {
+            unawaited(_refreshProvidersCoalesced(runGen, endpoint, secret));
+          }
+        },
+        isCancelled: () => !mounted || runGen != providerUpdateGeneration,
+      );
       if (mounted && runGen == providerUpdateGeneration) {
-        await load(silent: true);
+        if (anySucceeded) {
+          _providerRefreshPending = false;
+          await load(silent: true);
+        }
         if (failures.isNotEmpty &&
             mounted &&
             runGen == providerUpdateGeneration) {
@@ -3536,51 +3623,26 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                   final disabled = spinning ||
                       updatingProviders.isNotEmpty ||
                       !hasUpdatable;
-                  final fg = spinning ? c.selectionInk : c.ink;
-                  return Opacity(
-                    opacity: !spinning && disabled ? 0.45 : 1.0,
-                    child: GestureDetector(
-                      onTap: disabled ? null : updateAllProviders,
-                      child: GlassControl(
-                        radius: 999,
-                        tint: spinning ? c.primarySoft : null,
-                        borderColor: spinning ? c.selectionBorder : null,
-                        child: Container(
-                          constraints: const BoxConstraints(minHeight: 32),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 5,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SpinningPanelIcon(
-                                'refresh',
-                                size: 13.5,
-                                color: spinning
-                                    ? c.selectionInk
-                                    : c.ink.withValues(alpha: 0.78),
-                                spinning: spinning,
-                              ),
-                              const SizedBox(width: 5),
-                              Text(
-                                progress != null
-                                    ? '更新中 ${progress.$1}/${progress.$2}'
-                                    : '全部更新',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: fg,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
+                  final label = progress != null
+                      ? '更新中 ${progress.$1}/${progress.$2}'
+                      : '全部更新';
+                  final tip = widget.proxies
+                      ? (spinning ? '正在更新全部代理提供商' : '更新全部代理提供商')
+                      : (spinning ? '正在更新全部规则提供商' : '更新全部规则提供商');
+                  return GlassBackdropActionPill(
+                    icon: SpinningPanelIcon(
+                      'refresh',
+                      size: 13,
+                      color: spinning
+                          ? c.selectionInk
+                          : c.ink.withValues(alpha: 0.78),
+                      spinning: spinning,
                     ),
+                    label: label,
+                    active: spinning,
+                    disabled: disabled,
+                    tooltip: tip,
+                    onTap: updateAllProviders,
                   );
                 },
               ),

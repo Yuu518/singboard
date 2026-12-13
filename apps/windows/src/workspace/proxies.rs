@@ -697,10 +697,11 @@ impl Workspace {
                             })
                             .map(|(name, _)| name.clone())
                             .collect();
-                        let progress = self.updating_all_providers;
+                        let update_state = self.provider_update_state(true);
+                        let progress = update_state.all;
                         let spinning = progress.is_some();
                         let disabled = spinning
-                            || !self.updating_providers.is_empty()
+                            || !update_state.updating.is_empty()
                             || names.is_empty();
                         let label = match progress {
                             Some((done, total)) => format!("更新中 {done}/{total}"),
@@ -940,8 +941,9 @@ impl Workspace {
                     };
                     let mut actions = div().flex_none().flex().items_center().gap(px(6.)).child(hc_btn);
                     if !vehicle.eq_ignore_ascii_case("inline") {
-                        let updating = self.updating_providers.contains(name);
-                        let disabled = updating || self.updating_all_providers.is_some();
+                        let update_state = self.provider_update_state(true);
+                        let updating = update_state.updating.contains(name);
+                        let disabled = updating || update_state.all.is_some();
                         let update_name = name.clone();
                         actions = actions.child(
                             super::settings::card_action_pill(
