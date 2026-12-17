@@ -1579,6 +1579,9 @@ impl Workspace {
                     )
                     .child(svc_controls),
             )
+            .when_some(self.startup_progress.as_ref(), |el, progress| {
+                el.child(div().px_4().pb_2().text_xs().text_color(palette.muted()).child(progress.clone()))
+            })
             .when_some(self.core_error.as_ref().filter(|_| transition.is_none()), |el, error| {
                 el.child(div().px_4().pb_2().text_xs().text_color(palette.danger()).child(error.clone()))
             })

@@ -257,7 +257,15 @@ impl CoreState {
     }
 }
 
-pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>), String> {
+#[derive(Default)]
+pub struct RuntimeStatus {
+    pub state: CoreState,
+    pub uptime: Option<u64>,
+    pub error: Option<String>,
+    pub startup_progress: Option<String>,
+}
+
+pub async fn runtime_status() -> Result<RuntimeStatus, String> {
     let (name, mut status) = tokio::task::spawn_blocking(|| {
         let name = service_name()?;
         let status = scm::query_service_status(&name)?;
@@ -269,15 +277,18 @@ pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>)
         if let Some(pid) = status.pid {
             match control::get_status(&name, pid).await {
                 Ok(live) => {
-                    return Ok(match live.core_state {
-                        CoreLifecycleState::Stopped => (CoreState::Stopped, None, None),
-                        CoreLifecycleState::Starting => (CoreState::Starting, None, None),
+                    let mut result = RuntimeStatus::default();
+                    result.state = match live.core_state {
+                        CoreLifecycleState::Stopped => CoreState::Stopped,
+                        CoreLifecycleState::Starting => {
+                            result.startup_progress = live.last_startup_warning;
+                            CoreState::Starting
+                        }
                         CoreLifecycleState::Running => {
-                            (CoreState::Running, live.uptime_seconds, None)
+                            result.uptime = live.uptime_seconds;
+                            CoreState::Running
                         }
-                        CoreLifecycleState::Stopping => {
-                            (CoreState::Stopping, live.uptime_seconds, None)
-                        }
+                        CoreLifecycleState::Stopping => CoreState::Stopping,
                         CoreLifecycleState::Failed => {
                             let err = live
                                 .last_error
@@ -285,9 +296,11 @@ pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>)
                                 .and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()))
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| "核心运行异常退出".into());
-                            (CoreState::Failed(1), None, Some(err))
+                            result.error = Some(err);
+                            CoreState::Failed(1)
                         }
-                    });
+                    };
+                    return Ok(result);
                 }
                 Err(ClientError::Unavailable(_)) => {
                     let uptime = singboard_service::telemetry::query(&name, pid).await;
@@ -326,5 +339,10 @@ pub async fn runtime_status() -> Result<(CoreState, Option<u64>, Option<String>)
     } else {
         None
     };
-    Ok((state, status.uptime_seconds, error))
+    Ok(RuntimeStatus {
+        state,
+        uptime: status.uptime_seconds,
+        error,
+        startup_progress: None,
+    })
 }

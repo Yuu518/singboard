@@ -273,6 +273,42 @@ impl SnapshotPlan {
         })
     }
 
+    pub fn check_before_stop(&self) -> Result<(), String> {
+        let root = protected::Directory::open(true)?;
+        let runtime = root.path().join(RUNTIME_DIR_NAME);
+        let work_dir = if self.working_dir.trim().is_empty() {
+            runtime.as_path()
+        } else {
+            Path::new(self.working_dir.trim())
+        };
+        let check = |dir: &protected::Directory| {
+            let executable = dir.path().join("sing-box.exe");
+            dir.validate()?;
+            dir.validate_file(&executable)?;
+            singboard_service::wrapper::check_config(
+                &executable,
+                work_dir,
+                &self.config_bytes,
+                &|| false,
+            )
+        };
+        match &self.binaries {
+            BinaryUpdate::KeepExisting => check(&protected::Directory::pin(&runtime)?),
+            BinaryUpdate::Replace(files) => {
+                validate_binary_files(files)?;
+                let staged = root.create_child(&unique_name(".singboard-check"))?;
+                let path = staged.path().to_path_buf();
+                let result = files
+                    .iter()
+                    .try_for_each(|(name, bytes)| staged.write_new(name, bytes).map(|_| ()))
+                    .and_then(|_| check(&staged));
+                drop(staged);
+                remove_dir_retry(&path);
+                result
+            }
+        }
+    }
+
     pub fn apply(&self, previous: Option<&Snapshot>) -> Result<AppliedSnapshot, String> {
         let root = protected::Directory::open(true)?;
         let runtime_dir = root.open_or_create_child(RUNTIME_DIR_NAME)?;

@@ -1,4 +1,4 @@
-use crate::service::CoreState;
+use crate::service::{CoreState, RuntimeStatus};
 use gpui::{prelude::*, *};
 use serde_json::Value;
 use singboard_core::dashboard::{self, LEVELS, SORTS};
@@ -203,6 +203,7 @@ pub struct Workspace {
     pub traffic_samples: VecDeque<Traffic>,
     pub local_state: CoreState,
     core_error: Option<String>,
+    startup_progress: Option<String>,
     service_settled: bool,
     service_syncing: bool,
     traffic_reconnect: bool,
@@ -465,6 +466,7 @@ impl Workspace {
 
     pub fn service_transition(&self) -> Option<&'static str> {
         match self.settings_layout.service_action {
+            _ if self.startup_progress.is_some() => Some("正在重试"),
             Some("restart") => Some("正在重启"),
             Some("start") => Some("正在启动"),
             Some("stop") => Some("正在停止"),
@@ -555,6 +557,7 @@ impl Workspace {
         }
         if matches!(action, "start" | "restart" | "stop") {
             self.core_error = None;
+            self.startup_progress = None;
         }
         self.settings_layout.service_action = Some(action);
         cx.notify();
@@ -797,6 +800,7 @@ impl Workspace {
             history_memory: Default::default(),
             local_state: CoreState::Unknown,
             core_error: None,
+            startup_progress: None,
             service_settled: false,
             service_syncing: false,
             traffic_reconnect: false,
@@ -948,8 +952,8 @@ impl Workspace {
             };
             tokio::join!(status_fut, proxies_fut, providers_fut)
         });
-        if let Ok(Ok((state, uptime, error))) = status {
-            self.apply_core_status(state, uptime, error);
+        if let Ok(Ok(status)) = status {
+            self.apply_core_status(status);
             self.service_checked = Some(std::time::Instant::now());
         }
         if let Some(data) = proxies {
@@ -961,8 +965,10 @@ impl Workspace {
         }
     }
 
-    fn apply_core_status(&mut self, state: CoreState, uptime: Option<u64>, error: Option<String>) {
+    fn apply_core_status(&mut self, status: RuntimeStatus) {
+        let RuntimeStatus { state, uptime, error, startup_progress } = status;
         self.local_state = state;
+        self.startup_progress = startup_progress;
         if error.is_some()
             || matches!(
                 state,
@@ -987,9 +993,9 @@ impl Workspace {
                     return;
                 }
                 let was_running = this.local_state == CoreState::Running;
-                let (state, uptime, error) = status.unwrap_or_default();
-                let now_running = state == CoreState::Running;
-                this.apply_core_status(state, uptime, error);
+                let status = status.unwrap_or_default();
+                let now_running = status.state == CoreState::Running;
+                this.apply_core_status(status);
                 this.invalidate_if_core_restarted();
                 if !was_running && now_running {
                     this.reconnect_feeds(cx);
@@ -1655,7 +1661,7 @@ impl Workspace {
         } else if restarting || local_starting {
             (
                 if restarting { "正在重启 sing-box…" } else { "正在启动 sing-box…" },
-                starting_detail,
+                self.startup_progress.as_deref().unwrap_or(starting_detail),
                 None,
             )
         } else if local_stopping {

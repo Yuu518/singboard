@@ -155,6 +155,9 @@ pub fn configure(
             delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
         })
     });
+    if was_core_running {
+        plan.check_before_stop()?;
+    }
     if was_daemon_running || status.state == "stopping" {
         scm::stop_service(service)?;
     }

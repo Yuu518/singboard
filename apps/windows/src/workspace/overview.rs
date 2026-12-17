@@ -485,7 +485,7 @@ impl Workspace {
             } else if restarting || starting || local_starting {
                 Some((
                     if restarting { "正在重启 sing-box…" } else { "正在启动 sing-box…" },
-                    "核心启动后自动显示实时数据。",
+                    self.startup_progress.as_deref().unwrap_or("核心启动后自动显示实时数据。"),
                     "",
                     false,
                 ))
@@ -2188,10 +2188,27 @@ mod tests {
         let mut workspace = Workspace::new("http://127.0.0.1:1", "", &Default::default(), false, false)
             .unwrap();
         for error in ["default outbound not found", "listen tcp: address already in use"] {
-            workspace.apply_core_status(CoreState::Failed(1), None, Some(error.into()));
+            workspace.apply_core_status(crate::service::RuntimeStatus {
+                state: CoreState::Failed(1),
+                error: Some(error.into()),
+                ..Default::default()
+            });
             assert_eq!(workspace.core_error.as_deref(), Some(error));
         }
-        workspace.apply_core_status(CoreState::Running, Some(0), None);
+        workspace.apply_core_status(crate::service::RuntimeStatus {
+            state: CoreState::Starting,
+            startup_progress: Some("正在重试（第 2/3 次启动）".into()),
+            ..Default::default()
+        });
+        assert_eq!(workspace.core_status_label(), "正在重试");
+        assert!(workspace.core_error.is_none());
+        workspace.apply_core_status(crate::service::RuntimeStatus {
+            state: CoreState::Running,
+            uptime: Some(0),
+            ..Default::default()
+        });
+        assert!(workspace.startup_progress.is_none());
+        assert_eq!(workspace.core_status_label(), "核心已启动");
         assert!(workspace.core_error.is_none());
     }
 

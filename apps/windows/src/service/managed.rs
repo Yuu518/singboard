@@ -73,6 +73,9 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
         enabled: scm::startup_task_exists(old_name),
         delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
     });
+    if was_core_running {
+        plan.check_before_stop()?;
+    }
     scm::stop_service(old_name)?;
     let mut created = false;
     let mut applied = None;

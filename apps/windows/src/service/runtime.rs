@@ -41,6 +41,9 @@ pub fn apply_update(
         ),
         None => matches!(status.state.as_str(), "running" | "starting"),
     };
+    if was_running {
+        update_plan.check_before_stop()?;
+    }
     progress("replace");
     let daemon_ready =
         daemon_live.is_some() && helper::sync_needed(service)? == helper::SyncNeed::UpToDate;
