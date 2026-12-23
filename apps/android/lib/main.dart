@@ -402,7 +402,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   final _pager = PageController();
   final _pageKeys = List.generate(5, (_) => GlobalKey());
   final _scrollProgress = List<double>.filled(5, 0.0);
-  final _bottomScrollProgress = List<double>.filled(5, 0.0);
   bool _scrollEdgeScheduled = false;
   final _headerScroll = ValueNotifier<int>(0);
   final _swipeProgress = ValueNotifier<double?>(null);
@@ -461,13 +460,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         _scrollProgress[index] = next;
         changed = true;
       }
-    }
-    final rawBot = (metrics.extentAfter / 36.0).clamp(0.0, 1.0);
-    final nextBot = rawBot * rawBot * (3.0 - 2.0 * rawBot);
-    final prevBot = _bottomScrollProgress[index];
-    if ((prevBot - nextBot).abs() > 0.015 || (nextBot == 0 && prevBot != 0) || (nextBot == 1 && prevBot != 1)) {
-      _bottomScrollProgress[index] = nextBot;
-      changed = true;
     }
     if (changed) _bumpHeaderScroll(deferred: deferred);
   }
@@ -4300,18 +4292,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                                 final frac = (pos - lo).clamp(0.0, 1.0);
                                 final edgeProgress =
                                     _scrollProgress[lo] + (_scrollProgress[hi] - _scrollProgress[lo]) * frac;
-                                final keyboardOpen = MediaQuery.viewInsetsOf(ctx).bottom > 0;
-                                final loBot = _gate(lo) == null ? _bottomScrollProgress[lo] : 0.0;
-                                final hiBot = _gate(hi) == null ? _bottomScrollProgress[hi] : 0.0;
-                                final bottomEdgeProgress = keyboardOpen
-                                    ? 0.0
-                                    : loBot + (hiBot - loBot) * frac;
                                 return GlassTopScrollEdge(
                                   progress: edgeProgress,
                                   topInset: MediaQuery.paddingOf(ctx).top,
-                                  bottomProgress: bottomEdgeProgress,
-                                  bottomGap: GlassBottomNav.bottomGapOf(ctx),
-                                  bottomBarHeight: GlassBottomNav.barHeight,
                                   child: child!,
                                 );
                               },

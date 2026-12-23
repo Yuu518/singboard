@@ -142,10 +142,12 @@ void main() {
     vec2 bevelNormal;
     squircleSdf(local, halfSize, bevelR, min(n, 3.2), bevelNormal);
     rimNormal = normalize(mix(bevelNormal, sdfNormal, t * t));
-    bend = t * t * (0.35 + 0.65 * t * t);
+    float t2 = t * t;
+    bend = t2 * (0.48 + 0.52 * t2);
   }
 
-  vec2 dome = depth * 0.12 * (local / minHalf);
+  float loupe = smoothstep(0.45, 1.0, depth);
+  vec2 dome = (depth * 0.12 + loupe * 0.18) * (local / minHalf);
   vec2 offset = (-rimNormal * bend - dome) * safeDensity * amount;
 
   float effBlurPx = max(blurSigma, 0.0) * safeDensity * mix(1.0, 0.35, t * t);
@@ -153,7 +155,7 @@ void main() {
   vec3 rgb = baseSample.rgb;
 
   if (spread > 0.001 && (t > 0.06 || depth > 0.02)) {
-    float disp = spread * (0.35 + 0.65 * t);
+    float disp = spread * (0.30 + 0.70 * t * mix(1.0, 1.28, loupe));
     vec2 dispDelta = offset * disp;
     if (dot(dispDelta, dispDelta) > 0.0625) {
       float dispBlur = effBlurPx * 0.55;
@@ -168,7 +170,7 @@ void main() {
   vec3 envRgb = rgb;
 
   float dm = clamp(dark, 0.0, 1.0);
-  rgb *= mix(1.0, 0.92, dm);
+  rgb *= mix(1.0, mix(0.92, 0.98, loupe), dm);
 
   if (specular > 0.001) {
     float causticDecay = clamp(safeRim * 0.24, 2.2, 4.8);
@@ -192,9 +194,10 @@ void main() {
       vec3 lightSpecTint = mix(vec3(1.0), clamp(envRgb * 1.18 + 0.18, 0.0, 1.0), 0.36);
       vec3 darkSpecTint = mix(vec3(0.90, 0.95, 1.0), clamp(envRgb * 1.38 + 0.24, 0.0, 1.0), 0.50);
       vec3 specTint = mix(lightSpecTint, darkSpecTint, dm);
-      float lineAmp = mix(0.40, 0.42, dm) * envScale;
-      float causticAmp = mix(0.095, 0.078, dm) * envScale;
-      float fresnel = dm * pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.085 * envScale;
+      float loupeBoost = 1.0 + 0.35 * loupe;
+      float lineAmp = mix(0.40, 0.44, dm) * envScale * loupeBoost;
+      float causticAmp = mix(0.095, 0.082, dm) * envScale * loupeBoost;
+      float fresnel = dm * pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.095 * envScale;
       float lift = specular * (
         rimLine * (mix(0.14, 0.10, dm) + mix(0.86, 0.90, dm) * directional) * lineAmp +
         caustic * (0.08 + 0.92 * directional) * causticAmp +

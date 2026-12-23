@@ -534,11 +534,11 @@ impl PaletteBase {
     fn floating(self, tint: f32) -> Rgba {
         let t = tint.clamp(0., 1.);
         if self.0 {
-            self.glass_rgb(0x111521, 0.12 + 0.20 * t + 0.48 * t * t)
+            self.glass_rgb(0x1c2029, 0.14 + 0.30 * t + 0.38 * t * t)
         } else if self.uses_light_ink() {
-            self.glass_rgb(0x101420, 0.13 + 0.20 * t + 0.37 * t * t)
+            self.glass_rgb(0x101420, 0.14 + 0.26 * t + 0.34 * t * t)
         } else {
-            self.glass_rgb(0xffffff, 0.04 + 0.14 * t + 0.60 * t * t)
+            self.glass_rgb(0xffffff, 0.05 + 0.30 * t + 0.45 * t * t)
         }
     }
     fn control_glass(self, tint: f32, extra: f32) -> Rgba {
@@ -563,17 +563,17 @@ impl PaletteBase {
     fn adaptive_pill_glass(self, tint: f32, extra: f32) -> Rgba {
         let t = tint.clamp(0., 1.);
         if self.0 {
-            self.glass_rgb(0x111521, (0.14 + 0.20 * t + 0.46 * t * t + extra).clamp(0.14, 0.82))
+            self.glass_rgb(0x1c2029, (0.14 + 0.30 * t + 0.38 * t * t + extra).clamp(0.14, 0.84))
         } else if self.uses_light_ink() {
-            self.glass_rgb(0x101420, (0.16 + 0.20 * t + 0.36 * t * t + extra).clamp(0.16, 0.80))
+            self.glass_rgb(0x101420, (0.16 + 0.24 * t + 0.34 * t * t + extra).clamp(0.16, 0.80))
         } else {
-            self.glass_rgb(0xffffff, (0.07 + 0.16 * t + 0.53 * t * t + extra).clamp(0.07, 0.80))
+            self.glass_rgb(0xffffff, (0.07 + 0.24 * t + 0.49 * t * t + extra).clamp(0.07, 0.80))
         }
     }
     fn backdrop_pill_glass(self, tint: f32, extra: f32) -> Rgba {
         let t = tint.clamp(0., 1.);
         if self.0 {
-            self.glass_rgb(0x10141f, (0.16 + 0.20 * t + 0.44 * t * t + extra).clamp(0.16, 0.82))
+            self.adaptive_pill_glass(t, extra)
         } else if self.uses_light_ink() {
             self.glass_rgb(0x101420, (0.22 + 0.20 * t + 0.34 * t * t + extra).clamp(0.22, 0.80))
         } else {

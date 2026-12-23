@@ -616,7 +616,19 @@ fn card_blur_sigma(tint: f32) -> f32 {
 
 fn floating_blur_sigma(tint: f32) -> f32 {
     let t = tint.clamp(0., 1.);
-    0.35 + 1.95 * t + 12.2 * t * t
+    0.85 + 2.05 * t + 10.6 * t * t
+}
+
+fn floating_refract_factor(lens: f32) -> f32 {
+    0.18 + 0.82 * lens
+}
+
+fn floating_disp_factor(lens: f32) -> f32 {
+    0.16 + 0.84 * lens
+}
+
+fn floating_specular_factor(lens: f32) -> f32 {
+    (0.32 + 0.68 * lens).min(1.0)
 }
 
 impl crate::Overview {
@@ -1369,6 +1381,9 @@ pub fn adaptive_pill_layer(
             let dm = palette.dark_mix();
             let wash = palette.adaptive_pill_glass(tint, extra);
             let lens = lens_strength(tint);
+            let rf = floating_refract_factor(lens);
+            let df = floating_disp_factor(lens);
+            let sf = floating_specular_factor(lens);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let rim = f32::from(r).min(14.).min(w * 0.32).min(h * 0.38).max(4.);
@@ -1378,10 +1393,10 @@ pub fn adaptive_pill_layer(
                 tint_color: wash,
                 blur_sigma: floating_blur_sigma(tint) * 0.85,
                 rim_width: rim,
-                refract_amount: (rim * 0.56 * lens).min(9.5 * lens),
-                dispersion: 0.05 * lens,
-                depth: 0.25 * lens,
-                specular: 0.85 * lens + 0.15,
+                refract_amount: (rim * 0.60 * rf).min(10.5 * rf),
+                dispersion: 0.055 * df,
+                depth: 0.25 * rf,
+                specular: sf,
                 saturation: 1.24 + 0.20 * tint,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
@@ -1521,6 +1536,9 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
                 .min(bounds.size.height * 0.5)
                 .max(px(0.));
             let lens = lens_strength(tint);
+            let rf = floating_refract_factor(lens);
+            let df = floating_disp_factor(lens);
+            let sf = floating_specular_factor(lens);
             let rim = f32::from(r).clamp(5., 14.);
             window.paint_liquid_glass(PaintLiquidGlass {
                 bounds,
@@ -1528,10 +1546,10 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
                 tint_color: wash,
                 blur_sigma: floating_blur_sigma(tint),
                 rim_width: rim,
-                refract_amount: (rim * 0.58 * lens).min(10. * lens),
-                dispersion: 0.055 * lens,
-                depth: 0.28 * lens,
-                specular: 0.90 * lens + 0.12,
+                refract_amount: (rim * 0.62 * rf).min(11. * rf),
+                dispersion: 0.058 * df,
+                depth: 0.28 * rf,
+                specular: sf,
                 saturation: 1.26 + 0.20 * tint,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
@@ -1657,12 +1675,15 @@ fn paint_glass_surface(
         r.min(18.).min(w * 0.24).min(h * 0.24).max(5.)
     };
     let (blur_sigma, refract_amount, dispersion, specular, depth) = if floating {
+        let rf = floating_refract_factor(lens);
+        let df = floating_disp_factor(lens);
+        let sf = floating_specular_factor(lens);
         (
             floating_blur_sigma(tint),
-            (rim * 0.66 * lens).min(14.5 * lens),
-            0.058 * lens,
-            (0.95 * lens + 0.12).min(1.0),
-            0.08 * lens,
+            (rim * 0.70 * rf).min(15.5 * rf),
+            0.062 * df,
+            sf,
+            0.12 * rf,
         )
     } else {
         (
@@ -1721,6 +1742,9 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
             let tint = current_tint(cx);
             let dark = crate::theme::Palette::get(cx).dark_mix() >= 0.5;
             let lens = lens_strength(tint);
+            let rf = floating_refract_factor(lens);
+            let df = floating_disp_factor(lens);
+            let sf = floating_specular_factor(lens);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
@@ -1731,10 +1755,10 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
                 tint_color: wash,
                 blur_sigma: floating_blur_sigma(tint).max(4.8),
                 rim_width: rim,
-                refract_amount: (rim * 0.60 * lens).min(13.0 * lens),
-                dispersion: 0.055 * lens,
-                depth: 0.06 * lens,
-                specular: (0.92 * lens + 0.12).min(1.0),
+                refract_amount: (rim * 0.64 * rf).min(14.0 * rf),
+                dispersion: 0.058 * df,
+                depth: 0.08 * rf,
+                specular: sf,
                 saturation: 1.24 + 0.22 * tint,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,

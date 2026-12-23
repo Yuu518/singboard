@@ -1116,6 +1116,18 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
 double _glassLensStrength(double tint) =>
     math.pow((1.0 - tint.clamp(0.0, 1.0)), 1.15).toDouble();
 
+typedef _GlassOptics = ({double refraction, double spread, double specular});
+
+_GlassOptics _glassOptics(double tint, {bool floating = true}) {
+  final lens = _glassLensStrength(tint);
+  if (!floating) return (refraction: lens, spread: lens, specular: lens);
+  return (
+    refraction: 0.18 + 0.82 * lens,
+    spread: 0.16 + 0.84 * lens,
+    specular: 0.32 + 0.68 * lens,
+  );
+}
+
 double _glassBlurSigma(double tint) {
   final t = tint.clamp(0.0, 1.0);
   return 0.45 + 2.55 * t + 15.5 * t * t;
@@ -1123,23 +1135,21 @@ double _glassBlurSigma(double tint) {
 
 double _glassFloatingBlurSigma(double tint) {
   final t = tint.clamp(0.0, 1.0);
-  return 0.35 + 1.95 * t + 12.2 * t * t;
+  return 0.85 + 2.05 * t + 10.6 * t * t;
 }
 
 class _WallpaperGlass extends StatelessWidget {
   final ui.Image image;
   final ui.Image? prevImage;
   final double radius;
-  final double tint;
-  final bool refract;
+  final _GlassOptics? optics;
   final Widget child;
 
   const _WallpaperGlass({
     required this.image,
     this.prevImage,
     required this.radius,
-    required this.tint,
-    this.refract = true,
+    this.optics,
     required this.child,
   });
 
@@ -1157,8 +1167,7 @@ class _WallpaperGlass extends StatelessWidget {
       prevImage: crossfade < 0.999 ? prevImage : null,
       crossfade: crossfade,
       radius: radius,
-      tint: tint,
-      refract: refract,
+      optics: optics,
       darkMix: dm,
       screenSize: screenSize,
       child: RepaintBoundary(child: child),
@@ -1171,8 +1180,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
   final ui.Image? prevImage;
   final double crossfade;
   final double radius;
-  final double tint;
-  final bool refract;
+  final _GlassOptics? optics;
   final double darkMix;
   final Size screenSize;
 
@@ -1181,8 +1189,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
     this.prevImage,
     this.crossfade = 1.0,
     required this.radius,
-    required this.tint,
-    required this.refract,
+    required this.optics,
     required this.darkMix,
     required this.screenSize,
     required super.child,
@@ -1195,8 +1202,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
         prevImage: prevImage,
         crossfade: crossfade,
         radius: radius,
-        tint: tint,
-        refract: refract,
+        optics: optics,
         darkMix: darkMix,
         screenSize: screenSize,
       );
@@ -1211,8 +1217,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
       ..prevImage = prevImage
       ..crossfade = crossfade
       ..radius = radius
-      ..tint = tint
-      ..refract = refract
+      ..optics = optics
       ..darkMix = darkMix
       ..screenSize = screenSize;
   }
@@ -1228,16 +1233,14 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     ui.Image? prevImage,
     double crossfade = 1.0,
     required double radius,
-    required double tint,
-    required bool refract,
+    required _GlassOptics? optics,
     required double darkMix,
     required Size screenSize,
   }) : _image = image,
        _prevImage = prevImage,
        _crossfade = crossfade,
        _radius = radius,
-       _tint = tint,
-       _refract = refract,
+       _optics = optics,
        _darkMix = darkMix,
        _screenSize = screenSize;
 
@@ -1253,8 +1256,7 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
   double? _cachedCrossfade;
   ui.FragmentShader? _cachedShader;
   double? _cachedRadius;
-  double? _cachedTint;
-  bool? _cachedRefract;
+  _GlassOptics? _cachedOptics;
   double? _cachedDarkMix;
   Size? _cachedScreenSize;
 
@@ -1286,17 +1288,10 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     markNeedsPaint();
   }
 
-  double _tint;
-  set tint(double value) {
-    if ((_tint - value).abs() < 0.001) return;
-    _tint = value;
-    markNeedsPaint();
-  }
-
-  bool _refract;
-  set refract(bool value) {
-    if (_refract == value) return;
-    _refract = value;
+  _GlassOptics? _optics;
+  set optics(_GlassOptics? value) {
+    if (_optics == value) return;
+    _optics = value;
     markNeedsPaint();
   }
 
@@ -1381,16 +1376,15 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
       return null;
     }
     final radius = _radius;
-    final tint = _tint;
-    final refract = _refract;
+    final optics = _optics;
     final darkMix = _darkMix;
     final clampedRadius = math.min(
       radius,
       math.min(size.width, size.height) * 0.5,
     );
-    final lens = refract ? _glassLensStrength(tint) : 0.0;
     final useShader =
-        lens > 0.02 &&
+        optics != null &&
+        optics.refraction > 0.02 &&
         size.width > 48 &&
         size.height > 48 &&
         clampedRadius >= 6;
@@ -1408,8 +1402,7 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
         (crossfade - _cachedCrossfade!).abs() < 0.002 &&
         identical(shader, _cachedShader) &&
         _cachedRadius == radius &&
-        _cachedTint == tint &&
-        _cachedRefract == refract &&
+        _cachedOptics == optics &&
         _cachedDarkMix != null &&
         (darkMix - _cachedDarkMix!).abs() < 0.002 &&
         _cachedScreenSize == screenSize;
@@ -1465,8 +1458,8 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
           clampedRadius,
           math.min(22.0, math.min(size.width, size.height) * 0.28),
         );
-        final amount = math.min(rim * 0.60 * lens, 12.5 * lens);
-        final spread = 0.065 * lens;
+        final amount = math.min(rim * 0.60, 12.5) * optics!.refraction;
+        final spread = 0.065 * optics.spread;
         shader
           ..setFloat(0, size.width)
           ..setFloat(1, size.height)
@@ -1478,7 +1471,7 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
           ..setFloat(7, rim)
           ..setFloat(8, amount)
           ..setFloat(9, spread)
-          ..setFloat(10, lens)
+          ..setFloat(10, optics.specular)
           ..setFloat(11, darkMix)
           ..setImageSampler(0, image, filterQuality: FilterQuality.low);
         final localRRect = RRect.fromRectAndRadius(
@@ -1511,8 +1504,7 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
       _cachedCrossfade = crossfade;
       _cachedShader = shader;
       _cachedRadius = radius;
-      _cachedTint = tint;
-      _cachedRefract = refract;
+      _cachedOptics = optics;
       _cachedDarkMix = darkMix;
       _cachedScreenSize = screenSize;
     }
@@ -1557,6 +1549,7 @@ class _WallpaperGlassLayer extends Layer {
 class _GlassFilter extends StatefulWidget {
   final Widget child;
   final double blur, radius, rim, amount, spread, depth, specular, lightShift;
+  final double opacity;
   const _GlassFilter({
     required this.child,
     required this.blur,
@@ -1567,6 +1560,7 @@ class _GlassFilter extends StatefulWidget {
     this.depth = 0,
     this.specular = 1.0,
     this.lightShift = 0.0,
+    this.opacity = 1.0,
   });
 
   @override
@@ -1605,14 +1599,13 @@ class _GlassFilterState extends State<_GlassFilter> {
   @override
   Widget build(BuildContext context) {
     final tint = GlassScope.of(context).tint.clamp(0.0, 1.0);
-    final lensStrength = _glassLensStrength(tint);
+    final optics = _glassOptics(tint);
     final effectiveAmount = widget.blur > 0
-        ? math.min(widget.amount * lensStrength, widget.rim * 0.58)
+        ? math.min(widget.amount * optics.refraction, widget.rim * 0.72)
         : widget.amount;
-    final needsLens =
-        (widget.blur == 0 || lensStrength > 0.02 || widget.blur > 0) &&
-        ui.ImageFilter.isShaderFilterSupported;
-    if (widget.blur <= 0 && (!needsLens || effectiveAmount <= 0.05 && widget.specular <= 0.01)) {
+    final needsLens = ui.ImageFilter.isShaderFilterSupported;
+    if (widget.blur <= 0 &&
+        (!needsLens || (effectiveAmount <= 0.05 && widget.specular <= 0.01))) {
       return widget.child;
     }
     ui.FragmentShader? shader;
@@ -1623,11 +1616,12 @@ class _GlassFilterState extends State<_GlassFilter> {
         if (widget.blur <= 0) return widget.child;
       }
     }
-    final saturation = 1.24 + 0.22 * tint;
+    final opacity = widget.opacity.clamp(0.0, 1.0);
+    final saturation = 1.0 + (widget.blur > 0 ? 0.24 + 0.22 * tint : 0.04) * opacity;
     if (shader != null) {
-      final darkMix = GlassScope.of(context).darkMix;
+      final darkMix = GlassScope.of(context).darkMix * opacity;
       final effectiveSpecular =
-          widget.specular * (widget.blur > 0 ? lensStrength : 1.0);
+          widget.specular * (widget.blur > 0 ? optics.specular : 1.0);
       final shaderBlur = widget.blur > 2.6 ? 1.2 : widget.blur;
       final preBlur = widget.blur > 2.6
           ? math.sqrt(math.max(0.0, widget.blur * widget.blur - 1.44))
@@ -1638,14 +1632,14 @@ class _GlassFilterState extends State<_GlassFilter> {
         radius: widget.radius,
         rim: widget.rim,
         amount: effectiveAmount,
-        spread: widget.spread * (widget.blur > 0 ? lensStrength : 1.0),
+        spread: widget.spread * (widget.blur > 0 ? optics.spread : 1.0),
         depth: widget.depth,
         specular: effectiveSpecular,
         darkMix: darkMix,
         lightShift: widget.lightShift,
         shaderBlur: shaderBlur,
         preBlur: preBlur,
-        saturation: widget.blur > 0 ? saturation : 1.0,
+        saturation: saturation,
         squircleN: 2.0,
         child: widget.child,
       );

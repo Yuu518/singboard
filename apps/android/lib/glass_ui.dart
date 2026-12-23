@@ -187,7 +187,7 @@ class GlassBackdropActionPill extends StatelessWidget {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
     final t = scope.tint.clamp(0.0, 1.0);
-    final lens = _glassLensStrength(t);
+    final optics = _glassOptics(t);
     final fg = active ? c.selectionInk : c.ink;
     final baseBg = scope.hasWallpaper
         ? c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark))
@@ -197,7 +197,8 @@ class GlassBackdropActionPill extends StatelessWidget {
       radius: 999,
       dark: c.dark,
       darkMix: scope.darkMix,
-      specular: lens,
+      floating: true,
+      specular: optics.specular,
       borderColor: active ? c.selectionBorder.withValues(alpha: 0.6) : null,
     );
     final interactive = !disabled && onTap != null;
@@ -251,8 +252,7 @@ class GlassBackdropActionPill extends StatelessWidget {
             image: wallpaper,
             prevImage: scope.prevBlurredWallpaper,
             radius: 999,
-            tint: t,
-            refract: true,
+            optics: optics,
             child: inner,
           )
         : inner;
@@ -757,7 +757,7 @@ class SingboardColors {
     (c) => c.floatingGlassRgb,
     _lightInkOnLightGlass
         ? const Color(0xFF101420)
-        : (dark ? const Color(0xFF111521) : const Color(0xFFFFFFFF)),
+        : (dark ? const Color(0xFF1C2029) : const Color(0xFFFFFFFF)),
   );
   Color get popoverGlassRgb => _blend(
     (c) => c.popoverGlassRgb,
@@ -874,10 +874,10 @@ class GlassScope extends InheritedWidget {
   double floatingAlpha(bool dark) {
     final t = tint.clamp(0.0, 1.0);
     final lightBase = _lightSmoked
-        ? 0.13 + 0.20 * t + 0.37 * t * t + (busyBackdrop ? 0.04 * (1.0 - 0.5 * t) : 0.0)
-        : 0.04 + 0.14 * t + 0.60 * t * t;
+        ? 0.14 + 0.26 * t + 0.34 * t * t + (busyBackdrop ? 0.04 * (1.0 - 0.5 * t) : 0.0)
+        : 0.05 + 0.30 * t + 0.45 * t * t;
     final lightA = alpha(lightBase, 0.82);
-    final darkA = alpha(0.12 + 0.20 * t + 0.48 * t * t, 0.82);
+    final darkA = alpha(0.14 + 0.30 * t + 0.38 * t * t, 0.84);
     return lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0);
   }
   double popoverAlpha(bool dark) {
@@ -1037,14 +1037,14 @@ class GlassScope extends InheritedWidget {
     return (bg: safe.bg, border: safe.border, ink: ink);
   }
 
-  ({Color bg, Color border, Color ink}) bottomNavSelectionStyle(
+  ({Color bg, Color ink}) bottomNavSelectionStyle(
     SingboardColors c, {
     required double barAlpha,
   }) {
+    final t = tint.clamp(0.0, 1.0);
     if (!c.dark && c.usesLightInk) {
       return (
-        bg: Colors.white.withValues(alpha: 0.16),
-        border: Colors.white.withValues(alpha: 0.38),
+        bg: Colors.white.withValues(alpha: 0.18),
         ink: const Color(0xFF82C4FF),
       );
     }
@@ -1060,13 +1060,12 @@ class GlassScope extends InheritedWidget {
     final s = hsl.saturation;
 
     if (c.dark) {
-      final tintS = s < 0.08 ? 0.0 : math.min(s * 0.28, 0.16);
-      final base = HSLColor.fromAHSL(1.0, h, tintS, 0.92).toColor();
-      final bgAlpha = luma < 0.35 ? 0.14 : 0.20;
+      final tintS = s < 0.08 ? 0.0 : math.min(s * 0.20, 0.12);
+      final base = HSLColor.fromAHSL(1.0, h, tintS, 0.94).toColor();
+      final bgAlpha = (luma < 0.35 ? 0.13 : 0.17) + 0.03 * t;
       return (
         bg: base.withValues(alpha: bgAlpha),
-        border: Colors.white.withValues(alpha: 0.24),
-        ink: const Color(0xFF3A9DFF),
+        ink: const Color(0xFF2B98FF),
       );
     }
 
@@ -1074,26 +1073,24 @@ class GlassScope extends InheritedWidget {
       final base = HSLColor.fromAHSL(
         1.0,
         h,
-        math.min(s * 0.35, 0.16),
-        0.18,
+        math.min(s * 0.28, 0.12),
+        0.16,
       ).toColor();
-      final a = 0.075 + 0.03 * ((luma - 0.52) / 0.48).clamp(0.0, 1.0);
-      final accent = const Color(0xFF007AFF);
+      final a = 0.08 + 0.025 * ((luma - 0.52) / 0.48).clamp(0.0, 1.0) + 0.02 * t;
+      const accent = Color(0xFF007AFF);
       final l1 = accent.computeLuminance();
       final l2 = Color.alphaBlend(base.withValues(alpha: a), surfaceRgb).computeLuminance();
       final ratio = (math.max(l1, l2) + 0.05) / (math.min(l1, l2) + 0.05);
       return (
         bg: base.withValues(alpha: a),
-        border: Colors.white.withValues(alpha: 0.72),
         ink: ratio >= 3.2 ? accent : const Color(0xFF0057BD),
       );
     }
 
     final darkness = ((0.52 - luma) / 0.52).clamp(0.0, 1.0);
-    final a = 0.34 + 0.16 * darkness;
+    final a = 0.30 + 0.16 * darkness;
     return (
       bg: Colors.white.withValues(alpha: a),
-      border: Colors.white.withValues(alpha: 0.62 + 0.18 * darkness),
       ink: const Color(0xFF005EC9),
     );
   }
@@ -1103,12 +1100,9 @@ class GlassScope extends InheritedWidget {
     final smoked = !c.dark && c.usesLightInk;
     final base = Color.lerp(
       c.fill,
-      (c.dark
-              ? const Color(0xFF111521)
-              : smoked
-              ? const Color(0xFF101420)
-              : Colors.white)
-          .withValues(alpha: smoked ? (busyBackdrop ? 0.28 : 0.24) : 0.24),
+      c.floatingGlassRgb.withValues(
+        alpha: smoked ? (busyBackdrop ? 0.28 : 0.24) : 0.24,
+      ),
       1.0 - t,
     )!;
     return tintOverlay == null ? base : Color.alphaBlend(tintOverlay, base);
@@ -1542,8 +1536,6 @@ class GlassControl extends StatelessWidget {
       return _WallpaperGlass(
         image: wallpaper,
         radius: radius,
-        tint: scope.tint,
-        refract: false,
         child: box,
       );
     }
@@ -1575,7 +1567,7 @@ class GlassCard extends StatelessWidget {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
     final t = scope.tint.clamp(0.0, 1.0);
-    final lens = _glassLensStrength(t);
+    final optics = _glassOptics(t, floating: floating);
     final useBackdrop = scope.hasWallpaper || popover || floating;
     final darkSurface = c.dark;
     final alpha = popover
@@ -1601,7 +1593,8 @@ class GlassCard extends StatelessWidget {
       radius: radius,
       dark: darkSurface,
       darkMix: scope.darkMix,
-      specular: lens,
+      floating: floating,
+      specular: optics.specular,
       borderColor: borderColor,
     );
     if (!popover && (scope.hasWallpaper || scope.blurredWallpaper != null)) {
@@ -1648,7 +1641,7 @@ class GlassCard extends StatelessWidget {
                 image: wallpaper,
                 prevImage: scope.prevBlurredWallpaper,
                 radius: radius,
-                tint: t,
+                optics: optics,
                 child: cardBox,
               )
             : cardBox,
@@ -1792,20 +1785,25 @@ class _GlassRimPainter extends CustomPainter {
     required this.dark,
     this.darkMix,
     required this.specular,
+    this.opacity = 1.0,
     this.borderColor,
     this.lightShift = 0.0,
+    this.floating = false,
   });
 
   final double radius;
   final bool dark;
   final double? darkMix;
   final double specular;
+  final double opacity;
   final Color? borderColor;
   final double lightShift;
+  final bool floating;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
+    final op = opacity.clamp(0.0, 1.0);
+    if (size.isEmpty || op <= 0.004) return;
     const strokeWidth = 0.85;
     final clampedR = math.min(radius, math.min(size.width, size.height) * 0.5);
     final spec = specular.clamp(0.0, 1.0);
@@ -1816,29 +1814,65 @@ class _GlassRimPainter extends CustomPainter {
       rect.deflate(strokeWidth * 0.5),
       Radius.circular(math.max(0.0, clampedR - strokeWidth * 0.5)),
     );
-    if (borderColor != null) {
+    if (floating && dm < 0.99) {
+      final contourAlpha =
+          (0.085 * (1.0 - dm) * (0.45 + 0.55 * spec) * op).clamp(0.0, 1.0);
+      if (contourAlpha > 0.004) {
+        canvas.drawRRect(
+          outer,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.75
+            ..color = Color.fromRGBO(15, 23, 42, contourAlpha),
+        );
+      }
+    }
+    if (borderColor != null && borderColor!.a * op > 0.002) {
       canvas.drawRRect(
         outer,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = strokeWidth
-          ..color = borderColor!,
+          ..color = borderColor!.withValues(alpha: (borderColor!.a * op).clamp(0.0, 1.0)),
       );
     }
     double mix(double a, double b) => a + (b - a) * dm;
-    final specScale = borderColor != null ? 0.50 : 1.0;
+    final specScale = (borderColor != null && borderColor!.a > 0.002 ? 0.55 : 1.0) * op;
     final keyA =
-        (mix(0.32 + 0.16 * spec, 0.34 + 0.22 * spec) * specScale).clamp(0.0, 1.0);
+        (mix(
+              floating ? 0.42 + 0.24 * spec : 0.32 + 0.16 * spec,
+              floating ? 0.38 + 0.26 * spec : 0.34 + 0.22 * spec,
+            ) *
+            specScale)
+            .clamp(0.0, 1.0);
     final midA =
-        (mix(0.07 + 0.05 * spec, 0.06 + 0.04 * spec) * specScale).clamp(0.0, 1.0);
+        (mix(
+              floating ? 0.10 + 0.06 * spec : 0.07 + 0.05 * spec,
+              floating ? 0.09 + 0.06 * spec : 0.06 + 0.04 * spec,
+            ) *
+            specScale)
+            .clamp(0.0, 1.0);
     final lowA =
-        (mix(0.04 + 0.03 * spec, 0.03 + 0.02 * spec) * specScale).clamp(0.0, 1.0);
+        (mix(0.04 + 0.03 * spec, floating ? 0.05 + 0.03 * spec : 0.03 + 0.02 * spec) *
+            specScale)
+            .clamp(0.0, 1.0);
     final bounceA =
-        (mix(0.14 + 0.10 * spec, 0.15 + 0.12 * spec) * specScale).clamp(0.0, 1.0);
+        (mix(
+              floating ? 0.20 + 0.14 * spec : 0.14 + 0.10 * spec,
+              floating ? 0.19 + 0.15 * spec : 0.15 + 0.12 * spec,
+            ) *
+            specScale)
+            .clamp(0.0, 1.0);
     final specColor = Color.lerp(Colors.white, const Color(0xFFEAF3FF), dm)!;
+    final rimShape = floating
+        ? RRect.fromRectAndRadius(
+            rect.deflate(1.1),
+            Radius.circular(math.max(0.0, clampedR - 1.1)),
+          )
+        : outer;
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = strokeWidth
+      ..strokeWidth = floating ? 0.95 : strokeWidth
       ..shader = LinearGradient(
         begin: Alignment(-1.0 + shift * 0.25, -1.0),
         end: Alignment(1.0 + shift * 0.25, 1.0),
@@ -1850,13 +1884,15 @@ class _GlassRimPainter extends CustomPainter {
           specColor.withValues(alpha: bounceA),
         ],
       ).createShader(rect);
-    canvas.drawRRect(outer, rimPaint);
+    canvas.drawRRect(rimShape, rimPaint);
   }
 
   @override
   bool shouldRepaint(_GlassRimPainter old) =>
       old.radius != radius ||
       old.dark != dark ||
+      old.floating != floating ||
+      (old.opacity - opacity).abs() > 0.005 ||
       ((old.darkMix ?? (old.dark ? 1.0 : 0.0)) - (darkMix ?? (dark ? 1.0 : 0.0)))
               .abs() >
           0.002 ||
@@ -2033,7 +2069,9 @@ class GlassHeaderPill extends StatelessWidget {
         radius: 999,
         dark: c.dark,
         darkMix: scope.darkMix,
-        specular: _glassLensStrength(t) * op,
+        floating: true,
+        opacity: op,
+        specular: _glassOptics(t).specular,
       ),
       child: DecoratedBox(
         decoration: BoxDecoration(
@@ -2064,10 +2102,11 @@ class GlassHeaderPill extends StatelessWidget {
             ? _GlassFilter(
                 blur: blur,
                 radius: 999,
-                rim: 14,
-                amount: 9 * op,
-                spread: 0.055,
-                specular: 0.85 * op,
+                rim: 15,
+                amount: 11 * op,
+                spread: 0.06,
+                specular: 0.90 * op,
+                opacity: op,
                 child: body,
               )
             : body,
@@ -2080,18 +2119,12 @@ class GlassTopScrollEdge extends SingleChildRenderObjectWidget {
   final double progress;
   final double topInset;
   final double headerHeight;
-  final double bottomProgress;
-  final double bottomGap;
-  final double bottomBarHeight;
 
   const GlassTopScrollEdge({
     super.key,
     required this.progress,
     required this.topInset,
     this.headerHeight = 52.0,
-    this.bottomProgress = 0.0,
-    this.bottomGap = 0.0,
-    this.bottomBarHeight = 0.0,
     required super.child,
   });
 
@@ -2103,9 +2136,6 @@ class GlassTopScrollEdge extends SingleChildRenderObjectWidget {
       progress: progress,
       topInset: topInset,
       headerHeight: headerHeight,
-      bottomProgress: bottomProgress,
-      bottomGap: bottomGap,
-      bottomBarHeight: bottomBarHeight,
       hasScope: scope != null,
       hasWallpaper: scope?.hasWallpaper ?? false,
       darkMix: scope?.darkMix ?? (c.dark ? 1.0 : 0.0),
@@ -2127,9 +2157,6 @@ class GlassTopScrollEdge extends SingleChildRenderObjectWidget {
       ..progress = progress
       ..topInset = topInset
       ..headerHeight = headerHeight
-      ..bottomProgress = bottomProgress
-      ..bottomGap = bottomGap
-      ..bottomBarHeight = bottomBarHeight
       ..hasScope = scope != null
       ..hasWallpaper = scope?.hasWallpaper ?? false
       ..darkMix = scope?.darkMix ?? (c.dark ? 1.0 : 0.0)
@@ -2145,9 +2172,6 @@ class _RenderTopScrollEdge extends RenderProxyBox {
     required double progress,
     required double topInset,
     required double headerHeight,
-    required double bottomProgress,
-    required double bottomGap,
-    required double bottomBarHeight,
     required bool hasScope,
     required bool hasWallpaper,
     required double darkMix,
@@ -2158,9 +2182,6 @@ class _RenderTopScrollEdge extends RenderProxyBox {
   }) : _progress = progress,
        _topInset = topInset,
        _headerHeight = headerHeight,
-       _bottomProgress = bottomProgress,
-       _bottomGap = bottomGap,
-       _bottomBarHeight = bottomBarHeight,
        _hasScope = hasScope,
        _hasWallpaper = hasWallpaper,
        _darkMix = darkMix,
@@ -2169,9 +2190,7 @@ class _RenderTopScrollEdge extends RenderProxyBox {
        _darkBackdrop = darkBackdrop,
        _screenSize = screenSize;
 
-  bool get _hasTop => _progress > 0.002;
-  bool get _hasBottom => _bottomProgress > 0.002 && _bottomBarHeight > 1.0;
-  bool get _active => _hasTop || _hasBottom;
+  bool get _active => _progress > 0.002;
 
   bool get _hasBackdropImages {
     final dm = _darkMix.clamp(0.0, 1.0);
@@ -2210,36 +2229,6 @@ class _RenderTopScrollEdge extends RenderProxyBox {
   set headerHeight(double value) {
     if ((_headerHeight - value).abs() < 0.1) return;
     _headerHeight = value;
-    markNeedsPaint();
-  }
-
-  double _bottomProgress;
-  set bottomProgress(double value) {
-    final next = value.clamp(0.0, 1.0);
-    if ((_bottomProgress - next).abs() < 0.002) return;
-    final wasMask = _needsMaskLayer;
-    _bottomProgress = next;
-    if (wasMask != _needsMaskLayer) {
-      markNeedsCompositingBitsUpdate();
-    }
-    markNeedsPaint();
-  }
-
-  double _bottomGap;
-  set bottomGap(double value) {
-    if ((_bottomGap - value).abs() < 0.1) return;
-    _bottomGap = value;
-    markNeedsPaint();
-  }
-
-  double _bottomBarHeight;
-  set bottomBarHeight(double value) {
-    if ((_bottomBarHeight - value).abs() < 0.1) return;
-    final wasMask = _needsMaskLayer;
-    _bottomBarHeight = value;
-    if (wasMask != _needsMaskLayer) {
-      markNeedsCompositingBitsUpdate();
-    }
     markNeedsPaint();
   }
 
@@ -2388,147 +2377,42 @@ class _RenderTopScrollEdge extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (!_active || size.isEmpty || size.height <= 1.0) {
+    final fadeEnd = math.min(size.height * 0.45, _topInset + _headerHeight + 2.0);
+    if (!_active || size.isEmpty || fadeEnd <= 1.0) {
       layer = null;
       super.paint(context, offset);
       return;
     }
-    final h = size.height;
-    if (_useStripOverlay) {
+    final statusEnd = math.min(fadeEnd, _topInset + 8.0);
+    final stripRect = Rect.fromLTWH(offset.dx, offset.dy, size.width, fadeEnd);
+    final stops = [
+      0.0,
+      (statusEnd / fadeEnd).clamp(0.0, 1.0),
+      ((statusEnd + fadeEnd) * 0.5 / fadeEnd).clamp(0.0, 1.0),
+      1.0,
+    ];
+    final overlay = _useStripOverlay;
+    final colors = [
+      for (final weight in const [1.0, 0.96, 0.50, 0.0])
+        Color.fromRGBO(
+          255,
+          255,
+          255,
+          (overlay ? _progress * weight : 1.0 - _progress * weight).clamp(0.0, 1.0),
+        ),
+    ];
+    if (overlay) {
       layer = null;
       super.paint(context, offset);
       final global = localToGlobal(Offset.zero);
       final backdropOrigin =
           global.dx.isFinite && global.dy.isFinite ? offset - global : offset;
-      final canvas = context.canvas;
-      if (_hasTop) {
-        final fadeEnd = math.min(h * 0.45, _topInset + _headerHeight + 2.0);
-        if (fadeEnd > 1.0) {
-          final statusEnd = math.min(fadeEnd, _topInset + 8.0);
-          final mid = (statusEnd + fadeEnd) * 0.5;
-          final p = _progress;
-          final stripRect = Rect.fromLTWH(
-            offset.dx,
-            offset.dy,
-            size.width,
-            fadeEnd,
-          );
-          _paintBackdropStrip(
-            canvas,
-            stripRect,
-            backdropOrigin,
-            [
-              Color.fromRGBO(255, 255, 255, p.clamp(0.0, 1.0)),
-              Color.fromRGBO(255, 255, 255, (p * 0.96).clamp(0.0, 1.0)),
-              Color.fromRGBO(255, 255, 255, (p * 0.50).clamp(0.0, 1.0)),
-              const Color(0x00FFFFFF),
-            ],
-            [
-              0.0,
-              (statusEnd / fadeEnd).clamp(0.0, 1.0),
-              (mid / fadeEnd).clamp(0.0, 1.0),
-              1.0,
-            ],
-          );
-        }
-      }
-      if (_hasBottom) {
-        final span = math.min(h * 0.45, _bottomGap + _bottomBarHeight + 4.0);
-        if (span > 1.0) {
-          final botStart = (h - span).clamp(0.0, h);
-          final botMid =
-              (h - (_bottomGap + _bottomBarHeight * 0.46)).clamp(botStart, h);
-          final botRim = (h - (_bottomGap + 3.0)).clamp(botMid, h);
-          final botClear =
-              (h - math.max(0.0, _bottomGap - 3.0)).clamp(botRim, h);
-          final bp = _bottomProgress;
-          final endColor = Color.fromRGBO(255, 255, 255, bp.clamp(0.0, 1.0));
-          final stripRect = Rect.fromLTWH(
-            offset.dx,
-            offset.dy + botStart,
-            size.width,
-            h - botStart,
-          );
-          final stripH = math.max(1.0, h - botStart);
-          _paintBackdropStrip(
-            canvas,
-            stripRect,
-            backdropOrigin,
-            [
-              const Color(0x00FFFFFF),
-              Color.fromRGBO(255, 255, 255, (bp * 0.44).clamp(0.0, 1.0)),
-              Color.fromRGBO(255, 255, 255, (bp * 0.96).clamp(0.0, 1.0)),
-              endColor,
-              endColor,
-            ],
-            [
-              0.0,
-              ((botMid - botStart) / stripH).clamp(0.0, 1.0),
-              ((botRim - botStart) / stripH).clamp(0.0, 1.0),
-              ((botClear - botStart) / stripH).clamp(0.0, 1.0),
-              1.0,
-            ],
-          );
-        }
-      }
+      _paintBackdropStrip(context.canvas, stripRect, backdropOrigin, colors, stops);
       return;
     }
-    final colors = <Color>[];
-    final stops = <double>[];
-    if (_hasTop) {
-      final fadeEnd = math.min(h * 0.45, _topInset + _headerHeight + 2.0);
-      if (fadeEnd > 1.0) {
-        final statusEnd = math.min(fadeEnd, _topInset + 8.0);
-        final mid = (statusEnd + fadeEnd) * 0.5;
-        final p = _progress;
-        colors.addAll([
-          Color.fromRGBO(255, 255, 255, (1.0 - p).clamp(0.0, 1.0)),
-          Color.fromRGBO(255, 255, 255, (1.0 - p * 0.96).clamp(0.0, 1.0)),
-          Color.fromRGBO(255, 255, 255, (1.0 - p * 0.50).clamp(0.0, 1.0)),
-          const Color(0xFFFFFFFF),
-        ]);
-        stops.addAll([
-          0.0,
-          (statusEnd / h).clamp(0.0, 1.0),
-          (mid / h).clamp(0.0, 1.0),
-          (fadeEnd / h).clamp(0.0, 1.0),
-        ]);
-      } else {
-        colors.add(const Color(0xFFFFFFFF));
-        stops.add(0.0);
-      }
-    } else {
-      colors.add(const Color(0xFFFFFFFF));
-      stops.add(0.0);
-    }
-    if (_hasBottom) {
-      final span = math.min(h * 0.45, _bottomGap + _bottomBarHeight + 4.0);
-      final botStart = (h - span).clamp(0.0, h);
-      final botMid = (h - (_bottomGap + _bottomBarHeight * 0.46)).clamp(botStart, h);
-      final botRim = (h - (_bottomGap + 3.0)).clamp(botMid, h);
-      final botClear = (h - math.max(0.0, _bottomGap - 3.0)).clamp(botRim, h);
-      final bp = _bottomProgress;
-      final floor = stops.last;
-      final sStart = math.max(floor, (botStart / h).clamp(0.0, 1.0));
-      final sMid = math.max(sStart, (botMid / h).clamp(0.0, 1.0));
-      final sRim = math.max(sMid, (botRim / h).clamp(0.0, 1.0));
-      final sClear = math.max(sRim, (botClear / h).clamp(0.0, 1.0));
-      final endColor = Color.fromRGBO(255, 255, 255, (1.0 - bp).clamp(0.0, 1.0));
-      colors.addAll([
-        const Color(0xFFFFFFFF),
-        Color.fromRGBO(255, 255, 255, (1.0 - bp * 0.44).clamp(0.0, 1.0)),
-        Color.fromRGBO(255, 255, 255, (1.0 - bp * 0.96).clamp(0.0, 1.0)),
-        endColor,
-        endColor,
-      ]);
-      stops.addAll([sStart, sMid, sRim, sClear, 1.0]);
-    } else {
-      colors.add(const Color(0xFFFFFFFF));
-      stops.add(1.0);
-    }
     final shader = ui.Gradient.linear(
-      Offset(offset.dx, offset.dy),
-      Offset(offset.dx, offset.dy + h),
+      stripRect.topLeft,
+      stripRect.bottomLeft,
       colors,
       stops,
       ui.TileMode.clamp,
@@ -3571,12 +3455,7 @@ class GlassBackdropPill extends StatelessWidget {
         alpha = math.max(alpha, 0.66);
       }
     }
-    final fill = (darkPill
-            ? const Color(0xFF10141F)
-            : lightOnLight
-            ? const Color(0xFF101420)
-            : Colors.white)
-        .withValues(alpha: alpha);
+    final fill = c.floatingGlassRgb.withValues(alpha: alpha);
     final rim = Colors.white.withValues(
       alpha: darkPill ? 0.22 : (lightOnLight ? 0.36 : 0.55),
     );
@@ -3625,8 +3504,6 @@ class GlassBackdropPill extends StatelessWidget {
           ? _WallpaperGlass(
               image: wallpaper,
               radius: 999,
-              tint: t,
-              refract: false,
               child: box,
             )
           : box,

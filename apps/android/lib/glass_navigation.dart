@@ -35,8 +35,8 @@ class GlassBottomNavItem {
 }
 
 class GlassBottomNav extends StatefulWidget {
-  static const double barHeight = 58.0;
-  static const double barRadius = 29.0;
+  static const double barHeight = 62.0;
+  static const double barRadius = 31.0;
 
   static double bottomGapOf(BuildContext context) =>
       math.max(12.0, MediaQuery.viewPaddingOf(context).bottom + 2.0);
@@ -111,10 +111,10 @@ class _GlassBottomNavState extends State<GlassBottomNav>
       _externalPage = clamped;
       _releasing = false;
       _position.target = clamped;
-      _press.target = still ? 0 : .55;
-      _glow.target = still ? 0 : .55;
-      _scaleX.target = still ? 1 : 1.08;
-      _scaleY.target = still ? 1 : 1.12;
+      _press.target = still ? 0 : .62;
+      _glow.target = still ? 0 : .60;
+      _scaleX.target = still ? 1 : 1.12;
+      _scaleY.target = still ? 1 : 1.18;
       _animate();
     } else if (_externalPage != null) {
       _externalPage = null;
@@ -235,6 +235,8 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     const barR = GlassBottomNav.barRadius;
     const innerH = barH - 8.0;
 
+    final inactiveInk = c.ink.withValues(alpha: c.dark ? .92 : .90);
+
     Widget row(bool accent) => Padding(
       padding: const EdgeInsets.all(4),
       child: Row(
@@ -249,13 +251,11 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                         (i < _bounces.length ? _bounces[i].value * .10 : 0.0),
                     child: PanelIcon(
                       widget.items[i].icon,
-                      size: 21,
-                      color: accent
-                          ? navSel.ink
-                          : c.ink.withValues(alpha: .72),
+                      size: 22.5,
+                      color: accent ? navSel.ink : inactiveInk,
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 2.5),
                   Text(
                     widget.items[i].label,
                     maxLines: 1,
@@ -264,9 +264,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                       fontSize: 10.5,
                       height: 1.15,
                       letterSpacing: -0.1,
-                      color: accent
-                          ? navSel.ink
-                          : c.ink.withValues(alpha: .72),
+                      color: accent ? navSel.ink : inactiveInk,
                       fontWeight: accent ? FontWeight.w600 : FontWeight.w500,
                     ),
                   ),
@@ -300,8 +298,9 @@ class _GlassBottomNavState extends State<GlassBottomNav>
               final pillW = tabWidth * sx;
               final pillH = innerH * sy;
               final rawCx = 4 + (_position.value + .5) * tabWidth;
-              final minCx = 4 + pillW * .5 - 3.5;
-              final maxCx = width - 4 - pillW * .5 + 3.5;
+              final overhang = 5.5 * press;
+              final minCx = 4 + pillW * .5 - overhang;
+              final maxCx = width - 4 - pillW * .5 + overhang;
               final centerX = minCx <= maxCx
                   ? rawCx.clamp(minCx, maxCx)
                   : width * .5;
@@ -324,7 +323,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                 decoration: BoxDecoration(
                   color: Color.lerp(
                     navSel.bg,
-                    Colors.white.withValues(alpha: c.dark ? .07 : .16),
+                    Colors.white.withValues(alpha: c.dark ? .04 : .07),
                     press,
                   ),
                   borderRadius: BorderRadius.circular(99),
@@ -348,8 +347,8 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                   }
                   _position.target = hit.toDouble();
                   final still = MediaQuery.disableAnimationsOf(context);
-                  _scaleX.target = still ? 1.0 : 1.18;
-                  _scaleY.target = still ? 1.0 : 1.24;
+                  _scaleX.target = still ? 1.0 : 1.24;
+                  _scaleY.target = still ? 1.0 : 1.32;
                   _glow.target = _press.target = 1;
                   _animate();
                 },
@@ -378,11 +377,11 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                 onPointerCancel: (e) => _finish(e.pointer, false),
                 child: Transform.translate(
                   offset: Offset(
-                    3 * drift.sign * (1 - math.pow(1 - drift.abs(), 2)),
+                    3.5 * drift.sign * (1 - math.pow(1 - drift.abs(), 2)),
                     0,
                   ),
                   child: Transform.scale(
-                    scale: 1 + 0.012 * press,
+                    scale: 1 + 0.015 * press,
                     child: SizedBox(
                       height: barH,
                       child: Stack(
@@ -393,27 +392,28 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                               painter: _GlassOuterShadow(
                                 radius: barR,
                                 dark: c.dark,
-                                blurRadius: c.dark ? 22 : 20,
+                                blurRadius: c.dark ? 24 : 22,
                                 spreadRadius: c.dark ? -5 : -2,
                                 offset: Offset(0, c.dark ? 7 : 4),
-                                alpha: c.dark ? 0.48 : 0.12,
+                                alpha: c.dark ? 0.50 : 0.11,
                               ),
                               child: ClipRRect(
                                 borderRadius: BorderRadius.circular(barR),
                                 child: _GlassFilter(
                                   blur: _glassFloatingBlurSigma(scope.tint),
                                   radius: barR,
-                                  rim: 20,
-                                  amount: 14,
-                                  spread: 0.055,
-                                  depth: 0.22,
+                                  rim: 22,
+                                  amount: 16,
+                                  spread: 0.065,
+                                  depth: 0.24,
                                   lightShift: lightShift,
                                   child: CustomPaint(
                                     foregroundPainter: _GlassRimPainter(
                                       radius: barR,
                                       dark: c.dark,
                                       darkMix: scope.darkMix,
-                                      specular: _glassLensStrength(scope.tint),
+                                      floating: true,
+                                      specular: _glassOptics(scope.tint).specular,
                                       lightShift: lightShift,
                                     ),
                                     child: Stack(
@@ -471,38 +471,18 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                       radius: 99,
                                       dark: c.dark,
                                       opacity: press,
-                                      blurRadius: 18 * press,
+                                      blurRadius: 20 * press,
                                       spreadRadius: -4 * press,
                                       offset: Offset(0, 6 * press),
-                                      alpha: c.dark ? 0.44 : 0.18,
+                                      alpha: c.dark ? 0.48 : 0.16,
                                     )
-                                  : _GlassOuterShadow(
-                                      radius: 99,
-                                      dark: c.dark,
-                                      blurRadius: 6,
-                                      offset: const Offset(0, 1),
-                                      alpha: c.dark ? 0.18 : 0.06,
-                                    ),
+                                  : null,
                               child: ClipRRect(
                                 borderRadius: BorderRadius.circular(99),
                                 child: Stack(
                                   clipBehavior: Clip.none,
                                   children: [
-                                    Positioned.fill(
-                                      child: press > 0.005
-                                          ? _GlassFilter(
-                                              blur: 0,
-                                              radius: 99,
-                                              rim: 11,
-                                              amount: 15 * press,
-                                              spread: .085,
-                                              depth: 1.0,
-                                              specular: 0.55 + 0.45 * press,
-                                              lightShift: lightShift,
-                                              child: pillSurface,
-                                            )
-                                          : pillSurface,
-                                    ),
+                                    Positioned.fill(child: pillSurface),
                                     Positioned(
                                       left: -box.left,
                                       top: -box.top,
@@ -510,7 +490,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                       height: barH,
                                       child: ExcludeSemantics(
                                         child: Transform.scale(
-                                          scale: 1.0 + 0.14 * press,
+                                          scale: 1.0 + 0.08 * press,
                                           origin: Offset(
                                             box.center.dx - width * .5,
                                             box.center.dy - barH * .5,
@@ -519,26 +499,72 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                         ),
                                       ),
                                     ),
-                                    Positioned.fill(
-                                      child: IgnorePointer(
-                                        child: CustomPaint(
-                                          painter: _GlassRimPainter(
+                                    if (press > 0.005)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: _GlassFilter(
+                                            blur: 0,
+                                            opacity: press,
                                             radius: 99,
-                                            dark: c.dark,
-                                            darkMix: scope.darkMix,
-                                            specular: 0.40 + 0.60 * press,
-                                            borderColor: Color.lerp(
-                                              navSel.border,
-                                              Colors.white.withValues(
-                                                alpha: c.dark ? .46 : .76,
-                                              ),
-                                              press,
-                                            ),
+                                            rim: 18,
+                                            amount: 22 * press,
+                                            spread: 0.22 * press,
+                                            depth: 1.0 * press,
+                                            specular: 0.95 * press,
                                             lightShift: lightShift,
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                borderRadius:
+                                                    BorderRadius.circular(99),
+                                                gradient: LinearGradient(
+                                                  begin: Alignment(
+                                                    -0.8 + lightShift * 0.3,
+                                                    -1.0,
+                                                  ),
+                                                  end: Alignment(
+                                                    0.8 + lightShift * 0.3,
+                                                    1.0,
+                                                  ),
+                                                  colors: [
+                                                    Colors.white.withValues(
+                                                      alpha:
+                                                          (c.dark ? .10 : .22) *
+                                                          press,
+                                                    ),
+                                                    Colors.transparent,
+                                                    Colors.white.withValues(
+                                                      alpha:
+                                                          (c.dark ? .05 : .12) *
+                                                          press,
+                                                    ),
+                                                  ],
+                                                  stops: const [0.0, 0.52, 1.0],
+                                                ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
+                                    if (press > 0.005)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: CustomPaint(
+                                            painter: _GlassRimPainter(
+                                              radius: 99,
+                                              dark: c.dark,
+                                              darkMix: scope.darkMix,
+                                              floating: true,
+                                              opacity: press,
+                                              specular: press,
+                                              borderColor: Colors.white
+                                                  .withValues(
+                                                    alpha: c.dark ? .36 : .72,
+                                                  ),
+                                              lightShift: lightShift,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
                                   ],
                                 ),
                               ),
