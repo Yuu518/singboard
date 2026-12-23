@@ -145,6 +145,7 @@ pub(super) struct ProxyUi {
     hovered: Option<String>,
     hover_motion: HashMap<(bool, String), (Instant, f32, bool)>,
     pointer: Option<Point<Pixels>>,
+    pub(super) batches: HashMap<(bool, String), (Task<()>, HashSet<String>)>,
     pub(super) testing_groups: HashMap<String, (usize, usize)>,
     pub(super) testing_providers: HashMap<String, (usize, usize)>,
     pub(super) testing_nodes: HashMap<String, usize>,
@@ -153,12 +154,6 @@ pub(super) struct ProxyUi {
 }
 
 impl ProxyUi {
-    pub(super) fn clear_testing(&mut self) {
-        self.testing_groups.clear();
-        self.testing_providers.clear();
-        self.testing_nodes.clear();
-    }
-
     pub(super) fn is_node_testing(&self, name: &str) -> bool {
         self.testing_nodes.contains_key(name)
     }
@@ -914,6 +909,7 @@ impl Workspace {
                         );
                     let checking = self.proxy_ui.testing_providers.get(name).copied();
                     let hc_btn = if checking.is_some() {
+                        let name = name.clone();
                         super::settings::speedtest_action_pill(
                             ("pp-hc", pi),
                             SharedString::from(format!("pp-hc-spin-{pi}")),
@@ -922,7 +918,12 @@ impl Workspace {
                             false,
                             palette,
                         )
-                        .aria_label("正在测速")
+                        .aria_label("取消健康检查")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_batch(true, &name, cx);
+                        }))
                     } else {
                         let name = name.clone();
                         super::settings::speedtest_action_pill(
@@ -1410,7 +1411,12 @@ impl Workspace {
                     false,
                     palette,
                 )
-                .aria_label("正在测速")
+                .aria_label("取消测速")
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_batch(false, &group_test, cx);
+                }))
             } else {
                 super::settings::speedtest_action_pill(
                     ("group-test", gi),

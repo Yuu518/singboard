@@ -18,9 +18,9 @@ final _openLogs = _library
     >('sb_logs_open');
 final _drain = _library
     .lookupFunction<
-      Pointer<Utf8> Function(Pointer<Void>),
-      Pointer<Utf8> Function(Pointer<Void>)
-    >('sb_stream_drain');
+      Pointer<Utf8> Function(Pointer<Void>, Bool),
+      Pointer<Utf8> Function(Pointer<Void>, bool)
+    >('sb_stream_changes');
 final _closePointer = _library.lookup<NativeFunction<Void Function(Pointer<Void>)>>(
   'sb_stream_close',
 );
@@ -85,7 +85,9 @@ class _FfiWorker {
       }
     });
     exit.listen((_) {
-      _reset(StateError('后台接口线程已退出'));
+      final error = StateError('后台接口线程已退出');
+      if (!ready.isCompleted) ready.completeError(error);
+      _reset(error);
     });
     _receivePort = receive;
     _exitPort = exit;
@@ -137,7 +139,10 @@ void _ffiWorkerMain(SendPort mainPort) {
     final kind = message[1] as String;
     try {
       final dynamic data;
-      if (kind == 'clash') {
+      if (kind == 'stream') {
+        final response = _drain(Pointer<Void>.fromAddress(message[2] as int), message[3] as bool);
+        data = response == nullptr ? null : jsonDecode(_takeString(response));
+      } else if (kind == 'clash') {
         final endpoint = message[2] as String;
         final secret = message[3] as String;
         final payload = message[4] as String;
@@ -172,6 +177,7 @@ void _ffiWorkerMain(SendPort mainPort) {
 }
 
 final _worker = _FfiWorker();
+final _streamWorker = _FfiWorker();
 
 const _fastClashOps = {
   'summary',
@@ -270,22 +276,23 @@ class NativeStream implements Finalizable {
     _streamFinalizer.attach(this, _handle, detach: this);
   }
 
-  Map<String, dynamic> drain() {
-    if (_handle == nullptr) {
-      return const {
-        'status': '未连接',
-        'failures': 0,
-        'has_frame': false,
-        'logs': <dynamic>[],
-        'traffic': <dynamic>[],
-        'dropped': 0,
-      };
+  bool _reading = false;
+  bool _closing = false;
+
+  Future<Map<String, dynamic>?> drain({bool full = true}) async {
+    if (_handle == nullptr || _closing || _reading) return null;
+    _reading = true;
+    try {
+      return await _streamWorker.call(['stream', _handle.address, full]) as Map<String, dynamic>?;
+    } finally {
+      _reading = false;
+      if (_closing) close();
     }
-    return jsonDecode(_takeString(_drain(_handle))) as Map<String, dynamic>;
   }
 
   void close() {
-    if (_handle == nullptr) return;
+    _closing = true;
+    if (_handle == nullptr || _reading) return;
     _streamFinalizer.detach(this);
     final handle = _handle;
     _handle = nullptr;

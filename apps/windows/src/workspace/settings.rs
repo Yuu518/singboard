@@ -1616,7 +1616,7 @@ impl Workspace {
                                         div()
                                             .text_size(crate::theme::text_px(14.)).line_height(crate::theme::text_px(20.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(self.core_status_label()),
+                                            .child(format!("{} · {}", self.core_status_label(), self.api_status_label())),
                                     )
                                     .when_some(self.uptime().filter(|_| local_running), |el, uptime| {
                                         el.child(

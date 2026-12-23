@@ -279,7 +279,25 @@ class _ConfigPageState extends State<ConfigPage> {
         case 'edit':
           await openEditor('profile', id: id, title: name);
         case 'refresh':
-          final changed = await configRequest(directory, 'refresh', {'id': id});
+          final preview = await configRequest(directory, 'preview', {'id': id});
+          var changed = preview['changed'] == true;
+          if (preview['ticket'] case final String ticket) {
+            var apply = false;
+            try {
+              apply = mounted && await _confirm(
+                context,
+                '更新「$name」',
+                preview['diff'] as String,
+                '确认更新',
+              );
+            } finally {
+              changed = await configRequest(directory, 'finish_preview', {
+                'ticket': ticket,
+                'apply': apply,
+              }) == true;
+            }
+            if (!apply) return;
+          }
           message = changed == true ? '远程配置「$name」有新内容，已更新' : '远程配置「$name」已是最新';
         case 'remove':
           await configRequest(directory, 'remove', {'id': id});

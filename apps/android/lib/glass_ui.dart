@@ -449,7 +449,7 @@ class SpeedtestActionPill extends StatelessWidget {
                 type: MaterialType.transparency,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(999),
-                  onTap: isBusy ? null : onTap,
+                  onTap: busy ? null : onTap,
                   child: Padding(
                     padding: EdgeInsets.fromLTRB(
                       compact ? 7.5 : 9,

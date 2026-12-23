@@ -60,6 +60,23 @@ class ConnectionsPage extends StatefulWidget {
   State<ConnectionsPage> createState() => _ConnectionsPageState();
 }
 
+class _RowFilter {
+  List<Item>? source;
+  String query = '';
+  List<Item> rows = [];
+  String? sort;
+
+  List<Item> select(List<Item> data, String text, bool Function(Item) matches) {
+    if (identical(source, data) && query == text) return rows;
+    final narrow = identical(source, data) && text.startsWith(query);
+    rows = (narrow ? rows : data).where(matches).toList();
+    source = data;
+    query = text;
+    sort = null;
+    return rows;
+  }
+}
+
 class _ConnectionsPageState extends State<ConnectionsPage> {
   final _searchCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
@@ -80,6 +97,8 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
   late String sort = sorts.containsKey(widget.sort) ? widget.sort : 'recent';
   (List<Item>, List<Item>, num, num)? frozen;
   final _closingIds = <String>{};
+  final _activeFilter = _RowFilter();
+  final _historyFilter = _RowFilter();
   final _closingTimers = <String, Timer>{};
   bool _touchHeld = false, _listHovered = false;
   Timer? _touchReleaseTimer;
@@ -685,16 +704,12 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     final scope = GlassScope.of(context);
     final activeList = frozen?.$1 ?? widget.active;
     final historyList = frozen?.$2 ?? widget.history;
-    final activeMatches = activeList
-        .where(
-          (item) =>
-              !_closingIds.contains(item['id']?.toString() ?? '') &&
-              matches(item),
-        )
-        .toList();
-    final historyMatches = historyList.where(matches).toList();
+    final activeMatches = _activeFilter.select(activeList, query, matches);
+    final historyMatches = _historyFilter.select(historyList, query, matches);
     final nextCounts = (
-      activeCount: activeMatches.length,
+      activeCount: _closingIds.isEmpty
+          ? activeMatches.length
+          : activeMatches.where((item) => !_closingIds.contains(item['id']?.toString() ?? '')).length,
       historyCount: historyMatches.length,
     );
     final countsNotifier = widget.tabCounts;
@@ -705,9 +720,12 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
         }
       });
     }
-    final sorted = closed ? List<Item>.of(historyMatches) : List<Item>.of(activeMatches);
-    sorted.sort(compare);
-    final rows = _prepareRows(sorted, (closed, effectiveSort, query));
+    final filter = closed ? _historyFilter : _activeFilter;
+    if (filter.sort != effectiveSort) {
+      filter.rows.sort(compare);
+      filter.sort = effectiveSort;
+    }
+    final rows = _prepareRows(filter.rows, (closed, effectiveSort, query));
     final liveRows = [
       for (final r in rows)
         if (r.state == _RowState.live) r.conn,

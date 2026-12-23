@@ -53,6 +53,10 @@ pub struct Traffic {
 
 #[derive(Serialize)]
 pub struct Batch {
+    #[serde(skip)]
+    delivered: Option<(&'static str, u32, bool, bool)>,
+    #[serde(skip)]
+    deferred: Option<Arc<Value>>,
     pub status: &'static str,
     pub failures: u32,
     pub has_frame: bool,
@@ -63,6 +67,8 @@ pub struct Batch {
     pub memory_open: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<Arc<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<bool>,
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     pub closed: VecDeque<Value>,
 }
@@ -70,6 +76,8 @@ pub struct Batch {
 impl Batch {
     fn pending() -> Self {
         Self {
+            delivered: None,
+            deferred: None,
             status: "连接中",
             failures: 0,
             has_frame: false,
@@ -79,8 +87,50 @@ impl Batch {
             memory: None,
             memory_open: false,
             connections: None,
+            replay: None,
             closed: VecDeque::new(),
         }
+    }
+
+    fn take(&mut self) -> Self {
+        Batch {
+            delivered: None,
+            deferred: None,
+            status: self.status,
+            failures: self.failures,
+            has_frame: self.has_frame,
+            logs: std::mem::take(&mut self.logs),
+            traffic: std::mem::take(&mut self.traffic),
+            dropped: std::mem::take(&mut self.dropped),
+            memory: self.memory.take(),
+            memory_open: self.memory_open,
+            connections: self.connections.take(),
+            replay: None,
+            closed: std::mem::take(&mut self.closed),
+        }
+    }
+
+    fn take_changes(&mut self, full: bool) -> Option<Self> {
+        let status = (self.status, self.failures, self.has_frame, self.memory_open);
+        if self.delivered == Some(status)
+            && self.connections.is_none() && (!full || self.deferred.is_none())
+            && self.memory.is_none() && self.logs.is_empty() && self.traffic.is_empty()
+            && self.closed.is_empty() && self.dropped == 0
+        {
+            return None;
+        }
+        self.delivered = Some(status);
+        let mut batch = self.take();
+        if full {
+            if batch.connections.is_none() && self.deferred.is_some() {
+                batch.replay = Some(true);
+            }
+            batch.connections = batch.connections.or(self.deferred.take());
+        } else if let Some(snapshot) = batch.connections.take() {
+            batch.connections = Some(Arc::new(serde_json::json!({"metrics": &snapshot["metrics"]})));
+            self.deferred = Some(snapshot);
+        }
+        Some(batch)
     }
 
     fn disconnected(&mut self, feed: Feed, status: &'static str) {
@@ -93,7 +143,10 @@ impl Batch {
         self.has_frame = false;
         self.failures = self.failures.saturating_add(1);
         match feed {
-            Feed::Connections => self.connections = None,
+            Feed::Connections => {
+                self.connections = None;
+                self.deferred = None;
+            }
             Feed::Traffic => self.traffic.clear(),
             _ => {}
         }
@@ -175,18 +228,11 @@ impl Subscription {
 
     pub fn drain(&self) -> Batch {
         let mut batch = self.batch.lock().unwrap();
-        Batch {
-            status: batch.status,
-            failures: batch.failures,
-            has_frame: batch.has_frame,
-            logs: std::mem::take(&mut batch.logs),
-            traffic: std::mem::take(&mut batch.traffic),
-            dropped: std::mem::take(&mut batch.dropped),
-            memory: batch.memory.take(),
-            memory_open: batch.memory_open,
-            connections: batch.connections.take(),
-            closed: std::mem::take(&mut batch.closed),
-        }
+        batch.take()
+    }
+
+    pub(crate) fn drain_changes(&self, full: bool) -> Option<Batch> {
+        self.batch.lock().unwrap().take_changes(full)
     }
 }
 
@@ -409,6 +455,26 @@ mod android_config;
 mod connection_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn compact_delivery_skips_idle_frames_and_replays_latest_rows_once() {
+        let mut batch = Batch::pending();
+        assert!(batch.take_changes(false).is_some());
+        assert!(batch.take_changes(false).is_none());
+        let mut previous = None;
+        for id in ["one", "two"] {
+            let frame = serde_json::json!({"connections": [{"id": id}]});
+            record(&mut batch, Feed::Connections, &frame.to_string(), &mut previous);
+            let data = batch.take_changes(false).unwrap().connections.unwrap();
+            assert_eq!(data["metrics"]["connectionCount"], 1);
+            assert!(data.get("connections").is_none());
+        }
+        assert!(batch.take_changes(false).is_none());
+        assert_eq!(batch.take_changes(true).unwrap().connections.unwrap()["connections"][0]["id"], "two");
+        assert!(batch.take_changes(true).is_none());
+        batch.disconnected(Feed::Connections, "断开");
+        assert!(batch.take_changes(true).unwrap().connections.is_none());
+    }
+
     #[test]
     fn rates_history_and_topology_use_consecutive_snapshots() {
         let initial = json!({"id":"a","metadata":{"network":"tcp","sourceIP":"127.0.0.1"},"rule":"Domain","rulePayload":"sample.test","chains":["exit","group"],"start":"2026-01-01T00:00:00Z","download":5,"upload":0});

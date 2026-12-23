@@ -17,6 +17,7 @@ class SettingsPage extends StatefulWidget {
   final String endpoint;
   final TailscaleController? tailscale;
   final bool clashConnected;
+  final String apiLabel;
   final String rootStatus;
   final bool rootRunning;
   final bool probing;
@@ -43,6 +44,7 @@ class SettingsPage extends StatefulWidget {
     required this.endpoint,
     this.tailscale,
     this.clashConnected = false,
+    this.apiLabel = 'API 未连接',
     required this.rootStatus,
     required this.rootRunning,
     required this.probing,
@@ -2348,7 +2350,7 @@ class _SettingsPageState extends State<SettingsPage>
     final hasWallpaper = widget.wallpaperPath?.isNotEmpty == true;
     final start = _startPage(prefs);
     final work = prefs['workingDir'] as String? ?? '';
-    final isRunning = root ? widget.rootRunning : version.isNotEmpty;
+    final isRunning = root ? widget.rootRunning : widget.clashConnected;
     final dotColor = isRunning ? c.success : c.error;
     final haloColor = isRunning ? c.successSoft : c.dangerSoft;
 
@@ -2441,8 +2443,8 @@ class _SettingsPageState extends State<SettingsPage>
                                 children: [
                                   Text(
                                     root
-                                        ? widget.rootStatus
-                                        : (version.isEmpty ? '未连接' : '已连接'),
+                                        ? '${widget.rootStatus} · ${widget.apiLabel}'
+                                        : widget.apiLabel,
                                     style: TextStyle(
                                       fontSize: 14,
                                       fontWeight: FontWeight.w600,

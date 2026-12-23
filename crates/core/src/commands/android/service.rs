@@ -39,7 +39,7 @@ fn lf(text: &str) -> String {
 #[derive(Serialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatus {
-    state: String,
+    pub(crate) state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -3,6 +3,26 @@ import 'package:material_ui/material_ui.dart';
 import 'package:singboard_native/glass_ui.dart';
 
 void main() {
+  testWidgets('测速进度允许取消，忙碌时保持禁用', (tester) async {
+    var taps = 0;
+    for (final busy in [false, true]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SpeedtestActionPill(
+              progress: (2, 5),
+              busy: busy,
+              onTap: () => taps++,
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('2/5'));
+      await tester.pump();
+      expect(taps, 1);
+    }
+  });
+
   testWidgets('底栏拖动松手后切页，取消保留当前页，重复点选会回调当前页', (tester) async {
     const destinations = [
       GlassBottomNavItem('home', '概览'),

@@ -58,6 +58,13 @@ fn lock_config(path: &Path) -> Result<std::fs::File, String> {
     Err(format!("无法锁定配置文件：{}", last_error.unwrap()))
 }
 
+pub fn create_checked(path: &Path, content: &[u8]) -> Result<(), String> {
+    let _lock = lock_config(path)?;
+    stage(path, content)?.persist_noclobber(path)
+        .map_err(|e| format!("配置已存在或无法写入：{e}"))?;
+    Ok(())
+}
+
 pub fn replace_checked(
     path: &Path,
     content: &[u8],
@@ -268,6 +275,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"current");
         assert_eq!(std::fs::read(&backup).unwrap(), b"older");
         assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn first_download_does_not_overwrite_a_newly_created_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.json");
+        create_checked(&path, b"first").unwrap();
+        assert!(create_checked(&path, b"late").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"first");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::input::InputState;
 use singboard_core::{
     config_files,
-    profiles::{download, validate_jsonc},
+    profiles::{RefreshGuard, download, preview_diff, validate_jsonc},
     settings::{ConfigProfile, Settings},
 };
 use std::{
@@ -44,12 +44,112 @@ pub(super) enum ConfigDialog {
         error: String,
         busy: bool,
     },
+    Preview {
+        update: Option<Box<RemoteUpdate>>,
+        diff: String,
+    },
     ConfirmDelete {
         id: String,
         name: String,
         is_remote: bool,
         is_active: bool,
     },
+}
+
+pub(super) struct RemoteUpdate {
+    _guard: RefreshGuard,
+    profile: ConfigProfile,
+    dest: PathBuf,
+    original: Option<String>,
+    text: String,
+}
+
+async fn validate_remote(prefs: &Settings, dest: &Path, text: &str) -> Result<(), String> {
+    let parent = dest.parent().ok_or("配置路径无效")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if prefs.singbox_path.trim().is_empty() {
+        return Ok(());
+    }
+    let tmp = tempfile::Builder::new().suffix(".json").tempfile_in(parent)
+        .map_err(|e| e.to_string())?.into_temp_path();
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    config_files::run_singbox_check(
+        &prefs.singbox_path,
+        &tmp.to_string_lossy(),
+        (!prefs.working_dir.trim().is_empty()).then_some(prefs.working_dir.as_str()),
+    ).await?;
+    Ok(())
+}
+
+impl RemoteUpdate {
+    async fn prepare(profile: &ConfigProfile, url: &str) -> Result<Self, String> {
+        let dest = remote_config_path(&profile.id)?;
+        let guard = RefreshGuard::acquire(dest.clone())?;
+        let prefs = crate::maintenance::preferences()?;
+        let original = match std::fs::read_to_string(&dest) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let text = download(url).await?;
+        validate_remote(&prefs, &dest, &text).await?;
+        Ok(Self { _guard: guard, profile: profile.clone(), dest, original, text })
+    }
+
+    fn apply(self, edit: Option<(&str, &str, u32)>) -> Result<(bool, bool), String> {
+        let dir = crate::service::data_dir()?;
+        let mut changed = false;
+        let mut active = false;
+        Settings::edit(&dir, |p| {
+            let id = &self.profile.id;
+            active = p.active_config_profile_id == *id;
+            if let Some((_, url, _)) = edit
+                && p.config_profiles.iter().any(|v| v.id != *id && v.kind == "remote" && v.source == url)
+            {
+                return Err("这个订阅地址已存在".into());
+            }
+            let entry = p.config_profiles.iter_mut()
+                .find(|v| v.id == *id && v.source == self.profile.source
+                    && v.kind == "remote" && v.last_updated == self.profile.last_updated)
+                .ok_or("订阅已变更或删除，请刷新后重试")?;
+            changed = match &self.original {
+                Some(original) => config_files::replace_checked(
+                    &self.dest, self.text.as_bytes(), Some(original.as_bytes())
+                )?,
+                None => {
+                    config_files::create_checked(&self.dest, self.text.as_bytes())?;
+                    true
+                }
+            };
+            if let Some((name, url, hours)) = edit {
+                entry.name = name.into();
+                entry.source = url.into();
+                entry.auto_update_interval = hours;
+            }
+            if changed {
+                entry.backup_updated_at = entry.last_updated.clone();
+            }
+            entry.last_updated = super::now_iso();
+            entry.last_fetch_error.clear();
+            Ok(())
+        }).map_err(|e| if changed {
+            format!("配置已更新，但订阅信息保存失败：{e}")
+        } else {
+            e
+        })?;
+        Ok((changed, active))
+    }
+}
+
+fn save_fetch_error(profile: &ConfigProfile, error: &str) -> Result<(), String> {
+    Settings::edit(&crate::service::data_dir()?, |p| {
+        if let Some(entry) = p.config_profiles.iter_mut().find(|v|
+            v.id == profile.id && v.source == profile.source && v.last_updated == profile.last_updated
+        ) {
+            entry.last_fetch_error = error.into();
+        }
+        Ok(())
+    })
 }
 
 fn remote_config_path(id: &str) -> Result<PathBuf, String> {
@@ -418,24 +518,15 @@ impl Workspace {
             let text = download(&url_val).await?;
             let id = new_profile_id();
             let dest = remote_config_path(&id)?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            if !prefs.singbox_path.trim().is_empty() {
-                let tmp = dest.with_extension("tmp.json");
-                std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-                let check = config_files::run_singbox_check(
-                    &prefs.singbox_path,
-                    &tmp.to_string_lossy(),
-                    (!prefs.working_dir.trim().is_empty()).then_some(prefs.working_dir.as_str()),
-                )
-                .await;
-                let _ = std::fs::remove_file(&tmp);
-                check?;
-            }
-            singboard_core::profiles::write_atomic(&dest, text.as_bytes())?;
+            validate_remote(&prefs, &dest, &text).await?;
             let now = super::now_iso();
-            Settings::edit(&dir, |p| {
+            let mut created = false;
+            let result = Settings::edit(&dir, |p| {
+                if p.config_profiles.iter().any(|v| v.kind == "remote" && v.source == url_val) {
+                    return Err("这个订阅地址已存在".into());
+                }
+                config_files::create_checked(&dest, text.as_bytes())?;
+                created = true;
                 p.config_profiles.push(ConfigProfile {
                     id: id.clone(),
                     name: name_val.clone(),
@@ -446,7 +537,13 @@ impl Workspace {
                     ..Default::default()
                 });
                 Ok(())
-            })?;
+            });
+            if let Err(error) = result {
+                if created && let Err(e) = std::fs::remove_file(&dest) {
+                    return Err(format!("{error}。清理新配置失败：{e}"));
+                }
+                return Err(error);
+            }
             Ok::<_, String>(format!("已添加远程配置「{name_val}」，点「使用」即可启用"))
         });
         cx.spawn(async move |weak, cx| {
@@ -527,30 +624,14 @@ impl Workspace {
                     if !source_val.starts_with("http://") && !source_val.starts_with("https://") {
                         return Err("请输入以 http:// 或 https:// 开头的远程地址".into());
                     }
-                    let text = download(&source_val).await?;
-                    let dest = remote_config_path(&id)?;
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    if !prefs.singbox_path.trim().is_empty() {
-                        let tmp = dest.with_extension("tmp.json");
-                        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-                        let check = config_files::run_singbox_check(
-                            &prefs.singbox_path,
-                            &tmp.to_string_lossy(),
-                            (!prefs.working_dir.trim().is_empty())
-                                .then_some(prefs.working_dir.as_str()),
-                        )
-                        .await;
-                        let _ = std::fs::remove_file(&tmp);
-                        check?;
-                    }
-                    config_files::replace_with_backup(&dest, text.as_bytes())?;
-                    if is_active {
+                    let (_, active) = RemoteUpdate::prepare(&before, &source_val).await?
+                        .apply(Some((&name_val, &source_val, hours)))?;
+                    if active {
                         restarted_note = Some(format!(
                             "「{name_val}」改用了新的远程地址，重启核心后生效。"
                         ));
                     }
+                    return Ok((format!("已保存「{name_val}」"), restarted_note));
                 }
             } else {
                 let resolved = resolve_local_input(&source_val, &prefs.working_dir)?;
@@ -573,21 +654,16 @@ impl Workspace {
                 }
             }
 
-            let now = super::now_iso();
             if is_active && !is_remote && !next_source.eq_ignore_ascii_case(&before.source) {
                 sync_service_config(Path::new(&next_source)).await?;
             }
             Settings::edit(&dir, |p| {
-                if let Some(entry) = p.config_profiles.iter_mut().find(|v| v.id == id) {
-                    entry.name = name_val.clone();
-                    if is_remote && next_source != entry.source {
-                        entry.last_updated = now.clone();
-                        entry.last_fetch_error.clear();
-                    }
-                    entry.source = next_source.clone();
-                    if is_remote {
-                        entry.auto_update_interval = hours;
-                    }
+                let entry = p.config_profiles.iter_mut().find(|v| v.id == id && v.source == before.source)
+                    .ok_or("配置已变更或删除，请刷新后重试")?;
+                entry.name = name_val.clone();
+                entry.source = next_source.clone();
+                if is_remote {
+                    entry.auto_update_interval = hours;
                 }
                 if is_active && !is_remote {
                     p.config_path = next_source;
@@ -676,7 +752,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn poll_due_remote_profiles(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn poll_due_remote_profiles(&mut self, cx: &mut Context<Self>) {
         if self.auto_updating_profiles || self.config_busy.is_some() {
             return;
         }
@@ -689,7 +765,6 @@ impl Workspace {
         self.last_profile_auto_check = Some(std::time::Instant::now());
         self.auto_updating_profiles = true;
         let task = singboard_core::runtime().spawn(async move {
-            let dir = crate::service::data_dir()?;
             let prefs = crate::maintenance::preferences()?;
             let Some(now_secs) = parse_iso_seconds(&super::now_iso()) else {
                 return Ok::<_, String>((Vec::new(), Vec::new(), false));
@@ -707,70 +782,19 @@ impl Workspace {
             let mut errors = Vec::new();
             let mut active_changed = false;
             for profile in due {
-                let dest = match remote_config_path(&profile.id) {
-                    Ok(path) => path,
-                    Err(e) => {
-                        errors.push(format!("{} · {e}", profile.name));
-                        continue;
+                let result = RemoteUpdate::prepare(&profile, &profile.source).await
+                    .and_then(|update| update.apply(None));
+                match result {
+                    Ok((true, active)) => {
+                        updated_names.push(profile.name);
+                        active_changed |= active;
                     }
-                };
-                if let Some(parent) = dest.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        errors.push(format!("{} · {e}", profile.name));
-                        continue;
-                    }
-                }
-                let res: Result<bool, String> = async {
-                    let text = download(&profile.source).await?;
-                    if !prefs.singbox_path.trim().is_empty() {
-                        let tmp = dest.with_extension("tmp.json");
-                        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-                        let check = config_files::run_singbox_check(
-                            &prefs.singbox_path,
-                            &tmp.to_string_lossy(),
-                            (!prefs.working_dir.trim().is_empty())
-                                .then_some(prefs.working_dir.as_str()),
-                        )
-                        .await;
-                        let _ = std::fs::remove_file(&tmp);
-                        check?;
-                    }
-                    config_files::replace_with_backup(&dest, text.as_bytes())
-                }
-                .await;
-                let now = super::now_iso();
-                match res {
-                    Ok(changed) => {
-                        let is_active = prefs.active_config_profile_id == profile.id;
-                        let _ = Settings::edit(&dir, |p| {
-                            if let Some(entry) =
-                                p.config_profiles.iter_mut().find(|v| v.id == profile.id)
-                            {
-                                if changed {
-                                    entry.backup_updated_at = entry.last_updated.clone();
-                                }
-                                entry.last_updated = now;
-                                entry.last_fetch_error.clear();
-                            }
-                            Ok(())
-                        });
-                        if changed {
-                            updated_names.push(profile.name);
-                            if is_active {
-                                active_changed = true;
-                            }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if let Err(e) = save_fetch_error(&profile, &error) {
+                            errors.push(format!("保存订阅状态失败：{e}"));
                         }
-                    }
-                    Err(err) => {
-                        let _ = Settings::edit(&dir, |p| {
-                            if let Some(entry) =
-                                p.config_profiles.iter_mut().find(|v| v.id == profile.id)
-                            {
-                                entry.last_fetch_error = err.clone();
-                            }
-                            Ok(())
-                        });
-                        errors.push(format!("{} · {err}", profile.name));
+                        errors.push(format!("{} · {error}", profile.name));
                     }
                 }
             }
@@ -780,6 +804,9 @@ impl Workspace {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
                 this.auto_updating_profiles = false;
+                if let Err(ref error) = result {
+                    this.message(format!("检查订阅失败：{error}"), true, cx);
+                }
                 if let Ok((updated, errors, active_changed)) = result {
                     if !updated.is_empty() {
                         this.message(
@@ -810,87 +837,64 @@ impl Workspace {
         if self.config_busy.is_some() || profile.kind != "remote" {
             return;
         }
-        let id = profile.id.clone();
-        let name = profile.name.clone();
-        self.config_busy = Some(id.clone());
+        self.config_busy = Some(profile.id.clone());
         self.load_error.clear();
         let task = singboard_core::runtime().spawn(async move {
-            let dir = crate::service::data_dir()?;
-            let prefs = crate::maintenance::preferences()?;
-            let dest = remote_config_path(&id)?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let res: Result<bool, String> = async {
-                let text = download(&profile.source).await?;
-                if !prefs.singbox_path.trim().is_empty() {
-                    let tmp = dest.with_extension("tmp.json");
-                    std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-                    let check = config_files::run_singbox_check(
-                        &prefs.singbox_path,
-                        &tmp.to_string_lossy(),
-                        (!prefs.working_dir.trim().is_empty())
-                            .then_some(prefs.working_dir.as_str()),
-                    )
-                    .await;
-                    let _ = std::fs::remove_file(&tmp);
-                    check?;
+            let update = match RemoteUpdate::prepare(&profile, &profile.source).await {
+                Ok(update) => update,
+                Err(error) => {
+                    save_fetch_error(&profile, &error)?;
+                    return Err(error);
                 }
-                config_files::replace_with_backup(&dest, text.as_bytes())
-            }
-            .await;
-            let now = super::now_iso();
-            match res {
-                Ok(changed) => {
-                    let is_active = prefs.active_config_profile_id == id;
-                    Settings::edit(&dir, |p| {
-                        if let Some(entry) = p.config_profiles.iter_mut().find(|v| v.id == id) {
-                            if changed {
-                                entry.backup_updated_at = entry.last_updated.clone();
-                            }
-                            entry.last_updated = now;
-                            entry.last_fetch_error.clear();
-                        }
-                        Ok(())
-                    })?;
-                    Ok((name, changed, is_active))
-                }
-                Err(err) => {
-                    let _ = Settings::edit(&dir, |p| {
-                        if let Some(entry) = p.config_profiles.iter_mut().find(|v| v.id == id) {
-                            entry.last_fetch_error = err.clone();
-                        }
-                        Ok(())
-                    });
-                    Err(err)
-                }
-            }
+            };
+            let diff = update.original.as_ref().filter(|old| **old != update.text)
+                .map(|old| preview_diff(old, &update.text));
+            Ok((update, diff))
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
                 this.config_busy = None;
                 match result {
-                    Ok((name, changed, is_active)) => {
+                    Ok((update, Some(diff))) if this.page == Page::Config && this.config_dialog.is_none() => {
+                        this.config_dialog = Some(ConfigDialog::Preview {
+                            update: Some(Box::new(update)), diff,
+                        });
+                    }
+                    Ok((_, Some(_))) => this.message("已取消更新，请在配置页重新预览".into(), false, cx),
+                    Ok((update, None)) => this.apply_remote_update(update, cx),
+                    Err(error) => this.message(format!("更新失败：{error}"), true, cx),
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn apply_remote_update(&mut self, update: RemoteUpdate, cx: &mut Context<Self>) {
+        self.config_busy = Some(update.profile.id.clone());
+        let name = update.profile.name.clone();
+        let task = singboard_core::runtime().spawn_blocking(move || update.apply(None));
+        cx.spawn(async move |weak, cx| {
+            let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = weak.update(cx, |this, cx| {
+                this.config_busy = None;
+                match result {
+                    Ok((changed, active)) => {
                         this.message(if changed {
                             format!("远程配置「{name}」有新内容，已更新")
                         } else {
                             format!("远程配置「{name}」已是最新")
-                        },false,cx);
-                        if changed && is_active {
-                            this.pending_restart =
-                                Some(format!("「{name}」更新了新内容，重启核心后生效。"));
+                        }, false, cx);
+                        if changed && active {
+                            this.pending_restart = Some(format!("「{name}」更新了新内容，重启核心后生效。"));
                         }
                     }
-                    Err(err) => {
-                        this.message(format!("更新失败，保留现有配置：{err}"),true,cx);
-                    }
+                    Err(error) => this.message(format!("更新失败：{error}"), true, cx),
                 }
                 cx.notify();
             });
-        })
-        .detach();
-        cx.notify();
+        }).detach();
     }
 
     fn restore_profile_backup(&mut self, profile: ConfigProfile, cx: &mut Context<Self>) {
@@ -904,6 +908,7 @@ impl Workspace {
             let dir = crate::service::data_dir()?;
             let prefs = crate::maintenance::preferences()?;
             let path = profile_file_path(&profile)?;
+            let _guard = RefreshGuard::acquire(path.clone())?;
             config_files::swap_with_backup(&path)?;
             let is_active = prefs.active_config_profile_id == id;
             let now = super::now_iso();
@@ -942,22 +947,31 @@ impl Workspace {
 
     fn confirm_delete_profile(&mut self, id: String, is_remote: bool, cx: &mut Context<Self>) {
         self.close_config_dialog(cx);
-        if let Ok(dir) = crate::service::data_dir() {
-            if is_remote && let Ok(path) = remote_config_path(&id) {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(config_files::config_backup_path(&path));
-            }
-            if let Err(e) = Settings::edit(&dir, |p| {
+        let result = (|| {
+            let dir = crate::service::data_dir()?;
+            let path = is_remote.then(|| remote_config_path(&id)).transpose()?;
+            let _guard = path.clone().map(RefreshGuard::acquire).transpose()?;
+            Settings::edit(&dir, |p| {
                 p.config_profiles.retain(|v| v.id != id);
                 if p.active_config_profile_id == id {
                     p.active_config_profile_id.clear();
                 }
                 Ok(())
-            }) {
-                self.message(e,true,cx);
-            } else {
-                self.message("已删除配置".into(),false,cx);
+            })?;
+            if let Some(path) = path {
+                for file in [config_files::config_backup_path(&path), path] {
+                    if let Err(e) = std::fs::remove_file(file)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("已移除订阅，但清理文件失败：{e}"));
+                    }
+                }
             }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.message("已删除配置".into(), false, cx),
+            Err(error) => self.message(error, true, cx),
         }
         cx.notify();
     }
@@ -990,6 +1004,26 @@ impl Workspace {
                 .gap_4()
         };
         let card = match dialog {
+            ConfigDialog::Preview { diff, .. } => dialog_card(width)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("订阅更新预览"))
+                .child(div().id("config-diff").max_h(px(300.)).overflow_y_scroll()
+                    .text_sm().child(diff.clone()))
+                .child(div().flex().justify_end().gap_2()
+                    .child(div().id("preview-cancel").cursor_pointer().px_4().py(px(6.))
+                        .rounded_full().hover(|s| s.bg(p.hover())).text_sm().child("取消")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_config_dialog(cx))))
+                    .child(div().id("preview-apply").cursor_pointer().px_4().py(px(6.))
+                        .rounded_full().bg(p.primary_fill()).text_color(rgb(0xffffff))
+                        .text_sm().child("确认更新")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(ConfigDialog::Preview { update, .. }) = &mut this.config_dialog
+                                && let Some(update) = update.take()
+                            {
+                                this.close_config_dialog(cx);
+                                this.apply_remote_update(*update, cx);
+                            }
+                        })))),
+
             ConfigDialog::AddLocal {
                 name,
                 path,

@@ -486,6 +486,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
 
   void _resetTesting() {
     testGeneration++;
+    _batches.clear();
     testingGroups.clear();
     testingProviders.clear();
     testingNodes.clear();
@@ -1153,27 +1154,18 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _triggerAutoGroupDelay(
-    String groupName,
-    String url,
-    int runGen,
-  ) async {
-    final ep = widget.endpoint;
-    final sec = widget.secret;
-    try {
-      await clashRequest(ep, sec, 'group_delay', {
-        'name': groupName,
-        'url': url,
-        'ipv6': false,
-      });
-    } catch (_) {}
-    if (!mounted ||
-        runGen != testGeneration ||
-        ep != widget.endpoint ||
-        sec != widget.secret) {
-      return;
-    }
-    unawaited(_refreshItemsSilent());
+  final _batches = <(bool, String), Set<String>>{};
+
+  void _cancelBatch(bool provider, String name) {
+    final pending = _batches.remove((provider, name));
+    if (pending == null) return;
+    setState(() {
+      for (final node in pending) {
+        _unmarkNodeTesting(node);
+      }
+      (provider ? testingProviders : testingGroups).remove(name);
+      if (!provider) _releaseOrder(name);
+    });
   }
 
   Future<void> testGroup(Item group) async {
@@ -1191,10 +1183,8 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     if (nodes.isEmpty) return;
     final url = group['test_url']?.toString() ?? '';
     _holdOrder(group);
-    if (isAuto) {
-      unawaited(_triggerAutoGroupDelay(gName, url, testGeneration));
-    }
     await _testNodesBatch(
+      auto: isAuto,
       isProvider: false,
       target: gName,
       url: url,
@@ -1227,11 +1217,14 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   }
 
   Future<void> _testNodesBatch({
+    bool auto = false,
     required bool isProvider,
     required String target,
     required String url,
     required List<String> nodes,
   }) async {
+    final key = (isProvider, target);
+    final pending = _batches[key] = nodes.toSet();
     const concurrency = 8;
     final runGen = testGeneration;
     final ipv6 = widget.preferences['ipv6TestEnabled'] == true;
@@ -1242,17 +1235,43 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         testingGroups[target] = (0, nodes.length);
       }
       for (final node in nodes) {
-        _prepareNodeTestDelay(node);
-        v6Nodes.remove(node);
         _markNodeTesting(node);
       }
     });
+    bool current() => mounted && runGen == testGeneration && identical(_batches[key], pending);
+    if (auto) {
+      try {
+        final result = await clashRequest(widget.endpoint, widget.secret, 'group_delay', {
+          'name': target,
+          'url': url,
+          'ipv6': ipv6,
+        });
+        if (!current()) return;
+        if (result is Map) {
+          final latencies = result['latencies'] ?? result;
+          final reachability = result['ipv6'];
+          setState(() {
+            for (final name in nodes) {
+              final delay = latencies is Map ? latencies[name] : null;
+              final v6 = reachability is Map ? reachability[name] : null;
+              if (delay is! num || (ipv6 && v6 is! num)) continue;
+              _recordDelay(name, delay.toInt(), ipv6: v6 is num ? v6 > 0 : null);
+              _unmarkNodeTesting(name);
+              pending.remove(name);
+            }
+            testingGroups[target] = (nodes.length - pending.length, nodes.length);
+          });
+        }
+      } catch (_) {}
+    }
+    if (!current()) return;
+    final missing = pending.toList();
     var cursor = 0;
-    final workers = nodes.length < concurrency ? nodes.length : concurrency;
+    final workers = missing.length < concurrency ? missing.length : concurrency;
     Future<void> worker() async {
-      while (mounted && runGen == testGeneration) {
-        if (cursor >= nodes.length) break;
-        final nodeName = nodes[cursor++];
+      while (current()) {
+        if (cursor >= missing.length) break;
+        final nodeName = missing[cursor++];
         var delay = 0;
         bool? v6 = ipv6 ? false : null;
         try {
@@ -1266,9 +1285,10 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
             if (value['ipv6'] case final bool b) v6 = b;
           }
         } catch (_) {}
-        if (!mounted || runGen != testGeneration) break;
+        if (!current()) break;
         setState(() {
           _recordDelay(nodeName, delay, ipv6: v6);
+          pending.remove(nodeName);
           _unmarkNodeTesting(nodeName);
           final map = isProvider ? testingProviders : testingGroups;
           final current = map[target];
@@ -1278,7 +1298,8 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     }
 
     await Future.wait(List.generate(workers, (_) => worker()));
-    if (!mounted || runGen != testGeneration) return;
+    if (!current()) return;
+    _batches.remove(key);
     setState(() {
       if (isProvider) {
         testingProviders.remove(target);
@@ -2158,9 +2179,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                         children: [
                           SpeedtestActionPill(
                             progress: groupProgress,
-                            tooltip: groupProgress != null ? '正在测速' : '延迟测试',
+                            tooltip: groupProgress != null ? '取消测速' : '延迟测试',
                             onTap: groupProgress != null
-                                ? null
+                                ? () => _cancelBatch(false, gName)
                                 : () => testGroup(group),
                           ),
                           const SizedBox(height: 4),
@@ -2451,9 +2472,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                         children: [
                           SpeedtestActionPill(
                             progress: providerProgress,
-                            tooltip: providerProgress != null ? '正在测速' : '健康检查',
+                            tooltip: providerProgress != null ? '取消健康检查' : '健康检查',
                             onTap: providerProgress != null
-                                ? null
+                                ? () => _cancelBatch(true, name)
                                 : () => testProvider(item),
                           ),
                           if (vehicle.toLowerCase() != 'inline') ...[

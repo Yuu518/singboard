@@ -97,6 +97,8 @@ enum Command {
     Refresh {
         id: String,
     },
+    Preview { id: String },
+    FinishPreview { ticket: String, apply: bool },
     Due,
     Remove {
         id: String,
@@ -302,6 +304,15 @@ async fn root_action(
     }
 }
 
+pub(crate) async fn check_staged_core(core: String, target: String) -> Result<(), String> {
+    let rt = tokio::task::spawn_blocking(runtime_files).await.map_err(|e| e.to_string())??;
+    if rt.core != target {
+        return Err("所选核心路径与已登记服务不一致，请先在设置中重新识别工作目录".into());
+    }
+    crate::commands::config::validate_config(core, rt.config, Some(rt.dir)).await?;
+    Ok(())
+}
+
 fn runtime_files() -> Result<Runtime, String> {
     root::set_enabled(true);
     let home = root::SERVICE_HOME;
@@ -430,6 +441,9 @@ fn update_cancel() -> &'static tokio::sync::watch::Sender<String> {
     static CANCEL: std::sync::OnceLock<tokio::sync::watch::Sender<String>> = std::sync::OnceLock::new();
     CANCEL.get_or_init(|| tokio::sync::watch::channel(String::new()).0)
 }
+
+static PREVIEW: std::sync::Mutex<Option<(String, profiles::PreparedProfile)>> =
+    std::sync::Mutex::new(None);
 
 pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
     let store = Store::new(dir.join("subscriptions"));
@@ -616,6 +630,21 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
                 .await?
         ),
         Command::Refresh { id } => json!(store.update(&id, None, syntax).await?),
+        Command::Preview { id } => {
+            let prepared = store.prepare(&id, None, syntax).await?;
+            if let Some(diff) = prepared.preview() {
+                let ticket = uuid::Uuid::new_v4().to_string();
+                *PREVIEW.lock().map_err(|e| e.to_string())? = Some((ticket.clone(), prepared));
+                json!({"ticket": ticket, "diff": diff})
+            } else {
+                json!({"changed": store.apply(prepared)?})
+            }
+        }
+        Command::FinishPreview { ticket, apply } => {
+            let (_, prepared) = PREVIEW.lock().map_err(|e| e.to_string())?
+                .take_if(|(key, _)| *key == ticket).ok_or("预览已失效，请重新更新")?;
+            json!(apply && store.apply(prepared)?)
+        }
         Command::Due => {
             let mut errors = vec![];
             for p in store.list()?.into_iter().filter(|p| p.due()) {

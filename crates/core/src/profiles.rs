@@ -159,6 +159,79 @@ pub async fn download(url: &str) -> Result<String, String> {
     Ok(text)
 }
 
+static UPDATING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub struct RefreshGuard(PathBuf);
+
+impl RefreshGuard {
+    pub fn acquire(path: PathBuf) -> Result<Self, String> {
+        let mut busy = UPDATING.lock().map_err(err)?;
+        if busy.contains(&path) {
+            return Err("此订阅正在更新，请稍后再试".into());
+        }
+        busy.push(path.clone());
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        UPDATING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p != &self.0);
+    }
+}
+
+pub fn preview_diff(before: &str, after: &str) -> String {
+    let mut preview = String::new();
+    if before.len() + after.len() > 2 * 1024 * 1024 {
+        return format!("配置较大，省略逐行预览。文件大小由 {} 字节变为 {} 字节。", before.len(), after.len());
+    }
+    let formatted = if [before, after].iter().any(|s| s.lines().any(|line| line.len() > 240)) {
+        crate::editor::format(before).ok().zip(crate::editor::format(after).ok())
+    } else {
+        None
+    };
+    let (before, after) = match &formatted {
+        Some((old, new)) if old != new => (old.as_str(), new.as_str()),
+        _ => (before, after),
+    };
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(200))
+        .diff_lines(before, after);
+    for (i, change) in diff.iter_all_changes()
+        .filter(|change| change.tag() != similar::ChangeTag::Equal)
+        .enumerate()
+    {
+        if i >= 100 || preview.len() > 12000 {
+            preview.push_str("… 其余差异已省略");
+            break;
+        }
+        let line = change.value().trim_end_matches(['\r', '\n']);
+        preview.push_str(&format!("{} {}  ", change.tag(), change.old_index().or(change.new_index()).unwrap_or(0) + 1));
+        preview.extend(line.chars().take(240));
+        if line.chars().nth(240).is_some() {
+            preview.push('…');
+        }
+        preview.push('\n');
+    }
+    preview
+}
+
+pub struct PreparedProfile {
+    _guard: RefreshGuard,
+    old: Profile,
+    next: Profile,
+    original: Option<String>,
+    incoming: Option<String>,
+}
+
+impl PreparedProfile {
+    pub fn preview(&self) -> Option<String> {
+        let text = self.incoming.as_ref()?;
+        let before = self.original.as_ref()?;
+        (before != text).then(|| preview_diff(before, text))
+    }
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Self {
         Self(dir)
@@ -280,6 +353,17 @@ impl Store {
         settings: Option<(&str, &str, u32)>,
         check: impl FnOnce(String) -> F + Send,
     ) -> Result<bool, String> {
+        let prepared = self.prepare(id, settings, check).await?;
+        self.apply(prepared)
+    }
+
+    pub async fn prepare<F: Future<Output = Result<(), String>> + Send>(
+        &self,
+        id: &str,
+        settings: Option<(&str, &str, u32)>,
+        check: impl FnOnce(String) -> F + Send,
+    ) -> Result<PreparedProfile, String> {
+        let guard = RefreshGuard::acquire(self.path(id)?)?;
         let (old, original) = {
             let _guard = self.lock()?;
             let old = self
@@ -294,7 +378,7 @@ impl Store {
             };
             (old, original)
         };
-        let mut next = match settings {
+        let next = match settings {
             Some((name, url, hours)) => Profile {
                 id: old.id.clone(),
                 ..Profile::new(name, url, hours)?
@@ -308,6 +392,12 @@ impl Store {
             check(text.clone()).await?;
             Some(text)
         };
+        Ok(PreparedProfile { _guard: guard, old, next, original, incoming })
+    }
+
+    pub fn apply(&self, prepared: PreparedProfile) -> Result<bool, String> {
+        let PreparedProfile { _guard: _refresh, old, mut next, original, incoming } = prepared;
+        let id = old.id.as_str();
         let _guard = self.lock()?;
         let entries = self.entries()?;
         if !entries.iter().any(|p| p == &old)
@@ -335,7 +425,11 @@ impl Store {
         write_atomic(
             &self.directory(id)?.join("profile.json"),
             &serde_json::to_vec(&next).map_err(err)?,
-        )?;
+        ).map_err(|e| if changed {
+            format!("配置内容已更新，但订阅信息保存失败：{e}")
+        } else {
+            e
+        })?;
         Ok(changed)
     }
 
@@ -383,6 +477,18 @@ pub fn save_profile(store: &Store, id: &str, expected: &str, text: &str) -> Resu
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    #[test]
+    fn preview_and_reentrant_refresh() {
+        let diff = preview_diff("same\nold\n", "same\nnew\n");
+        assert!(diff.contains("- 2  old") && diff.contains("+ 2  new"));
+        assert!(!diff.contains("same"));
+        let path = PathBuf::from("test-refresh");
+        let guard = RefreshGuard::acquire(path.clone()).unwrap();
+        assert!(RefreshGuard::acquire(path.clone()).is_err());
+        drop(guard);
+        assert!(RefreshGuard::acquire(path).is_ok());
+    }
+
     fn server(payloads: Vec<&'static str>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -407,6 +513,26 @@ mod tests {
         });
         format!("http://{address}/profile")
     }
+    #[test]
+    fn preview_does_not_overwrite_later_edits() {
+        crate::runtime().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(dir.path().into());
+            let url = server(vec!["{}", "{\"log\":{}}", "{\"dns\":{}}"]);
+            let profile = store.add("预览", &url, 0, |_| async { Ok(()) }).await.unwrap();
+            let prepared = store.prepare(&profile.id, None, |_| async { Ok(()) }).await.unwrap();
+            assert!(prepared.preview().unwrap().contains("log"));
+            assert_eq!(store.get(&profile.id).unwrap().1, "{}");
+            assert!(store.update(&profile.id, None, |_| async { Ok(()) }).await.is_err());
+            save_profile(&store, &profile.id, "{}", "{/*saved*/}").unwrap();
+            assert!(store.apply(prepared).is_err());
+            assert_eq!(store.get(&profile.id).unwrap().1, "{/*saved*/}");
+            let prepared = store.prepare(&profile.id, None, |_| async { Ok(()) }).await.unwrap();
+            assert!(store.apply(prepared).unwrap());
+            assert_eq!(store.get(&profile.id).unwrap().1, "{\"dns\":{}}");
+        });
+    }
+
     #[test]
     fn imported_subscription_fetches_its_first_copy() {
         crate::runtime().block_on(async {

@@ -42,6 +42,7 @@ pub fn apply_update(
         None => matches!(status.state.as_str(), "running" | "starting"),
     };
     if was_running {
+        progress("check");
         update_plan.check_before_stop()?;
     }
     progress("replace");
@@ -87,6 +88,7 @@ pub fn apply_update(
         Ok::<_, String>(())
     })();
     if let Err(error) = result {
+        progress("rollback");
         let mut errors = vec![error];
         if let Err(error) = install::stop_core_via_daemon(service).map(|_| ()) {
             if let Some(source_files) = source_files.take() {

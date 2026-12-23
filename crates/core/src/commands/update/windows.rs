@@ -205,6 +205,7 @@ pub async fn perform_core_update(
     let (dlls, core_hash) = prepare_core(&app, info, mirror).await.map_err(cleanup)?;
 
     // 步骤 3：健全性检查（staging 里 dll 就在 exe 旁边，加载依赖不受影响）
+    emit_progress(&app, CORE_PROGRESS_EVENT, "verify", 0, 0);
     let version = tokio::select! {
         biased;
         _ = super::wait_cancel(app.cancel.as_ref()) => {
@@ -222,14 +223,17 @@ pub async fn perform_core_update(
     if let Some(cancel) = &app.cancel {
         cancel.lock_for_replace().map_err(cleanup)?;
     }
-    emit_progress(&app, CORE_PROGRESS_EVENT, "replace", 0, 0);
+    emit_progress(&app, CORE_PROGRESS_EVENT, "authorize", 0, 0);
     let operation = crate::service::admin::Operation::UpdateCore {
             service: service_name,
             staging: files_dir,
             target,
             files,
         };
-    let result = crate::service::request_value(operation).await;
+    let result = crate::service::request_with_progress(operation, |phase| {
+        (app.progress)(phase, 0, 0);
+    })
+    .await;
     let restarted=result.map_err(cleanup)?.as_bool()
     .ok_or("更新进程返回了无效结果")?;
     // 步骤 10：清理

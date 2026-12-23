@@ -262,6 +262,8 @@ pub struct Workspace {
     log_auto_scroll: bool,
     log_scroll_bound: bool,
     log_subscribed_level: String,
+    log_refresh: std::time::Instant,
+    log_dirty: bool,
     log_gap_since: Option<String>,
     log_failures: usize,
     clear_gen: u64,
@@ -292,6 +294,7 @@ pub struct Workspace {
     node_delays: std::collections::HashMap<String, proxies::CachedDelay>,
     chart: bool,
     memory: Option<u64>,
+    last_totals: Option<(u64, u64)>,
     history_counts: VecDeque<u64>,
     history_memory: VecDeque<u64>,
     frozen_topology: Option<Value>,
@@ -348,7 +351,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let api = Clash::new(base, secret)?;
-        let log_level = self.effective_log_level();
+        let log_level = if self.log_level == 0 { "info".into() } else { self.effective_log_level() };
         let (log_feed, conn_feed) = if !self.suspended {
             (
                 Some(Subscription::start_logs(base, secret, &log_level)?),
@@ -375,7 +378,32 @@ impl Workspace {
         self.summary_pending = false;
         self.proxy_provider_updates = ProviderUpdateState::default();
         self.rule_provider_updates = ProviderUpdateState::default();
-        self.proxy_ui.clear_testing();
+        self.proxy_ui = proxies::ProxyUi::default();
+        self.undo = None;
+        self.closed.clear();
+        self.conn_ui.clear_closing();
+        self.last_totals = None;
+        self.history_counts.clear();
+        self.history_memory.clear();
+        self.memory = None;
+        self.frozen_topology = None;
+        self.hovered_topology = None;
+        self.topology_previous = None;
+        self.topology_pointer = None;
+        self.logs.clear();
+        self.expanded_logs.clear();
+        self.log_active_row = None;
+        self.cleared.clear();
+        self.cleared_at = None;
+        self.clear_gen += 1;
+        self.frozen = None;
+        self.paused_count = 0;
+        self.log_gap_since = None;
+        self.core_level = "info".into();
+        self.modes.clear();
+        self.mode.clear();
+        self.confirm = None;
+        self.geo = None;
         self.node_delays.clear();
         self.ipv6_nodes.clear();
         self.groups.clear();
@@ -759,6 +787,8 @@ impl Workspace {
             log_auto_scroll: true,
             log_scroll_bound: false,
             log_subscribed_level: "info".into(),
+            log_refresh: std::time::Instant::now(),
+            log_dirty: false,
             log_gap_since: None,
             log_failures: 0,
             clear_gen: 0,
@@ -796,6 +826,7 @@ impl Workspace {
             node_delays: Default::default(),
             chart: true,
             memory: None,
+            last_totals: None,
             history_counts: Default::default(),
             history_memory: Default::default(),
             local_state: CoreState::Unknown,
@@ -1217,6 +1248,12 @@ impl Workspace {
         } else if !connections.memory_open && !hold_conn {
             self.memory = None;
         }
+        if self.frozen_connections.is_none() {
+            self.conn_ui.invalidate(
+                connections.connections.is_some() || (!connections.has_frame && !hold_conn),
+                !connections.closed.is_empty(),
+            );
+        }
         let closing_expired = self.conn_ui.expire_closing();
         if let Some(snapshot) = connections.connections {
             if self.page == Page::Overview && self.chart
@@ -1231,6 +1268,8 @@ impl Workspace {
             if self.frozen_connections.is_none() {
                 self.conn_ui.prune_closing(&snapshot["connections"]);
             }
+            self.last_totals = snapshot["metrics"]["download"].as_u64()
+                .zip(snapshot["metrics"]["upload"].as_u64());
             self.snapshot = Some(snapshot);
         }
         if !connections.has_frame && !hold_conn {
@@ -1299,7 +1338,6 @@ impl Workspace {
             self.closed.push_front(row);
         }
         self.closed.truncate(500);
-        self.poll_due_remote_profiles(cx);
         if self.page == Page::Overview
             && (reconnected || self.last_summary_read.elapsed().as_secs() >= 3)
         {
@@ -1336,7 +1374,15 @@ impl Workspace {
                         .snapshot
                         .as_ref()
                         .map(|s| s["metrics"]["chainSpeeds"].clone()));
-        if (log_changed && self.page == Page::Logs)
+        self.log_dirty |= log_changed;
+        let refresh_logs = self.page == Page::Logs && self.log_dirty
+            && (self.frozen.is_none() || prev_log_status != log_status
+                || self.log_refresh.elapsed() >= std::time::Duration::from_millis(500));
+        if refresh_logs {
+            self.log_refresh = std::time::Instant::now();
+            self.log_dirty = false;
+        }
+        if refresh_logs
             || ((conn_changed || closing_expired)
                 && matches!(self.page, Page::Connections | Page::Overview))
             || proxy_speed_changed
@@ -1837,7 +1883,6 @@ impl Workspace {
         self.proxies_silent_inflight = false;
         self.proxies_silent_pending = false;
         self.rules_silent_inflight = false;
-        self.proxy_ui.clear_testing();
         self.show_providers = false;
         if self.filter.is_none() {
             let search = cx.new(crate::search::Search::new);
@@ -2806,7 +2851,7 @@ impl Workspace {
         }
         self.clear_node_delay(&name);
         self.proxy_ui.mark_node_testing(&name);
-        let generation = self.generation;
+        let generation = self.endpoint_generation;
         let api = self.api.clone();
         let ipv6 = self.ipv6;
         let req_name = name.clone();
@@ -2821,7 +2866,7 @@ impl Workspace {
         cx.spawn(async move |weak, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.endpoint_generation != generation {
                     return;
                 }
                 this.proxy_ui.unmark_node_testing(&name);
@@ -2866,31 +2911,22 @@ impl Workspace {
         if nodes.is_empty() {
             return;
         }
-        if is_auto {
-            let generation = self.generation;
-            let api = self.api.clone();
-            let req_group = group_name.clone();
-            let req_url = url.clone();
-            let task = singboard_core::runtime().spawn(async move {
-                let _ = api
-                    .execute(Command::GroupDelay {
-                        name: req_group,
-                        url: req_url,
-                        ipv6: false,
-                    })
-                    .await;
-            });
-            cx.spawn(async move |weak, cx| {
-                let _ = task.await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.generation == generation {
-                        this.refresh_proxies_silent(cx);
-                    }
-                });
-            })
-            .detach();
+        self.test_nodes_batch(false, group_name, url, nodes, is_auto, cx);
+    }
+
+    fn cancel_batch(&mut self, provider: bool, target: &str, cx: &mut Context<Self>) {
+        if let Some((_, pending)) = self.proxy_ui.batches.remove(&(provider, target.to_owned())) {
+            for node in pending {
+                self.proxy_ui.unmark_node_testing(&node);
+            }
+            if provider {
+                self.proxy_ui.testing_providers.remove(target);
+            } else {
+                self.proxy_ui.testing_groups.remove(target);
+                self.release_proxy_order();
+            }
+            cx.notify();
         }
-        self.test_nodes_batch(false, group_name, url, nodes, cx);
     }
 
     pub(super) fn test_provider(&mut self, provider_name: String, cx: &mut Context<Self>) {
@@ -2918,7 +2954,7 @@ impl Workspace {
         if nodes.is_empty() {
             return;
         }
-        self.test_nodes_batch(true, provider_name, url, nodes, cx);
+        self.test_nodes_batch(true, provider_name, url, nodes, false, cx);
     }
 
     fn test_nodes_batch(
@@ -2927,6 +2963,7 @@ impl Workspace {
         target: String,
         url: String,
         nodes: Vec<String>,
+        auto: bool,
         cx: &mut Context<Self>,
     ) {
         const CONCURRENCY: usize = 8;
@@ -2940,18 +2977,26 @@ impl Workspace {
             self.proxy_ui.testing_groups.insert(target.clone(), (0, total));
         }
         for node in &nodes {
-            self.clear_node_delay(node);
             self.proxy_ui.mark_node_testing(node);
         }
-        let generation = self.generation;
-        let mut rx = self.api.test_nodes(nodes, url, self.ipv6, CONCURRENCY);
-        cx.spawn(async move |weak, cx| {
+        let generation = self.endpoint_generation;
+        let key = (is_provider, target.clone());
+        let pending = nodes.iter().cloned().collect();
+        let mut rx = if auto {
+            self.api.test_group_nodes(target.clone(), nodes, url, self.ipv6, CONCURRENCY)
+        } else {
+            self.api.test_nodes(nodes, url, self.ipv6, CONCURRENCY)
+        };
+        let batch_key = key.clone();
+        let task = cx.spawn(async move |weak, cx| {
             while let Some(res) = rx.recv().await {
                 let mut alive = false;
                 let _ = weak.update(cx, |this, cx| {
-                    if this.generation != generation {
+                    if this.endpoint_generation != generation {
                         return;
                     }
+                    let Some((_, pending)) = this.proxy_ui.batches.get_mut(&batch_key) else { return };
+                    pending.remove(&res.name);
                     alive = true;
                     let name = res.name.clone();
                     this.apply_delay_result(res);
@@ -2971,9 +3016,10 @@ impl Workspace {
                 }
             }
             let _ = weak.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.endpoint_generation != generation {
                     return;
                 }
+                this.proxy_ui.batches.remove(&batch_key);
                 if is_provider {
                     this.proxy_ui.testing_providers.remove(&target);
                 } else {
@@ -2983,8 +3029,8 @@ impl Workspace {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        self.proxy_ui.batches.insert(key, (task, pending));
         cx.notify();
     }
 
@@ -2998,7 +3044,6 @@ impl Workspace {
                 self.proxies_silent_inflight = false;
                 self.proxies_silent_pending = false;
                 self.rules_silent_inflight = false;
-                self.proxy_ui.clear_testing();
                 self.show_providers = !self.show_providers;
                 if self.page == Page::Rules {
                     if let Some(filter) = &self.filter {
@@ -3025,6 +3070,7 @@ impl Workspace {
             }
             Action::Pause => {
                 if self.page == Page::Connections {
+                    self.conn_ui.invalidate(true, true);
                     self.frozen_connections = if self.frozen_connections.is_some() {
                         None
                     } else {
@@ -3087,12 +3133,15 @@ impl Workspace {
             Action::Geo(ip) => {
                 let task = singboard_core::runtime()
                     .spawn(async move { singboard_core::tools::geo_details(&ip).await });
+                let endpoint = self.endpoint_generation;
                 let id = self.detail.as_ref().map(|r| r["id"].clone());
                 self.geo = None;
                 cx.spawn(async move |weak, cx| {
                     let result = task.await.map_err(|e| e.to_string()).and_then(|v| v);
                     let _ = weak.update(cx, |this, cx| {
-                        if this.detail.as_ref().map(|r| &r["id"]) == id.as_ref() {
+                        if this.endpoint_generation == endpoint
+                            && this.detail.as_ref().map(|r| &r["id"]) == id.as_ref()
+                        {
                             this.geo = Some(result);
                             cx.notify();
                         }
@@ -3274,9 +3323,6 @@ impl Workspace {
                             && (query.is_empty() || entry.payload.to_lowercase().contains(query))
                     }
                 }
-                Page::Connections => {
-                    connections::matches_filter(self.connection(i), query)
-                }
                 Page::Rules => {
                     if self.show_providers {
                         query.is_empty() || self.rule_browser.matched.contains(&self.providers[i].0)
@@ -3292,16 +3338,6 @@ impl Workspace {
             if !rows.iter().any(|&i| !source[i].marker) {
                 rows.clear();
             }
-        }
-        if self.page == Page::Connections {
-            rows.sort_by(|a, b| {
-                dashboard::compare(
-                    self.connection(*a),
-                    self.connection(*b),
-                    SORTS[self.connection_sort()].0,
-                    self.history,
-                )
-            });
         }
         rows
     }

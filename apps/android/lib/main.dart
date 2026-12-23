@@ -279,6 +279,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   NativeStream? traffic;
   NativeStream? connections;
   List<Item> active = [], history = [];
+  (num, num)? _lastTotals;
   String connectionStatus = '连接中', keyword = '', level = '跟随核心';
   int endpointRevision = 0;
   Timer? timer, profileTimer, summaryTimer, _summaryRetryTimer;
@@ -328,6 +329,15 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       memoryTrend = <int>[],
       downTrend = <int>[],
       upTrend = <int>[];
+  String get _apiLabel {
+    if ([trafficStatus, connectionStatus, logStatus].any(_isAuthError) || _isAuthError(summaryError)) {
+      return 'API 认证失败';
+    }
+    if (trafficStatus == '已连接' && connectionStatus == '已连接') return 'API 已连接';
+    if (!_coreAvailable || !setupSaved) return 'API 未连接';
+    return overviewConnecting ? '等待 Clash API' : 'API 端点不可达';
+  }
+
   final expandedLogs = <int>{};
 
   void appendSample(List<int> list, int n) {
@@ -1158,6 +1168,16 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         }
         active = [];
         history = [];
+        _lastTotals = null;
+        expandedLogs.clear();
+        summaryError = '';
+        clearedTimer?.cancel();
+        clearedLogs = null;
+        _logGapSince = null;
+        _logFailures = 0;
+        _connectionsClosed = false;
+        _logAutoScroll = true;
+        _filteredLogs = null;
         entries.clear();
         frozen = null;
         total = 0;
@@ -1197,10 +1217,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   }
 
   String _normalizeCoreLevel(String? raw) {
-    const valid = ['panic', 'fatal', 'error', 'warn', 'info', 'debug', 'trace'];
     final v = (raw ?? 'info').trim().toLowerCase();
     if (v == 'warning') return 'warn';
-    return valid.contains(v) ? v : 'info';
+    return _logLevels.contains(v) ? v : 'info';
   }
 
   String _effectiveLogLevel() {
@@ -1266,24 +1285,40 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     }
   }
 
-  void poll() {
-    if (logs == null || traffic == null || connections == null) return;
+  bool _polling = false;
+  int _clearRevision = 0;
+
+  Future<void> poll() async {
+    if (_polling || logs == null || traffic == null || connections == null) return;
     final cycle = _pollCycle++;
-    final readLogs = tab == 3 || cycle % 4 == 0;
+    final readLogs = (tab == 3 && frozen == null) || cycle % 4 == 0;
     final readRealtime = tab == 0 || tab == 2 || cycle % 3 == 0;
     if (!readLogs && !readRealtime) return;
     Map<String, dynamic>? batch;
     Map<String, dynamic>? sample;
     Map<String, dynamic>? snapshot;
+    final currentLogs = logs;
+    final clearRevision = _clearRevision;
+    final currentConnections = connections;
+    _polling = true;
     try {
-      if (readLogs) batch = logs!.drain();
+      final results = await Future.wait([
+        if (readLogs) currentLogs!.drain(),
+        if (readRealtime) traffic!.drain(),
+        if (readRealtime) currentConnections!.drain(full: tab == 2 || _targetPage == 2 || _userSwiping),
+      ]);
+      if (!mounted || currentConnections != connections) return;
+      if (readLogs && currentLogs == logs && clearRevision == _clearRevision) batch = results.first;
       if (readRealtime) {
-        sample = traffic!.drain();
-        snapshot = connections!.drain();
+        sample = results[results.length - 2];
+        snapshot = results.last;
       }
     } catch (_) {
       return;
+    } finally {
+      _polling = false;
     }
+    if (batch == null && sample == null && snapshot == null) return;
     final lines = batch != null
         ? (batch['logs'] as List? ?? const []).cast<Map<String, dynamic>>()
         : const <Map<String, dynamic>>[];
@@ -1320,7 +1355,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         !hasConnections &&
         !hasClosed &&
         !hasMemory &&
-        lines.isEmpty &&
+        !hasLogs &&
         samples.isEmpty) {
       return;
     }
@@ -1349,9 +1384,18 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     _syncNetwork();
     if (snapshot != null) {
       if (snapshot['connections'] case final Map data) {
-        active = (data['connections'] as List? ?? []).cast<Item>();
+        if (data['connections'] case final List rows) {
+          active = rows.cast<Item>();
+        } else {
+          active = [];
+        }
         metrics = data['metrics'] as Item? ?? {};
-        appendSample(connectionTrend, active.length);
+        if (metrics['download'] is num && metrics['upload'] is num) {
+          _lastTotals = (metrics['download'] as num, metrics['upload'] as num);
+        }
+        if (snapshot['replay'] != true) {
+          appendSample(connectionTrend, metrics['connectionCount'] as int? ?? active.length);
+        }
       }
       if (snapshot['memory'] case final num bytes) {
         coreMemory = bytes.toInt();
@@ -1395,6 +1439,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       }
       if (entries.length > limit) {
         entries.removeRange(0, entries.length - limit);
+        final head = entries.first['seq'] as int;
+        expandedLogs.removeWhere((seq) => seq < head);
       }
       if (lines.isNotEmpty && tab == 3 && frozen == null && _logAutoScroll) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1415,6 +1461,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       }
     }
     if (statusChanged) {
+      if (_settingsOpen) _settingsTick.value++;
       setState(() {});
       return;
     }
@@ -1472,7 +1519,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      if (timer != null) poll();
       disconnect();
       _tailscale.suspend();
     }
@@ -1793,6 +1839,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         (overviewConnecting || (rootEnabled && rootService.isEmpty));
     final authFailed =
         trafficStatus.contains('认证失败') || connectionStatus.contains('认证失败');
+    final totals = stopped || serviceTransition || authFailed ? null : _lastTotals;
+    final totalLabel = !connectionsLive && totals != null ? '上次总计' : '总计';
     final showNotice = serviceTransition || (!live && !connecting);
     final failures = math.max(_trafficFailures, _connectionFailures);
     final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
@@ -2262,7 +2310,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                   ],
                 ),
                 Text(
-                  '总计 ${connectionsLive && metrics['download'] != null ? formatBytes(metrics['download'] as num) : '—'}',
+                  '$totalLabel ${totals != null ? formatBytes(totals.$1) : '—'}',
                   style: TextStyle(fontSize: 12, color: c.muted),
                 ),
               ],
@@ -2304,7 +2352,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                   ],
                 ),
                 Text(
-                  '总计 ${connectionsLive && metrics['upload'] != null ? formatBytes(metrics['upload'] as num) : '—'}',
+                  '$totalLabel ${totals != null ? formatBytes(totals.$2) : '—'}',
                   style: TextStyle(fontSize: 12, color: c.muted),
                 ),
               ],
@@ -3203,45 +3251,54 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     );
   }
 
+  static const _logLevels = ['panic', 'fatal', 'error', 'warn', 'info', 'debug', 'trace'];
+  (int?, int?, int, String, String)? _logFilterKey;
+  ({List<Item> rows, int total, int visible})? _filteredLogs;
+
+  ({List<Item> rows, int total, int visible}) _filterLogs() {
+    final source = frozen ?? entries;
+    final current = _effectiveLogLevel();
+    final key = (
+      source.firstOrNull?['seq'] as int?,
+      source.lastOrNull?['seq'] as int?,
+      source.length,
+      current,
+      keyword,
+    );
+    if (_logFilterKey == key && _filteredLogs != null) return _filteredLogs!;
+    final threshold = _logLevels.indexOf(current);
+    final rows = <Item>[];
+    var total = 0;
+    var visible = 0;
+    for (final row in source) {
+      if (row['type'] == 'marker') {
+        if (keyword.isEmpty) rows.add(row);
+        continue;
+      }
+      total++;
+      final rank = _logLevels.indexOf(_normalizeCoreLevel(row['type'] as String?));
+      if (rank > threshold) continue;
+      if (keyword.isNotEmpty && !row['payload'].toString().toLowerCase().contains(keyword)) continue;
+      rows.add(row);
+      visible++;
+    }
+    if (visible == 0) rows.clear();
+    _logFilterKey = key;
+    return _filteredLogs = (rows: rows, total: total, visible: visible);
+  }
+
   Widget logPage() {
     final c = SingboardColors.of(context);
-    final source = frozen ?? entries;
-    const levels = [
-      'panic',
-      'fatal',
-      'error',
-      'warn',
-      'info',
-      'debug',
-      'trace',
-    ];
-    String normalizeLvl(String? raw) {
-      final v = (raw ?? 'info').trim().toLowerCase();
-      if (v == 'warning') return 'warn';
-      return levels.contains(v) ? v : 'info';
-    }
-
-    int rank(String value) {
-      final index = levels.indexOf(value == 'warning' ? 'warn' : value);
-      return index < 0 ? 4 : index;
-    }
-
+    const levels = _logLevels;
     int countLines(List<Map<String, dynamic>> list) =>
         list.where((r) => r['type'] != 'marker').length;
 
-    final coreLvl = normalizeLvl(summary['config']?['log-level'] as String?);
-    final current = level == '跟随核心' ? coreLvl : level;
+    final coreLvl = _normalizeCoreLevel(summary['config']?['log-level'] as String?);
+    final current = _effectiveLogLevel();
     final levelFiltered = current != coreLvl;
-    var shown = source.where((r) {
-      if (r['type'] == 'marker') return keyword.isEmpty;
-      return rank(r['type'].toString().toLowerCase()) <= rank(current) &&
-          (keyword.isEmpty ||
-              r['payload'].toString().toLowerCase().contains(keyword));
-    }).toList();
-    if (!shown.any((r) => r['type'] != 'marker')) {
-      shown = [];
-    }
-    final totalCount = countLines(source);
+    final filtered = _filterLogs();
+    final shown = filtered.rows;
+    final totalCount = filtered.total;
     final clearedCount = clearedLogs == null ? 0 : countLines(clearedLogs!);
     final apiUnreachable = logStatus != '已连接' && _logFailures >= 3;
     final showReconnecting =
@@ -3339,6 +3396,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
               final removed = List.of(entries);
               clearedTimer?.cancel();
               setState(() {
+                _clearRevision++;
                 entries.clear();
                 frozen = null;
                 expandedLogs.clear();
@@ -3903,37 +3961,15 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   static const _titles = ['概览', '代理', '连接', '日志', '规则'];
 
   String _logHeaderCount() {
-    const levels = ['error', 'warn', 'info', 'debug'];
-    String normalizeLvl(String? raw) {
-      final lower = (raw ?? 'info').toLowerCase();
-      if (lower == 'warning') return 'warn';
-      if (lower == 'silent') return 'error';
-      return levels.contains(lower) ? lower : 'info';
-    }
-    int rank(String value) {
-      final index = levels.indexOf(value == 'warning' ? 'warn' : value);
-      return index < 0 ? 4 : index;
-    }
-    final source = frozen ?? entries;
-    final coreLvl = normalizeLvl(summary['config']?['log-level'] as String?);
-    final current = level == '跟随核心' ? coreLvl : level;
-    var totalCount = 0;
-    var shownCount = 0;
-    for (final r in source) {
-      if (r['type'] == 'marker') continue;
-      totalCount++;
-      if (rank(r['type'].toString().toLowerCase()) <= rank(current) &&
-          (keyword.isEmpty ||
-              r['payload'].toString().toLowerCase().contains(keyword))) {
-        shownCount++;
-      }
-    }
+    final filtered = _filterLogs();
+    final totalCount = filtered.total;
+    final shownCount = filtered.visible;
     return shownCount == totalCount ? '$totalCount' : '$shownCount / $totalCount';
   }
 
   ({bool connected, bool busy, String statusText, VoidCallback? onStatusTap}) _headerStatus() {
     final rootEnabled = preferences['nativeRootEnabled'] == true;
-    final running = rootEnabled ? rootRunning : summary.isNotEmpty;
+    final running = rootEnabled ? rootRunning : _apiLabel == 'API 已连接';
     final state = rootService['state'];
     final busy = rootEnabled && (probing || state == 'starting' || state == 'stopping');
     final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
@@ -3985,10 +4021,11 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                 summary: summary,
                 endpoint: endpoint,
                 tailscale: _tailscale,
-                clashConnected: overviewLive,
+                clashConnected: _apiLabel == 'API 已连接',
+                apiLabel: _apiLabel,
                 rootStatus: switch (rootService['state']) {
-                  'running' => '运行中',
-                  'stopped' => '已停止',
+                  'running' => '核心已启动',
+                  'stopped' => '核心已停止',
                   'not_installed' => '未安装服务',
                   'unknown' => '状态未知',
                   _ => rootStatus,

@@ -20,14 +20,51 @@ struct ConnRow {
 
 #[derive(Default)]
 pub(super) struct ConnectionUi {
+    active_filter: RowFilter,
+    closed_filter: RowFilter,
     hovered: bool,
     frozen: Option<Vec<(String, Value)>>,
     frozen_key: (bool, usize, String),
     closing: HashMap<String, Instant>,
 }
 
+#[derive(Default)]
+struct RowFilter {
+    query: String,
+    matches: Vec<usize>,
+    sorted: Option<usize>,
+    valid: bool,
+}
+
+impl RowFilter {
+    fn select<'a>(
+        &mut self,
+        query: &str,
+        len: usize,
+        row: impl Fn(usize) -> &'a Value,
+    ) {
+        if self.valid && self.query == query {
+            return;
+        }
+        if self.valid && query.starts_with(&self.query) {
+            self.matches.retain(|&i| matches_filter(row(i), query));
+        } else {
+            self.matches = (0..len).filter(|&i| matches_filter(row(i), query)).collect();
+            self.sorted = None;
+        }
+        self.valid = true;
+        self.query = query.into();
+    }
+}
+
 impl ConnectionUi {
+    pub(super) fn invalidate(&mut self, active: bool, closed: bool) {
+        self.active_filter.valid &= !active;
+        self.closed_filter.valid &= !closed;
+    }
+
     pub(super) fn reset(&mut self) {
+        self.invalidate(true, true);
         self.hovered = false;
         self.frozen = None;
         self.closing.clear();
@@ -245,32 +282,36 @@ impl Workspace {
             .as_ref()
             .map(|f| f.read(cx).text.trim().to_lowercase())
             .unwrap_or_default();
-        let live_rows: Vec<Value> = self
-            .indices(&query)
-            .into_iter()
-            .filter(|&i| i < self.len())
-            .map(|i| self.connection(i).clone())
+        let mut active = std::mem::take(&mut self.conn_ui.active_filter);
+        let mut closed = std::mem::take(&mut self.conn_ui.closed_filter);
+        let active_data = self.shown_active();
+        let closed_data = self.shown_closed();
+        active.select(&query, active_data.len(), |i| &active_data[i]);
+        closed.select(&query, closed_data.len(), |i| &closed_data[i]);
+        let active_count = active.matches.iter()
+            .filter(|&&i| !self.conn_ui.is_closing(active_data[i]["id"].as_str().unwrap_or("")))
+            .count();
+        let closed_count = closed.matches.len();
+        let filter = if self.history { &mut closed } else { &mut active };
+        let sort = self.connection_sort();
+        if filter.sorted != Some(sort) {
+            filter.matches.sort_unstable_by(|&a, &b| {
+                dashboard::compare(self.connection(a), self.connection(b), SORTS[sort].0, self.history)
+                    .then_with(|| a.cmp(&b))
+            });
+            filter.sorted = Some(sort);
+        }
+        let live_rows = filter.matches.iter()
+            .map(|&i| self.connection(i))
             .filter(|r| !self.conn_ui.is_closing(r["id"].as_str().unwrap_or("")))
+            .cloned()
             .collect();
-        let rows = self
-            .conn_ui
-            .prepare_rows(live_rows, (self.history, self.connection_sort(), query.clone()));
+        self.conn_ui.active_filter = active;
+        self.conn_ui.closed_filter = closed;
+        let rows = self.conn_ui.prepare_rows(live_rows, (self.history, sort, query.clone()));
         if rows.is_empty() {
             self.conn_ui.clear_hover();
         }
-        let active_count = self
-            .shown_active()
-            .iter()
-            .filter(|r| {
-                !self.conn_ui.is_closing(r["id"].as_str().unwrap_or(""))
-                    && matches_filter(r, &query)
-            })
-            .count();
-        let closed_count = self
-            .shown_closed()
-            .iter()
-            .filter(|r| matches_filter(r, &query))
-            .count();
         let total = |key: &str| {
             fmt_bytes(
                 self.shown_snapshot()
@@ -1023,5 +1064,23 @@ impl Workspace {
             .p_4()
             .bg(dialog::scrim_color(p.0))
             .on_click(cx.listener(move |this, _, _, cx| this.apply(close.clone(), cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RowFilter;
+
+    #[test]
+    fn narrowing_reuses_matches_and_widening_rescans() {
+        let rows = ["alpha", "alpine", "beta"].map(|host| serde_json::json!({"metadata": {"host": host}}));
+        let mut filter = RowFilter::default();
+        filter.select("al", rows.len(), |i| &rows[i]);
+        assert_eq!(filter.matches, [0, 1]);
+        filter.select("alp", rows.len(), |i| { assert_ne!(i, 2); &rows[i] });
+        filter.select("alph", rows.len(), |i| &rows[i]);
+        assert_eq!(filter.matches, [0]);
+        filter.select("", rows.len(), |i| &rows[i]);
+        assert_eq!(filter.matches, [0, 1, 2]);
     }
 }

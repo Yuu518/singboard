@@ -113,6 +113,19 @@ pub unsafe extern "C" fn sb_stream_drain(handle: *const Subscription) -> *mut c_
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_stream_changes(handle: *const Subscription, full: bool) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(subscription) = (unsafe { handle.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        subscription.drain_changes(full)
+            .and_then(|batch| serde_json::to_string(&batch).ok())
+            .map_or(ptr::null_mut(), output)
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sb_stream_close(handle: *mut Subscription) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !handle.is_null() {

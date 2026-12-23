@@ -621,8 +621,11 @@ impl Workspace {
         let latest = self.traffic_samples.back().filter(|_| traffic_live && self.has_traffic);
         let (dl_num, dl_unit) = latest.map_or_else(|| ("—".into(), ""), |v| speed_parts(v.down));
         let (ul_num, ul_unit) = latest.map_or_else(|| ("—".into(), ""), |v| speed_parts(v.up));
-        let dl_total = connections_live.then(|| metrics["download"].as_u64()).flatten();
-        let ul_total = connections_live.then(|| metrics["upload"].as_u64()).flatten();
+        let totals = self.last_totals.filter(|_| connections_live
+            || (!self.conn_status.contains("认证失败") && !(local_api && (local_stopped || service_transition))));
+        let total_label = if !connections_live && totals.is_some() { "上次总计" } else { "总计" };
+        let dl_total = totals.map(|v| v.0);
+        let ul_total = totals.map(|v| v.1);
 
         let status_dot = if hollow_dot {
             div()
@@ -980,7 +983,7 @@ impl Workspace {
                             .line_height(crate::theme::text_px(18.))
                             .text_color(palette.muted())
                             .child(format!(
-                                "总计 {}",
+                                "{total_label} {}",
                                 dl_total.map(total_bytes).unwrap_or_else(|| "—".into())
                             )),
                     ),
@@ -1033,7 +1036,7 @@ impl Workspace {
                             .line_height(crate::theme::text_px(18.))
                             .text_color(palette.muted())
                             .child(format!(
-                                "总计 {}",
+                                "{total_label} {}",
                                 ul_total.map(total_bytes).unwrap_or_else(|| "—".into())
                             )),
                     ),

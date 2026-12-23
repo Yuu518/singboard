@@ -13,6 +13,7 @@ base64 = "0.22"
 flate2 = "1"
 semver = "1"
 sha2 = "0.10"
+similar = "2.7"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

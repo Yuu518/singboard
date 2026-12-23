@@ -622,6 +622,7 @@ fn run() -> Result<(), String> {
                                 }
                                 let shown = is_window_visible(window);
                                 win_visible = shown;
+                                panel.workspace.update(cx, |state, cx| state.poll_due_remote_profiles(cx));
                                 if !shown {
                                     panel.suspend(cx);
                                     return;

@@ -65,7 +65,11 @@ pub fn progress_state() -> CoreProgressState {
         Some((phase, downloaded, total)) => {
             let label = match phase.as_str() {
                 "download" => "正在下载",
-                "extract" => "正在解压",
+                "extract" => "正在校验并解压",
+                "verify" => "正在验证核心版本",
+                "authorize" => "等待管理员授权",
+                "check" => "正在校验当前配置",
+                "rollback" => "正在恢复旧版本",
                 "restart" => "正在重启",
                 "replace" => "正在替换",
                 s => s,

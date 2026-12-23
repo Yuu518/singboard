@@ -208,11 +208,18 @@ pub async fn set_autostart(enabled: bool, delay: u32) -> Result<(), String> {
 }
 
 pub async fn request_value(operation: admin::Operation) -> Result<serde_json::Value, String> {
+    request_with_progress(operation, |_| {}).await
+}
+
+pub async fn request_with_progress(
+    operation: admin::Operation,
+    progress: impl Fn(&str),
+) -> Result<serde_json::Value, String> {
     admin::request(
         operation,
         data_dir()?,
         singboard_service::ipc::current_user_sid().map_err(|e| e.to_string())?,
-        |_| {},
+        progress,
     )
     .await
     .map_err(|e| {
