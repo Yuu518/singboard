@@ -79,7 +79,54 @@ pub(super) enum SettingsDialog {
 }
 
 #[derive(Default)]
+struct SliderMotion {
+    tick: Option<std::time::Instant>,
+    position: f32,
+    speed: f32,
+    press: f32,
+}
+
+impl SliderMotion {
+    fn update(
+        &mut self,
+        position: f32,
+        dragging: bool,
+        window: &mut Window,
+        cx: &App,
+    ) -> (f32, f32) {
+        let now = std::time::Instant::now();
+        let target = if dragging { 1. } else { 0. };
+        if cx.reduce_motion() || (!dragging && self.press < 0.001) {
+            self.press = target;
+            self.speed = 0.;
+        } else {
+            let dt = self.tick.map_or(0.016, |last| {
+                now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
+            });
+            let velocity = if dragging && self.press > 0. {
+                ((position - self.position) / dt).clamp(-8., 8.)
+            } else {
+                0.
+            };
+            self.speed += (velocity - self.speed) * (1. - (-24. * dt).exp());
+            self.press += (target - self.press) * (1. - (-27. * dt).exp());
+            if (self.press - target).abs() > 0.001 || self.speed.abs() > 0.01 {
+                window.request_animation_frame();
+            } else {
+                self.press = target;
+                self.speed = 0.;
+            }
+        }
+        self.position = position;
+        self.tick = Some(now);
+        (self.press, self.speed / (1.5 + self.speed.abs()) * self.press)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct SettingsLayout {
+    tint_motion: SliderMotion,
+    font_motion: SliderMotion,
     wallpaper_undo: Option<(std::time::Instant, tempfile::TempDir)>,
     mapping_undo: Option<(std::time::Instant, String, String)>,
     pub(super) panel_update: Option<PanelUpdate>,
@@ -1748,6 +1795,10 @@ impl Workspace {
         let font_anchor_y = self.settings_layout.font_anchor_y;
         let font_scroll = self.page_scroll.clone();
         let font_pos = font_scale_pos(current_font_scale);
+        let font_motion = self
+            .settings_layout
+            .font_motion
+            .update(font_pos, font_dragging, window, cx);
         let font_move_ws = cx.entity().downgrade();
         let font_up_ws = cx.entity().downgrade();
         let font_anchor_ws = cx.entity().downgrade();
@@ -1979,64 +2030,13 @@ impl Workspace {
                                                 ));
                                             }
                                         }
-                                        let (tw, th, tr) = if font_dragging {
-                                            (px(44.), px(28.), px(14.))
-                                        } else {
-                                            (px(40.), px(26.), px(13.))
-                                        };
-                                        let thumb = Bounds::new(
-                                            point(x - tw * 0.5, center - th * 0.5),
-                                            size(tw, th),
+                                        crate::glass::paint_slider_thumb(
+                                            point(x, center),
+                                            font_motion,
+                                            palette,
+                                            window,
+                                            cx,
                                         );
-                                        window.paint_drop_shadows(
-                                            thumb,
-                                            tr.into(),
-                                            &[BoxShadow {
-                                                color: hsla(
-                                                    0.,
-                                                    0.,
-                                                    0.,
-                                                    if palette.0 {
-                                                        0.36
-                                                    } else if font_dragging {
-                                                        0.14
-                                                    } else {
-                                                        0.18
-                                                    },
-                                                ),
-                                                offset: point(px(0.), px(2.)),
-                                                blur_radius: px(if font_dragging { 8. } else { 6. }),
-                                                spread_radius: px(-1.),
-                                                inset: false,
-                                            }],
-                                        );
-                                        if font_dragging {
-                                            window.paint_quad(quad(
-                                                thumb,
-                                                tr,
-                                                rgba(0xffffff38),
-                                                px(1.2),
-                                                rgba(0xffffffd8),
-                                                BorderStyle::Solid,
-                                            ));
-                                            window.paint_quad(quad(
-                                                thumb,
-                                                tr,
-                                                transparent_black(),
-                                                px(0.6),
-                                                rgba(0x00000022),
-                                                BorderStyle::Solid,
-                                            ));
-                                        } else {
-                                            window.paint_quad(quad(
-                                                thumb,
-                                                tr,
-                                                rgb(0xffffff),
-                                                px(0.5),
-                                                rgba(0x00000018),
-                                                BorderStyle::Solid,
-                                            ));
-                                        }
                                         if font_dragging {
                                             let font_move_ws = font_move_ws.clone();
                                             window.on_mouse_event(
@@ -2146,6 +2146,10 @@ impl Workspace {
             .clone();
         let tint_bounds = self.settings_layout.tint_bounds.clone();
         let tint_dragging = self.settings_layout.tint_drag.is_some();
+        let tint_motion = self
+            .settings_layout
+            .tint_motion
+            .update(tint, tint_dragging, window, cx);
         let move_ws = cx.entity().downgrade();
         let up_ws = cx.entity().downgrade();
 
@@ -2242,7 +2246,7 @@ impl Workspace {
                                         cx.stop_propagation();
                                         cx.notify();
                                     }))
-                                    .child(canvas(|_, _, _| (), move |area, _, window, _| {
+                                    .child(canvas(|_, _, _| (), move |area, _, window, cx| {
                                         tint_bounds.set(area);
                                         let range = (area.size.width - px(40.)).max(px(0.));
                                         let left = area.origin.x + px(20.);
@@ -2256,25 +2260,13 @@ impl Workspace {
                                                 window.paint_quad(quad(Bounds::new(point(left + range * tick - px(1.75), center + px(9.)), size(px(3.5), px(3.5))), px(1.75), palette.muted().opacity(0.42), px(0.), transparent_black(), BorderStyle::default()));
                                             }
                                         }
-                                        let (tw, th, tr) = if tint_dragging { (px(44.), px(28.), px(14.)) } else { (px(40.), px(26.), px(13.)) };
-                                        let thumb = Bounds::new(point(x - tw * 0.5, center - th * 0.5), size(tw, th));
-                                        window.paint_drop_shadows(
-                                            thumb,
-                                            tr.into(),
-                                            &[BoxShadow {
-                                                color: hsla(0., 0., 0., if palette.0 { 0.36 } else if tint_dragging { 0.14 } else { 0.18 }),
-                                                offset: point(px(0.), px(2.)),
-                                                blur_radius: px(if tint_dragging { 8. } else { 6. }),
-                                                spread_radius: px(-1.),
-                                                inset: false,
-                                            }],
+                                        crate::glass::paint_slider_thumb(
+                                            point(x, center),
+                                            tint_motion,
+                                            palette,
+                                            window,
+                                            cx,
                                         );
-                                        if tint_dragging {
-                                            window.paint_quad(quad(thumb, tr, rgba(0xffffff38), px(1.2), rgba(0xffffffd8), BorderStyle::Solid));
-                                            window.paint_quad(quad(thumb, tr, transparent_black(), px(0.6), rgba(0x00000022), BorderStyle::Solid));
-                                        } else {
-                                            window.paint_quad(quad(thumb, tr, rgb(0xffffff), px(0.5), rgba(0x00000018), BorderStyle::Solid));
-                                        }
                                         if tint_dragging {
                                             let move_ws = move_ws.clone();
                                             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {

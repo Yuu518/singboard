@@ -15,6 +15,7 @@ uniform float saturation;
 uniform float squircleN;
 uniform vec2 widgetOrigin;
 uniform vec2 widgetSize;
+uniform float contrast;
 uniform sampler2D backdrop;
 out vec4 fragColor;
 
@@ -142,20 +143,22 @@ void main() {
     vec2 bevelNormal;
     squircleSdf(local, halfSize, bevelR, min(n, 3.2), bevelNormal);
     rimNormal = normalize(mix(bevelNormal, sdfNormal, t * t));
-    float t2 = t * t;
-    bend = t2 * (0.48 + 0.52 * t2);
+    float curvature = abs(rimNormal.x * rimNormal.y) * 2.0;
+    bend = t * t * (2.0 - t) * (0.82 + 0.18 * curvature);
   }
 
   float loupe = smoothstep(0.45, 1.0, depth);
-  vec2 dome = (depth * 0.12 + loupe * 0.18) * (local / minHalf);
+  vec2 unitPos = local / max(halfSize, vec2(1.0));
+  vec2 dome = unitPos * (0.025 + depth * 0.14 + 0.14 * loupe
+      + (0.025 + loupe * 0.08) * unitPos * unitPos);
   vec2 offset = (-rimNormal * bend - dome) * safeDensity * amount;
 
   float effBlurPx = max(blurSigma, 0.0) * safeDensity * mix(1.0, 0.35, t * t);
   vec4 baseSample = sampleBackdropBlur(pos + offset, safeSize, effBlurPx);
   vec3 rgb = baseSample.rgb;
 
-  if (spread > 0.001 && (t > 0.06 || depth > 0.02)) {
-    float disp = spread * (0.30 + 0.70 * t * mix(1.0, 1.28, loupe));
+  if (spread > 0.001 && t > 0.18) {
+    float disp = spread * smoothstep(0.18, 1.0, t);
     vec2 dispDelta = offset * disp;
     if (dot(dispDelta, dispDelta) > 0.0625) {
       float dispBlur = effBlurPx * 0.55;
@@ -170,7 +173,10 @@ void main() {
   vec3 envRgb = rgb;
 
   float dm = clamp(dark, 0.0, 1.0);
-  rgb *= mix(1.0, mix(0.92, 0.98, loupe), dm);
+  float weight = contrast * (1.0 - 0.8 * t * t);
+  rgb += max(weight, 0.0) * (1.0 - luma) * (1.0 - rgb);
+  rgb -= max(-weight, 0.0) * luma * rgb;
+  rgb *= mix(1.0, mix(0.94, 0.98, loupe), dm);
 
   if (specular > 0.001) {
     float causticDecay = clamp(safeRim * 0.24, 2.2, 4.8);
@@ -182,7 +188,8 @@ void main() {
       vec2 edgeDir = normalize(mix(rimNormal, radialDir, 0.48));
       float key = pow(max(dot(edgeDir, keyDir), 0.0001), mix(2.2, 2.4, dm));
       float bounce = pow(max(dot(edgeDir, -keyDir), 0.0001), mix(2.8, 2.6, dm)) * mix(0.42, 0.50, dm);
-      float directional = key + bounce;
+      float glint = key * key * key + 0.65 * bounce * bounce;
+      float directional = 0.72 * (key + bounce) + 0.42 * glint;
       float rimDecay = clamp(safeRim * mix(0.055, 0.048, dm), mix(0.85, 0.82, dm), mix(1.30, 1.25, dm));
       float rimLine = exp(-edgeDist / rimDecay);
       float caustic = exp(-edgeDist / causticDecay) * smoothstep(0.0, 0.25, t);
@@ -198,6 +205,8 @@ void main() {
       float lineAmp = mix(0.40, 0.44, dm) * envScale * loupeBoost;
       float causticAmp = mix(0.095, 0.082, dm) * envScale * loupeBoost;
       float fresnel = dm * pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.095 * envScale;
+      float shoulder = smoothstep(0.40, 0.85, t) * (1.0 - rimLine);
+      rgb *= 1.0 - specular * shoulder * (1.0 - key) * 0.075;
       float lift = specular * (
         rimLine * (mix(0.14, 0.10, dm) + mix(0.86, 0.90, dm) * directional) * lineAmp +
         caustic * (0.08 + 0.92 * directional) * causticAmp +

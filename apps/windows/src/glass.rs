@@ -382,7 +382,7 @@ fn material_sigma(source: &RgbaImage, tint: f32, viewport: Size<Pixels>) -> (f32
 }
 
 fn build_material(source: &RgbaImage, tint: f32, sigma: f32) -> Arc<RenderImage> {
-    let saturate = 1.24 + 0.22 * tint;
+    let saturate = glass_saturation(tint);
     let (mut working, eff_sigma) = if tint >= 0.5 && source.width().max(source.height()) > 640 {
         let down = 640. / source.width().max(source.height()) as f32;
         let resized = image::imageops::resize(
@@ -589,7 +589,7 @@ fn pointer_light_dir(bounds: Bounds<Pixels>, cx: &App) -> [f32; 2] {
     let dx = ((f32::from(pos.x) - cx_p) / (hw * 1.8)).clamp(-1., 1.);
     let dy = ((f32::from(pos.y) - cy_p) / (hh * 1.8)).clamp(-1., 1.);
     let dist2 = dx * dx + dy * dy;
-    let influence = (1. - dist2 * 0.35).clamp(0.15, 1.) * 0.18;
+    let influence = (1. - dist2 * 0.35).clamp(0.15, 1.) * 0.28;
     let lx = base.0 + dx * influence;
     let ly = base.1 + dy * influence * 0.50;
     let len = (lx * lx + ly * ly).sqrt().max(0.001);
@@ -597,29 +597,34 @@ fn pointer_light_dir(bounds: Bounds<Pixels>, cx: &App) -> [f32; 2] {
 }
 
 fn lens_strength(tint: f32) -> f32 {
-    (1. - tint.clamp(0., 1.)).powf(1.15)
+    let t = tint.clamp(0., 1.);
+    1. - t * (0.35 + 0.30 * t)
 }
 
 fn card_blur_sigma(tint: f32) -> f32 {
     let t = tint.clamp(0., 1.);
-    0.45 + 2.55 * t + 15.5 * t * t
+    0.8 + t * (2. + t * (6.4 + 4.8 * t))
 }
 
 fn floating_blur_sigma(tint: f32) -> f32 {
-    let t = tint.clamp(0., 1.);
-    0.85 + 2.05 * t + 10.6 * t * t
+    0.28 + 0.82 * card_blur_sigma(tint)
+}
+
+fn glass_saturation(tint: f32) -> f32 {
+    1.10 + 0.12 * tint
 }
 
 fn floating_refract_factor(lens: f32) -> f32 {
-    0.18 + 0.82 * lens
+    1. - 0.85 * (1. - lens)
 }
 
 fn floating_disp_factor(lens: f32) -> f32 {
-    0.16 + 0.84 * lens
+    1. - 0.92 * (1. - lens)
 }
 
-fn floating_specular_factor(lens: f32) -> f32 {
-    (0.32 + 0.68 * lens).min(1.0)
+fn glass_specular(tint: f32, floating: bool) -> f32 {
+    let t = tint.clamp(0., 1.);
+    1. - t * (0.10 + 0.20 * t) * if floating { 0.8 } else { 1. }
 }
 
 impl crate::Overview {
@@ -1374,7 +1379,7 @@ pub fn adaptive_pill_layer(
             let lens = lens_strength(tint);
             let rf = floating_refract_factor(lens);
             let df = floating_disp_factor(lens);
-            let sf = floating_specular_factor(lens);
+            let sf = glass_specular(tint, true);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let rim = f32::from(r).min(14.).min(w * 0.32).min(h * 0.38).max(4.);
@@ -1388,7 +1393,7 @@ pub fn adaptive_pill_layer(
                 dispersion: 0.055 * df,
                 depth: 0.25 * rf,
                 specular: sf,
-                saturation: 1.24 + 0.20 * tint,
+                saturation: glass_saturation(tint),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark: dm >= 0.5,
@@ -1529,7 +1534,7 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
             let lens = lens_strength(tint);
             let rf = floating_refract_factor(lens);
             let df = floating_disp_factor(lens);
-            let sf = floating_specular_factor(lens);
+            let sf = glass_specular(tint, true);
             let rim = f32::from(r).clamp(5., 14.);
             window.paint_liquid_glass(PaintLiquidGlass {
                 bounds,
@@ -1537,11 +1542,11 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
                 tint_color: wash,
                 blur_sigma: floating_blur_sigma(tint),
                 rim_width: rim,
-                refract_amount: (rim * 0.62 * rf).min(11. * rf),
+                refract_amount: (rim * 0.60 * rf).min(11. * rf),
                 dispersion: 0.058 * df,
                 depth: 0.28 * rf,
                 specular: sf,
-                saturation: 1.26 + 0.20 * tint,
+                saturation: glass_saturation(tint),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark: dm >= 0.5,
@@ -1663,26 +1668,26 @@ fn paint_glass_surface(
     let rim = if floating {
         r.min(22.).min(w * 0.28).min(h * 0.28).max(6.)
     } else {
-        r.min(18.).min(w * 0.24).min(h * 0.24).max(5.)
+        r.min(16.).min(w * 0.26).min(h * 0.26).max(5.)
     };
     let (blur_sigma, refract_amount, dispersion, specular, depth) = if floating {
         let rf = floating_refract_factor(lens);
         let df = floating_disp_factor(lens);
-        let sf = floating_specular_factor(lens);
+        let sf = glass_specular(tint, true);
         (
             floating_blur_sigma(tint),
-            (rim * 0.70 * rf).min(15.5 * rf),
+            (rim * 0.60 * rf).min(15.5 * rf),
             0.062 * df,
             sf,
-            0.12 * rf,
+            0.24 * rf,
         )
     } else {
         (
             card_blur_sigma(tint),
-            (rim * 0.48 * lens).min(10.5 * lens),
-            0.042 * lens,
-            (0.75 * lens + 0.10).min(1.0),
-            0.0,
+            (rim * 0.54 * lens).min(9.0 * lens),
+            0.055 * (1. - 1.1 * (1. - lens)),
+            glass_specular(tint, false),
+            0.08,
         )
     };
     window.paint_liquid_glass(PaintLiquidGlass {
@@ -1695,7 +1700,7 @@ fn paint_glass_surface(
         dispersion,
         depth,
         specular,
-        saturation: 1.24 + 0.22 * tint,
+        saturation: glass_saturation(tint),
         light_dir: pointer_light_dir(bounds, cx),
         squircle_n: 2.0,
         dark,
@@ -1735,7 +1740,7 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
             let lens = lens_strength(tint);
             let rf = floating_refract_factor(lens);
             let df = floating_disp_factor(lens);
-            let sf = floating_specular_factor(lens);
+            let sf = glass_specular(tint, true);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
@@ -1746,11 +1751,11 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
                 tint_color: wash,
                 blur_sigma: floating_blur_sigma(tint).max(4.8),
                 rim_width: rim,
-                refract_amount: (rim * 0.64 * rf).min(14.0 * rf),
+                refract_amount: (rim * 0.60 * rf).min(14.0 * rf),
                 dispersion: 0.058 * df,
                 depth: 0.08 * rf,
                 specular: sf,
-                saturation: 1.24 + 0.22 * tint,
+                saturation: glass_saturation(tint),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark,
@@ -1760,6 +1765,69 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
     .absolute()
     .inset_0()
     .size_full()
+}
+
+pub fn paint_slider_thumb(
+    center: Point<Pixels>,
+    (press, flow): (f32, f32),
+    palette: crate::theme::Palette,
+    window: &mut Window,
+    cx: &App,
+) {
+    let stretch = 1. + 0.16 * flow.abs();
+    let width = px((40. + 8. * press) * stretch);
+    let height = px((26. + 6. * press) / stretch);
+    let radius = height * 0.5;
+    let bounds = Bounds::new(
+        point(center.x - width * 0.5, center.y - radius),
+        size(width, height),
+    );
+    let dark = palette.dark_mix() >= 0.5;
+    window.paint_drop_shadows(
+        bounds,
+        radius.into(),
+        &[BoxShadow {
+            color: hsla(0., 0., 0., if dark { 0.28 } else { 0.16 }),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6. + 2. * press),
+            spread_radius: px(-1.),
+            inset: false,
+        }],
+    );
+    if press > 0.001 {
+        let mut light = pointer_light_dir(bounds, cx);
+        light[0] += 0.24 * flow;
+        window.paint_liquid_glass(PaintLiquidGlass {
+            bounds,
+            corner_radii: radius.into(),
+            tint_color: rgba(0x00000000),
+            blur_sigma: 0.,
+            rim_width: 11.,
+            refract_amount: 6.4 * press,
+            dispersion: 0.09 * press,
+            depth: press,
+            specular: press,
+            saturation: 1. + 0.04 * press,
+            light_dir: light,
+            squircle_n: 2.,
+            dark,
+        });
+    }
+    let alpha = 1. - (if dark { 0.93 } else { 0.86 }) * press;
+    let rim = gpui::Rgba {
+        r: press,
+        g: press,
+        b: press,
+        a: 0.09 + (if dark { 0.15 } else { 0.33 }) * press,
+    };
+    window.paint_quad(quad(
+        bounds,
+        radius,
+        rgb(0xffffff).opacity(alpha),
+        px(0.75),
+        rim,
+        BorderStyle::Solid,
+    ));
 }
 
 pub fn nav_pill_layer(
@@ -1789,7 +1857,7 @@ pub fn nav_pill_layer(
                 dispersion: (0.045 + 0.055 * m) * lens.max(0.45),
                 depth: 0.25 + 0.55 * m,
                 specular: (0.72 + 0.28 * m).min(1.0),
-                saturation: 1.24 + 0.16 * m,
+                saturation: 1.10 + 0.06 * m,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark,
@@ -1836,7 +1904,7 @@ pub fn capsule_rim_layer(dark: bool, spec: f32) -> impl IntoElement {
                 dispersion: 0.075,
                 depth: 0.85,
                 specular: spec.clamp(0.4, 1.0),
-                saturation: 1.28,
+                saturation: 1.12,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark,
@@ -1884,8 +1952,8 @@ pub fn control_layer(
                 refract_amount: (rim * 0.52 * lens).min(8.0 * lens),
                 dispersion: 0.048 * lens,
                 depth: 0.20 * lens,
-                specular: (0.78 * lens + 0.12).min(1.0),
-                saturation: 1.22 + 0.20 * tint,
+                specular: 0.9 * glass_specular(tint, false),
+                saturation: glass_saturation(tint),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
                 dark: dm >= 0.5,
@@ -2139,7 +2207,20 @@ mod tests {
         assert!(super::lens_strength(0.25) > 0.70);
         assert!(super::floating_blur_sigma(0.25) < super::card_blur_sigma(0.25));
         assert!(super::floating_blur_sigma(0.25) < 2.5);
-        assert!(super::card_blur_sigma(1.0) > 18.0);
+        assert!((super::card_blur_sigma(1.0) - 14.0).abs() < 0.00001);
+        for i in 1..=200 {
+            let t = i as f32 / 200.;
+            let previous = (i - 1) as f32 / 200.;
+            assert!(super::card_blur_sigma(t) > super::card_blur_sigma(previous));
+            assert!(super::floating_blur_sigma(t) > super::floating_blur_sigma(previous));
+            let lens = super::lens_strength(t);
+            assert!(lens >= 0.349 && lens < super::lens_strength(previous));
+            assert!(super::floating_refract_factor(lens) >= lens);
+            for floating in [false, true] {
+                let spec = super::glass_specular(t, floating);
+                assert!(spec >= 0.699 && spec <= super::glass_specular(previous, floating));
+            }
+        }
 
         let bright = image::RgbaImage::from_pixel(16, 16, image::Rgba([235, 240, 250, 255]));
         assert!(!super::compute_adaptive_ink(&bright, false).light);

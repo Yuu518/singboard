@@ -1590,10 +1590,14 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
         float2 bevel_normal;
         squircle_sdf(local, half_size, bevel_r, min(n, 3.2), bevel_normal);
         rim_normal = normalize(lerp(bevel_normal, sdf_normal, t * t));
-        bend = t * t * (0.35 + 0.65 * t * t);
+        float curvature = abs(rim_normal.x * rim_normal.y) * 2.0;
+        bend = t * t * (2.0 - t) * (0.82 + 0.18 * curvature);
     }
 
-    float2 dome = glass.depth * 0.12 * (local / min_half);
+    float loupe = smoothstep(0.45, 1.0, glass.depth);
+    float2 unit_pos = local / half_size;
+    float2 dome = unit_pos * (0.025 + glass.depth * 0.14 + 0.14 * loupe
+        + (0.025 + loupe * 0.08) * unit_pos * unit_pos);
     float2 refract_offset = (-rim_normal * bend - dome) * glass.refract_amount;
 
     float2 tex_size;
@@ -1603,8 +1607,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float eff_blur = glass.blur_sigma * lerp(1.0, 0.35, t * t);
     float3 rgb = sample_backdrop_blur(pos + refract_offset, tex_size, eff_blur);
 
-    if (glass.dispersion > 0.001 && (t > 0.06 || glass.depth > 0.02)) {
-        float disp = glass.dispersion * (0.35 + 0.65 * t);
+    if (glass.dispersion > 0.001 && t > 0.18) {
+        float disp = glass.dispersion * smoothstep(0.18, 1.0, t);
         float2 disp_delta = refract_offset * disp;
         if (dot(disp_delta, disp_delta) > 0.0625) {
             float disp_blur = eff_blur * 0.55;
@@ -1620,6 +1624,11 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
 
     bool dark_glass = glass.dark != 0u;
     float tint_a = saturate(glass.tint_color.a);
+    float wash_luma = dot(glass.tint_color.rgb, GRAYSCALE_FACTORS);
+    float weight = (2.0 * wash_luma - 1.0) * (0.20 + 0.06 * saturate(glass.depth))
+        * smoothstep(0.0, 0.05, tint_a) * (1.0 - tint_a) * (1.0 - 0.8 * t * t) * (1.0 - loupe);
+    rgb += max(weight, 0.0) * (1.0 - luma) * (1.0 - rgb);
+    rgb -= max(-weight, 0.0) * luma * rgb;
     if (dark_glass) {
         float3 smoked = rgb * lerp(1.0, 0.86, saturate(tint_a * 1.4));
         rgb = lerp(smoked, glass.tint_color.rgb, tint_a);
@@ -1637,7 +1646,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
             float2 edge_dir = normalize(lerp(rim_normal, radial_dir, 0.48));
             float key = pow(max(dot(edge_dir, key_dir), 0.0001), dark_glass ? 2.4 : 2.2);
             float bounce = pow(max(dot(edge_dir, -key_dir), 0.0001), dark_glass ? 2.6 : 2.8) * (dark_glass ? 0.50 : 0.42);
-            float directional = key + bounce;
+            float glint = key * key * key + 0.65 * bounce * bounce;
+            float directional = 0.72 * (key + bounce) + 0.42 * glint;
             float rim_decay = clamp(safe_rim * (dark_glass ? 0.048 : 0.055), dark_glass ? 0.85 : 0.90, dark_glass ? 1.85 : 2.2);
             float rim_line = exp(-edge_dist / rim_decay);
             float caustic = exp(-edge_dist / caustic_decay) * smoothstep(0.0, 0.25, t);
@@ -1649,11 +1659,13 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
             float3 spec_tint = dark_glass
                 ? lerp(float3(0.90, 0.95, 1.0), saturate(env_rgb * 1.38 + 0.24), 0.50)
                 : lerp(float3(1.0, 1.0, 1.0), saturate(env_rgb * 1.18 + 0.18), 0.36);
-            float line_amp = (dark_glass ? 0.42 : 0.40) * env_scale;
+            float line_amp = (dark_glass ? 0.42 : 0.40) * env_scale * (1.0 + 0.28 * loupe);
             float caustic_amp = (dark_glass ? 0.078 : 0.095) * env_scale;
             float fresnel = dark_glass
                 ? pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.085 * env_scale
                 : 0.0;
+            float shoulder = smoothstep(0.40, 0.85, t) * (1.0 - rim_line);
+            rgb *= 1.0 - glass.specular * shoulder * (1.0 - key) * 0.075;
             float lift = glass.specular * (
                 rim_line * ((dark_glass ? 0.10 : 0.14) + (dark_glass ? 0.90 : 0.86) * directional) * line_amp +
                 caustic * (0.08 + 0.92 * directional) * caustic_amp +

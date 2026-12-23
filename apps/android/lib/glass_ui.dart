@@ -1039,59 +1039,29 @@ class GlassScope extends InheritedWidget {
 
   ({Color bg, Color ink}) bottomNavSelectionStyle(
     SingboardColors c, {
-    required double barAlpha,
+    required Color barSurface,
   }) {
-    final t = tint.clamp(0.0, 1.0);
-    if (!c.dark && c.usesLightInk) {
-      return (
-        bg: Colors.white.withValues(alpha: 0.18),
-        ink: const Color(0xFF82C4FF),
-      );
-    }
     final fallback = c.dark
         ? const Color(0xFF0E1626)
         : const Color(0xFFE7F0FA);
     final backdrop = hasWallpaper ? (navBackdropRgb ?? fallback) : fallback;
-    final surface = c.floatingGlassRgb.withValues(alpha: barAlpha.clamp(0.0, 1.0));
-    final surfaceRgb = Color.alphaBlend(surface, backdrop);
-    final luma = surfaceRgb.computeLuminance();
-    final hsl = HSLColor.fromColor(surfaceRgb);
-    final h = hsl.hue;
-    final s = hsl.saturation;
-
-    if (c.dark) {
-      final tintS = s < 0.08 ? 0.0 : math.min(s * 0.20, 0.12);
-      final base = HSLColor.fromAHSL(1.0, h, tintS, 0.94).toColor();
-      final bgAlpha = (luma < 0.35 ? 0.13 : 0.17) + 0.03 * t;
+    final surface = Color.alphaBlend(barSurface, backdrop);
+    final luma = surface.computeLuminance();
+    if (c.dark || c.usesLightInk) {
+      final alpha = (0.50 + 0.24 * luma).clamp(0.50, 0.68);
       return (
-        bg: base.withValues(alpha: bgAlpha),
-        ink: const Color(0xFF2B98FF),
+        bg: Colors.black.withValues(alpha: alpha),
+        ink: c.dark ? const Color(0xFF32A9FF) : const Color(0xFF82C4FF),
       );
     }
 
-    if (luma >= 0.52) {
-      final base = HSLColor.fromAHSL(
-        1.0,
-        h,
-        math.min(s * 0.28, 0.12),
-        0.16,
-      ).toColor();
-      final a = 0.08 + 0.025 * ((luma - 0.52) / 0.48).clamp(0.0, 1.0) + 0.02 * t;
-      const accent = Color(0xFF007AFF);
-      final l1 = accent.computeLuminance();
-      final l2 = Color.alphaBlend(base.withValues(alpha: a), surfaceRgb).computeLuminance();
-      final ratio = (math.max(l1, l2) + 0.05) / (math.min(l1, l2) + 0.05);
-      return (
-        bg: base.withValues(alpha: a),
-        ink: ratio >= 3.2 ? accent : const Color(0xFF0057BD),
-      );
-    }
-
-    final darkness = ((0.52 - luma) / 0.52).clamp(0.0, 1.0);
-    final a = 0.30 + 0.16 * darkness;
+    final bg = const Color(0xFF25252B).withValues(alpha: 0.14 + 0.04 * luma);
+    final selected = Color.alphaBlend(bg, surface).computeLuminance();
+    const accent = Color(0xFF006BCF);
+    final ratio = (selected + 0.05) / (accent.computeLuminance() + 0.05);
     return (
-      bg: Colors.white.withValues(alpha: a),
-      ink: const Color(0xFF005EC9),
+      bg: bg,
+      ink: ratio >= 3.2 ? accent : const Color(0xFF004FA8),
     );
   }
 
@@ -1816,7 +1786,7 @@ class _GlassRimPainter extends CustomPainter {
     );
     if (floating && dm < 0.99) {
       final contourAlpha =
-          (0.085 * (1.0 - dm) * (0.45 + 0.55 * spec) * op).clamp(0.0, 1.0);
+          (0.065 * (1.0 - dm) * (0.45 + 0.55 * spec) * op).clamp(0.0, 1.0);
       if (contourAlpha > 0.004) {
         canvas.drawRRect(
           outer,
@@ -1840,8 +1810,8 @@ class _GlassRimPainter extends CustomPainter {
     final specScale = (borderColor != null && borderColor!.a > 0.002 ? 0.55 : 1.0) * op;
     final keyA =
         (mix(
-              floating ? 0.42 + 0.24 * spec : 0.32 + 0.16 * spec,
-              floating ? 0.38 + 0.26 * spec : 0.34 + 0.22 * spec,
+              floating ? 0.23 + 0.24 * spec : 0.15 + 0.18 * spec,
+              floating ? 0.22 + 0.26 * spec : 0.16 + 0.20 * spec,
             ) *
             specScale)
             .clamp(0.0, 1.0);
@@ -1872,7 +1842,7 @@ class _GlassRimPainter extends CustomPainter {
         : outer;
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = floating ? 0.95 : strokeWidth
+      ..strokeWidth = floating ? 0.75 : strokeWidth
       ..shader = LinearGradient(
         begin: Alignment(-1.0 + shift * 0.25, -1.0),
         end: Alignment(1.0 + shift * 0.25, 1.0),
@@ -2980,25 +2950,18 @@ class GlassTintSliderWidget extends StatelessWidget {
     return Row(children: [
       PanelIcon('glass-clear', size: 22, color: c.muted),
       const SizedBox(width: 12),
-      Expanded(child: SizedBox(height: 36, child: LayoutBuilder(builder: (context, limits) =>
-        Stack(alignment: Alignment.center, children: [
-          for (final tick in [0.0, 0.5, 1.0])
-            if ((value - tick).abs() >= 0.055)
-              Positioned(left: 18.25 + (limits.maxWidth - 40) * tick, top: 27, child: Container(width: 3.5, height: 3.5, decoration: BoxDecoration(color: c.muted.withValues(alpha: .42), borderRadius: BorderRadius.circular(2)))),
-          SliderTheme(data: SliderTheme.of(context).copyWith(
-            trackHeight: 4, activeTrackColor: c.primary, inactiveTrackColor: c.fillStrong, thumbColor: Colors.white,
-            overlayShape: SliderComponentShape.noOverlay, thumbShape: const _PillThumbShape(),
-          ), child: Slider(value: value.clamp(0.0, 1.0), min: 0, max: 1,
-            semanticFormatterCallback: (v) => '${(v*100).round()}%',
-            onChanged: (v) {
-              final next = snap(v);
-              if (next == 0.5 && value != 0.5) HapticFeedback.selectionClick();
-              onChanged(next);
-            },
-            onChangeEnd: (v) => onChangeEnd?.call(snap(v)),
-          )),
-        ])
-      ))),
+      Expanded(
+        child: _GlassSlider(
+          value: value.clamp(0.0, 1.0),
+          ticks: const [0.0, 0.5, 1.0],
+          onChanged: (v) {
+            final next = snap(v);
+            if (next == 0.5 && value != 0.5) HapticFeedback.selectionClick();
+            onChanged(next);
+          },
+          onChangeEnd: (v) => onChangeEnd?.call(snap(v)),
+        ),
+      ),
       const SizedBox(width: 12),
       PanelIcon('glass-tinted', size: 22, color: c.muted),
     ]);
@@ -3032,7 +2995,6 @@ class GlassFontScaleSliderWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
-    final pos = ((value - minScale) / (maxScale - minScale)).clamp(0.0, 1.0);
     return Row(children: [
       SizedBox(
         width: 22,
@@ -3045,26 +3007,21 @@ class GlassFontScaleSliderWidget extends StatelessWidget {
         ),
       ),
       const SizedBox(width: 12),
-      Expanded(child: SizedBox(height: 36, child: LayoutBuilder(builder: (context, limits) =>
-        Stack(alignment: Alignment.center, children: [
-          for (final tick in [0.0, 0.2, 0.6, 1.0])
-            if ((pos - tick).abs() >= 0.055)
-              Positioned(left: 18.25 + (limits.maxWidth - 40) * tick, top: 27, child: Container(width: 3.5, height: 3.5, decoration: BoxDecoration(color: c.muted.withValues(alpha: .42), borderRadius: BorderRadius.circular(2)))),
-          SliderTheme(data: SliderTheme.of(context).copyWith(
-            trackHeight: 4, activeTrackColor: c.primary, inactiveTrackColor: c.fillStrong, thumbColor: Colors.white,
-            overlayShape: SliderComponentShape.noOverlay, thumbShape: const _PillThumbShape(),
-          ), child: Slider(value: value.clamp(minScale, maxScale), min: minScale, max: maxScale,
-            semanticFormatterCallback: (v) => '${(v * 100).round()}%',
-            onChangeStart: (v) => onChangeStart?.call(_snap(v)),
-            onChanged: (v) {
-              final next = _snap(v);
-              if (next == 1.0 && value != 1.0) HapticFeedback.selectionClick();
-              onChanged(next);
-            },
-            onChangeEnd: (v) => onChangeEnd?.call(_snap(v)),
-          )),
-        ])
-      ))),
+      Expanded(
+        child: _GlassSlider(
+          value: value.clamp(minScale, maxScale),
+          min: minScale,
+          max: maxScale,
+          ticks: const [0.0, 0.2, 0.6, 1.0],
+          onChangeStart: (v) => onChangeStart?.call(_snap(v)),
+          onChanged: (v) {
+            final next = _snap(v);
+            if (next == 1.0 && value != 1.0) HapticFeedback.selectionClick();
+            onChanged(next);
+          },
+          onChangeEnd: (v) => onChangeEnd?.call(_snap(v)),
+        ),
+      ),
       const SizedBox(width: 12),
       SizedBox(
         width: 22,
@@ -3077,6 +3034,188 @@ class GlassFontScaleSliderWidget extends StatelessWidget {
         ),
       ),
     ]);
+  }
+}
+
+class _GlassSlider extends StatefulWidget {
+  final double value, min, max;
+  final List<double> ticks;
+  final ValueChanged<double>? onChangeStart;
+  final ValueChanged<double> onChanged, onChangeEnd;
+
+  const _GlassSlider({
+    required this.value,
+    required this.ticks,
+    required this.onChanged,
+    required this.onChangeEnd,
+    this.onChangeStart,
+    this.min = 0,
+    this.max = 1,
+  });
+
+  double get position => (value - min) / (max - min);
+
+  @override
+  State<_GlassSlider> createState() => _GlassSliderState();
+}
+
+class _GlassSliderState extends State<_GlassSlider>
+    with SingleTickerProviderStateMixin {
+  final _press = _GlassSpring(0, .85, 680);
+  late final _follow = _GlassSpring(widget.position, .9, 680);
+  late final Ticker _ticker = createTicker(_tick);
+  Duration _last = Duration.zero;
+
+  void _activate(bool active) {
+    _press.target = active ? 1 : 0;
+    if (!_ticker.isActive) {
+      _last = Duration.zero;
+      _ticker.start();
+    }
+  }
+
+  void _tick(Duration elapsed) {
+    final dt = ((elapsed - _last).inMicroseconds / 1e6).clamp(.001, .05);
+    _last = elapsed;
+    _follow.target = widget.position;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _press.snap();
+      _follow.snap();
+    } else {
+      _press.step(dt);
+      _follow.step(dt);
+    }
+    if (_press.settled && _follow.settled) _ticker.stop();
+    setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(_GlassSlider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.position == widget.position) return;
+    if (_press.target > 0) {
+      _activate(true);
+    } else {
+      _follow.target = widget.position;
+      _follow.snap();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final active = _press.value.clamp(0.0, 1.0);
+    final speed = _follow.velocity;
+    final flow = speed / (1.5 + speed.abs()) * active * (rtl ? -1 : 1);
+    final stretch = 1 + .16 * flow.abs();
+    final width = (40 + 8 * active) * stretch;
+    final height = (26 + 6 * active) / stretch;
+    return SizedBox(
+      height: 36,
+      child: LayoutBuilder(builder: (context, limits) {
+        double center(double v) =>
+            20 + (limits.maxWidth - 40) * (rtl ? 1 - v : v);
+        return Stack(
+          clipBehavior: Clip.none,
+          fit: StackFit.expand,
+          children: [
+            for (final tick in widget.ticks)
+              if ((widget.position - tick).abs() >= .055)
+                Positioned(
+                  left: center(tick) - 1.75,
+                  top: 27,
+                  child: Container(
+                    width: 3.5,
+                    height: 3.5,
+                    decoration: BoxDecoration(
+                      color: c.muted.withValues(alpha: .42),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 4,
+                activeTrackColor: c.primary,
+                inactiveTrackColor: c.fillStrong,
+                overlayShape: SliderComponentShape.noOverlay,
+                thumbShape: const _PillThumbShape(),
+              ),
+              child: Slider(
+                value: widget.value,
+                min: widget.min,
+                max: widget.max,
+                semanticFormatterCallback: (v) => '${(v * 100).round()}%',
+                onChangeStart: (v) {
+                  _activate(true);
+                  widget.onChangeStart?.call(v);
+                },
+                onChanged: widget.onChanged,
+                onChangeEnd: (v) {
+                  _activate(false);
+                  widget.onChangeEnd(v);
+                },
+              ),
+            ),
+            Positioned(
+              left: center(widget.position) - width * .5,
+              top: (36 - height) * .5,
+              width: width,
+              height: height,
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _GlassOuterShadow(
+                    radius: 99,
+                    dark: c.dark,
+                    alpha: c.dark ? .28 : .16,
+                    offset: const Offset(0, 2),
+                    blurRadius: 6 + 2 * active,
+                    spreadRadius: -1,
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(99),
+                    child: _GlassFilter(
+                      blur: 0,
+                      opacity: active,
+                      radius: 99,
+                      rim: 11,
+                      amount: 6.4 * active,
+                      depth: active,
+                      spread: .09 * active,
+                      specular: active,
+                      lightShift: flow,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(
+                            alpha: 1 - (c.dark ? .93 : .86) * active,
+                          ),
+                          borderRadius: BorderRadius.circular(99),
+                          border: Border.all(
+                            width: .75,
+                            color: Color.lerp(
+                              const Color(0x16000000),
+                              Colors.white.withValues(alpha: c.dark ? .24 : .42),
+                              active,
+                            )!,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      }),
+    );
   }
 }
 
@@ -3100,44 +3239,7 @@ class _PillThumbShape extends SliderComponentShape {
     required double value,
     required double textScaleFactor,
     required Size sizeWithOverflow,
-  }) {
-    final canvas = context.canvas;
-    final active = activationAnimation.value;
-    final rect = RRect.fromRectAndRadius(
-      Rect.fromCenter(
-        center: center,
-        width: 40 * (1 + .15 * active),
-        height: 26 * (1 + .15 * active),
-      ),
-      const Radius.circular(18),
-    );
-    canvas.drawShadow(
-      Path()..addRRect(rect),
-      Colors.black.withValues(alpha: 0.22 - 0.08 * active),
-      4 + 2 * active,
-      false,
-    );
-    canvas.drawRRect(
-      rect,
-      Paint()..color = Colors.white.withValues(alpha: 1.0 - 0.78 * active),
-    );
-    if (active > 0.02) {
-      canvas.drawRRect(
-        rect.deflate(0.6),
-        Paint()
-          ..color = Colors.white.withValues(alpha: 0.78 * active)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.2,
-      );
-    }
-    canvas.drawRRect(
-      rect,
-      Paint()
-        ..color = Colors.black.withValues(alpha: 0.08 + 0.06 * active)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.6,
-    );
-  }
+  }) {}
 }
 
 class _BackdropScrimPainter extends CustomPainter {

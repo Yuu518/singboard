@@ -1,9 +1,9 @@
 part of 'glass_ui.dart';
 
-class _NavSpring {
+class _GlassSpring {
   double value, target, velocity = 0;
   final double damping, stiffness, threshold;
-  _NavSpring(this.value, this.damping, this.stiffness, [this.threshold = .001])
+  _GlassSpring(this.value, this.damping, this.stiffness, [this.threshold = .001])
     : target = value;
 
   bool get settled =>
@@ -62,16 +62,16 @@ class GlassBottomNav extends StatefulWidget {
 
 class _GlassBottomNavState extends State<GlassBottomNav>
     with SingleTickerProviderStateMixin {
-  late final _position = _NavSpring(widget.index.toDouble(), .88, 650);
-  final _press = _NavSpring(0, .84, 580),
-      _scaleX = _NavSpring(1, .62, 260),
-      _scaleY = _NavSpring(1, .68, 260),
-      _speed = _NavSpring(0, .55, 300, .01),
-      _offset = _NavSpring(0, .92, 320, .5),
-      _glow = _NavSpring(0, .58, 300);
-  late List<_NavSpring> _bounces = List.generate(
+  late final _position = _GlassSpring(widget.index.toDouble(), .88, 650);
+  final _press = _GlassSpring(0, .84, 580),
+      _scaleX = _GlassSpring(1, .62, 260),
+      _scaleY = _GlassSpring(1, .68, 260),
+      _speed = _GlassSpring(0, .55, 300, .01),
+      _offset = _GlassSpring(0, .92, 320, .5),
+      _glow = _GlassSpring(0, .58, 300);
+  late List<_GlassSpring> _bounces = List.generate(
     widget.items.length,
-    (_) => _NavSpring(0, .52, 420),
+    (_) => _GlassSpring(0, .52, 420),
   );
   late final _springs = [
     _position,
@@ -179,7 +179,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     if (old.items.length != widget.items.length) {
       _bounces = List.generate(
         widget.items.length,
-        (_) => _NavSpring(0, .52, 420),
+        (_) => _GlassSpring(0, .52, 420),
       );
     }
     if (old.pageProgress != widget.pageProgress) {
@@ -229,8 +229,11 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     final margin = MediaQuery.sizeOf(context).width < 360
         ? 14.0
         : (widget.items.length <= 5 ? 20.0 : 24.0);
-    final barAlpha = scope.floatingAlpha(c.dark);
-    final navSel = scope.bottomNavSelectionStyle(c, barAlpha: barAlpha);
+    final barSurface = Color.alphaBlend(
+      c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark)),
+      Colors.white.withValues(alpha: .11 * scope.darkMix),
+    );
+    final navSel = scope.bottomNavSelectionStyle(c, barSurface: barSurface);
     const barH = GlassBottomNav.barHeight;
     const barR = GlassBottomNav.barRadius;
     const innerH = barH - 8.0;
@@ -292,12 +295,14 @@ class _GlassBottomNavState extends State<GlassBottomNav>
               final width = constraints.maxWidth,
                   tabWidth = (width - 8) / math.max(1, widget.items.length);
               final press = _press.value.clamp(0.0, 1.0);
-              final v = _speed.value / 10;
-              final sx = _scaleX.value / (1 - (v * .72).clamp(-.18, .18));
-              final sy = _scaleY.value * (1 - (v * .24).clamp(-.16, .16));
+              final velocity = _speed.value;
+              final flow = velocity / (3.5 + velocity.abs()) * press;
+              final stretch = 1.0 + 0.24 * flow.abs();
+              final sx = _scaleX.value * stretch;
+              final sy = _scaleY.value / stretch;
               final pillW = tabWidth * sx;
               final pillH = innerH * sy;
-              final rawCx = 4 + (_position.value + .5) * tabWidth;
+              final rawCx = 4 + (_position.value + .5 - .065 * flow) * tabWidth;
               final overhang = 5.5 * press;
               final minCx = 4 + pillW * .5 - overhang;
               final maxCx = width - 4 - pillW * .5 + overhang;
@@ -317,16 +322,30 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                 -1.0,
                 1.0,
               );
-              final lightShift = (2 * box.center.dx / math.max(1.0, width) - 1)
-                  .clamp(-1.0, 1.0);
-              final pillSurface = DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Color.lerp(
-                    navSel.bg,
-                    Colors.white.withValues(alpha: c.dark ? .04 : .07),
-                    press,
+              final lightShift =
+                  (2 * box.center.dx / math.max(1.0, width) - 1 + .32 * flow)
+                      .clamp(-1.0, 1.0);
+              final pillSurface = ColoredBox(
+                color: Color.lerp(
+                  navSel.bg,
+                  Colors.white.withValues(alpha: c.dark ? .04 : .07),
+                  press,
+                )!,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.white.withValues(
+                          alpha: (c.dark ? .025 : .055) * (1 - press),
+                        ),
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: .04 * (1 - press)),
+                      ],
+                      stops: const [0, .36, 1],
+                    ),
                   ),
-                  borderRadius: BorderRadius.circular(99),
                 ),
               );
 
@@ -402,10 +421,11 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                 child: _GlassFilter(
                                   blur: _glassFloatingBlurSigma(scope.tint),
                                   radius: barR,
-                                  rim: 22,
-                                  amount: 16,
-                                  spread: 0.065,
-                                  depth: 0.24,
+                                  rim: 16,
+                                  amount: 9.6,
+                                  spread: 0.055,
+                                  depth: 0.28,
+                                  contrast: 0.38,
                                   lightShift: lightShift,
                                   child: CustomPaint(
                                     foregroundPainter: _GlassRimPainter(
@@ -421,8 +441,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                       children: [
                                         DecoratedBox(
                                           decoration: BoxDecoration(
-                                            color: c.floatingGlassRgb
-                                                .withValues(alpha: barAlpha),
+                                            color: barSurface,
                                             image: scope.grain,
                                             borderRadius: BorderRadius.circular(
                                               barR,
@@ -490,7 +509,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                       height: barH,
                                       child: ExcludeSemantics(
                                         child: Transform.scale(
-                                          scale: 1.0 + 0.08 * press,
+                                          scale: 1.0 + 0.035 * press,
                                           origin: Offset(
                                             box.center.dx - width * .5,
                                             box.center.dy - barH * .5,
@@ -506,9 +525,9 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                             blur: 0,
                                             opacity: press,
                                             radius: 99,
-                                            rim: 18,
-                                            amount: 22 * press,
-                                            spread: 0.22 * press,
+                                            rim: 19,
+                                            amount: 11.2 * press,
+                                            spread: 0.105 * press,
                                             depth: 1.0 * press,
                                             specular: 0.95 * press,
                                             lightShift: lightShift,
@@ -528,13 +547,13 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                                   colors: [
                                                     Colors.white.withValues(
                                                       alpha:
-                                                          (c.dark ? .10 : .22) *
+                                                          (c.dark ? .06 : .11) *
                                                           press,
                                                     ),
                                                     Colors.transparent,
                                                     Colors.white.withValues(
                                                       alpha:
-                                                          (c.dark ? .05 : .12) *
+                                                          (c.dark ? .03 : .06) *
                                                           press,
                                                     ),
                                                   ],
@@ -558,7 +577,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                               specular: press,
                                               borderColor: Colors.white
                                                   .withValues(
-                                                    alpha: c.dark ? .36 : .72,
+                                                    alpha: c.dark ? .18 : .26,
                                                   ),
                                               lightShift: lightShift,
                                             ),

@@ -9,6 +9,7 @@ uniform float uAmount;
 uniform float uSpread;
 uniform float uSpecular;
 uniform float uDark;
+uniform float uContrast;
 uniform sampler2D uWallpaper;
 out vec4 fragColor;
 
@@ -41,6 +42,14 @@ float squircleSdf(vec2 local, vec2 halfSize, float radiusVal, float n, out vec2 
   return q.y - r;
 }
 
+vec3 glassInterior(vec3 color, float dm, float edge) {
+  float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  float weight = uContrast * (1.0 - 0.8 * edge);
+  color += max(weight, 0.0) * (1.0 - luma) * (1.0 - color);
+  color -= max(-weight, 0.0) * luma * color;
+  return color * mix(1.0, 0.94, dm);
+}
+
 void main() {
   vec2 pos = FlutterFragCoord().xy;
   vec2 halfSize = max(uSize * 0.5, vec2(1.0));
@@ -54,10 +63,13 @@ void main() {
   vec2 safeCover = max(uCoverSize, vec2(1.0));
   float dm = clamp(uDark, 0.0, 1.0);
 
+  vec2 normalized = local / halfSize;
+  vec2 dome = normalized * (0.035 + 0.025 * normalized * normalized) * uAmount;
+
   if (boxMargin > max(r, specLimit)) {
-    vec2 uv = clamp((pos - uCoverOrigin) / safeCover, vec2(0.0), vec2(1.0));
+    vec2 uv = clamp((pos - dome - uCoverOrigin) / safeCover, vec2(0.0), vec2(1.0));
     vec4 base = texture(uWallpaper, uv);
-    fragColor = vec4(base.rgb * mix(1.0, 0.92, dm), base.a);
+    fragColor = vec4(glassInterior(base.rgb, dm, 0.0), base.a);
   } else {
     float n = 2.0;
     vec2 sdfNormal;
@@ -72,15 +84,16 @@ void main() {
       vec2 bevelNormal;
       squircleSdf(local, halfSize, bevelR, 2.0, bevelNormal);
       normal = normalize(mix(bevelNormal, sdfNormal, t * t));
-      bend = t * t * (0.35 + 0.65 * t * t);
+      float curvature = abs(normal.x * normal.y) * 2.0;
+      bend = t * t * (2.0 - t) * (0.82 + 0.18 * curvature);
     }
-    vec2 offset = -normal * (uAmount * bend);
+    vec2 offset = -normal * (uAmount * bend) - dome;
     vec2 uvG = clamp((pos + offset - uCoverOrigin) / safeCover, vec2(0.0), vec2(1.0));
     vec4 green = texture(uWallpaper, uvG);
     vec3 rgb = green.rgb;
 
-    if (uSpread > 0.001 && t > 0.06) {
-      float disp = uSpread * (0.35 + 0.65 * t);
+    if (uSpread > 0.001 && t > 0.18) {
+      float disp = uSpread * smoothstep(0.18, 1.0, t);
       vec2 dispDelta = offset * disp;
       if (dot(dispDelta, dispDelta) > 0.0625) {
         vec2 uvR = clamp((pos + offset - dispDelta - uCoverOrigin) / safeCover, vec2(0.0), vec2(1.0));
@@ -90,7 +103,7 @@ void main() {
     }
 
     vec3 envRgb = rgb;
-    rgb *= mix(1.0, 0.92, dm);
+    rgb = glassInterior(rgb, dm, t * t);
     if (uSpecular > 0.001) {
       if (t > 0.0001 || edgeDist < causticDecay * 7.5) {
         vec2 keyDir = normalize(vec2(-0.62, -0.78));
@@ -100,7 +113,8 @@ void main() {
         vec2 edgeDir = normalize(mix(normal, radialDir, 0.48));
         float key = pow(max(dot(edgeDir, keyDir), 0.0001), mix(2.2, 2.4, dm));
         float bounce = pow(max(dot(edgeDir, -keyDir), 0.0001), mix(2.8, 2.6, dm)) * mix(0.42, 0.50, dm);
-        float directional = key + bounce;
+        float glint = key * key * key + 0.65 * bounce * bounce;
+        float directional = 0.72 * (key + bounce) + 0.42 * glint;
         float rimDecay = clamp(rim * mix(0.055, 0.048, dm), mix(0.85, 0.82, dm), mix(1.30, 1.25, dm));
         float rimLine = exp(-edgeDist / rimDecay);
         float caustic = exp(-edgeDist / causticDecay) * smoothstep(0.0, 0.25, t);
@@ -115,6 +129,8 @@ void main() {
         float lineAmp = mix(0.38, 0.40, dm) * envScale;
         float causticAmp = mix(0.09, 0.075, dm) * envScale;
         float fresnel = dm * pow(t, 3.2) * (0.16 + 0.84 * directional) * 0.085 * envScale;
+        float shoulder = smoothstep(0.40, 0.85, t) * (1.0 - rimLine);
+        rgb *= 1.0 - uSpecular * shoulder * (1.0 - key) * 0.075;
         float lift = uSpecular * (
           rimLine * (mix(0.14, 0.10, dm) + mix(0.86, 0.90, dm) * directional) * lineAmp +
           caustic * (0.08 + 0.92 * directional) * causticAmp +

@@ -62,6 +62,198 @@ Future<Color> _samplePixel(
 }
 
 void main() {
+  testWidgets('Glass sliders follow the track, expand and settle after release', (
+    tester,
+  ) async {
+    final tint = ValueNotifier(0.25);
+    final font = ValueNotifier(1.0);
+    addTearDown(tint.dispose);
+    addTearDown(font.dispose);
+    double? savedTint, savedFont;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: Column(
+            children: [
+              ValueListenableBuilder<double>(
+                valueListenable: tint,
+                builder: (_, value, _) => GlassTintSliderWidget(
+                  value: value,
+                  onChanged: (v) => tint.value = v,
+                  onChangeEnd: (v) => savedTint = v,
+                ),
+              ),
+              ValueListenableBuilder<double>(
+                valueListenable: font,
+                builder: (_, value, _) => GlassFontScaleSliderWidget(
+                  value: value,
+                  onChanged: (v) => font.value = v,
+                  onChangeEnd: (v) => savedFont = v,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    for (final type in [GlassTintSliderWidget, GlassFontScaleSliderWidget]) {
+      final track = find.descendant(
+        of: find.byType(type),
+        matching: find.byType(Slider),
+      );
+      final thumb = find.descendant(
+        of: find.byType(type),
+        matching: find.byType(ClipRRect),
+      );
+      final bounds = tester.getRect(track);
+      final initial = type == GlassTintSliderWidget ? .25 : .2;
+      expect(
+        tester.getCenter(thumb).dx,
+        closeTo(bounds.left + 20 + (bounds.width - 40) * initial, .01),
+      );
+      expect(tester.getSize(thumb), const Size(40, 26));
+      final drag = await tester.startGesture(tester.getCenter(thumb));
+      await drag.moveBy(const Offset(50, 0));
+      await tester.pumpAndSettle();
+      expect(tester.getSize(thumb).width, greaterThan(40));
+      await drag.moveTo(tester.getCenter(track));
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(thumb).dx, closeTo(tester.getCenter(track).dx, 1));
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(tester.getSize(thumb), const Size(40, 26));
+    }
+    expect(savedTint, 0.5);
+    expect(savedFont, closeTo(1.15, .001));
+  });
+
+  for (final dark in [false, true]) {
+    testWidgets('Navigation fill stays visible at rest (dark: $dark)', (
+      tester,
+    ) async {
+      final index = ValueNotifier(1);
+      addTearDown(index.dispose);
+      final boundary = GlobalKey();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: dark ? ThemeData.dark() : ThemeData.light(),
+          home: Center(
+            child: SizedBox(
+              width: 408,
+              child: RepaintBoundary(
+                key: boundary,
+                child: ColoredBox(
+                  color: dark ? Colors.black : Colors.white,
+                  child: GlassScope(
+                    tint: 0,
+                    darkMix: dark ? 1 : 0,
+                    wallpaperPath: null,
+                    wallpaperRevision: 0,
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: index,
+                      builder: (_, value, _) => GlassBottomNav(
+                        index: value,
+                        items: const [
+                          GlassBottomNavItem('home', 'Home'),
+                          GlassBottomNavItem('proxies', 'Proxies'),
+                          GlassBottomNavItem('connections', 'Connections'),
+                          GlassBottomNavItem('logs', 'Logs'),
+                          GlassBottomNavItem('rules', 'Rules'),
+                        ],
+                        onChanged: (next) => index.value = next,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final origin = tester.getTopLeft(find.byKey(boundary));
+      final pill = find.byWidgetPredicate(
+        (w) => w is ClipRRect && w.borderRadius == BorderRadius.circular(99),
+      );
+      final before = tester.getRect(pill);
+      final next = before.center.translate(before.width, 0);
+      Future<double> sample(Offset center) async {
+        final pt = center.translate(24, -7) - origin;
+        return (await _samplePixel(tester, boundary, pt)).g;
+      }
+
+      final selected = await sample(before.center);
+      final unselected = await sample(next);
+      await tester.tapAt(next);
+      await tester.pumpAndSettle();
+      expect(index.value, 2);
+      expect(tester.getCenter(pill).dx, closeTo(next.dx, .01));
+      expect(await sample(before.center) - selected, greaterThan(.04));
+      expect(unselected - await sample(next), greaterThan(.04));
+
+      final drag = await tester.startGesture(next);
+      await tester.pumpAndSettle();
+      await drag.moveBy(Offset(-before.width, 0));
+      await tester.pumpAndSettle();
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(index.value, 1);
+      expect(await sample(before.center), closeTo(selected, .01));
+      expect(await sample(next), closeTo(unselected, .01));
+    });
+  }
+
+  testWidgets('Navigation lens stretches symmetrically in both directions', (
+    tester,
+  ) async {
+    Future<Size> dragLens(double direction) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Center(
+            child: GlassBottomNav(
+              key: ValueKey(direction),
+              index: 2,
+              items: const [
+                GlassBottomNavItem('home', 'Home'),
+                GlassBottomNavItem('proxies', 'Proxies'),
+                GlassBottomNavItem('connections', 'Connections'),
+                GlassBottomNavItem('logs', 'Logs'),
+                GlassBottomNavItem('rules', 'Rules'),
+              ],
+              onChanged: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final pill = find.byWidgetPredicate(
+        (w) => w is ClipRRect && w.borderRadius == BorderRadius.circular(99),
+      );
+      final rest = tester.getSize(pill);
+      final drag = await tester.startGesture(tester.getCenter(pill));
+      await tester.pumpAndSettle();
+      final held = tester.getSize(pill);
+      await drag.moveBy(Offset(120 * direction, 0));
+      await tester.pump();
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final moving = tester.getSize(pill);
+      expect(moving.width, greaterThan(held.width));
+      expect(moving.height, lessThan(held.height));
+      await drag.cancel();
+      await tester.pumpAndSettle();
+      expect(tester.getSize(pill), rest);
+      return moving;
+    }
+
+    final left = await dragLens(-1);
+    final right = await dragLens(1);
+    expect(left.width, closeTo(right.width, .01));
+    expect(left.height, closeTo(right.height, .01));
+  });
+
   testWidgets('上方卡片展开将下方玻璃卡片挤出底部再收回时，背景保持实时对齐不出现拉伸', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 600);
