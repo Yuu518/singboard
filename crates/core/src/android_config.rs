@@ -14,8 +14,6 @@ use std::{
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
-    Tools,
-    CoreProgress,
     CoreProgressState,
     CancelCoreUpdate {
         #[serde(default)]
@@ -217,20 +215,6 @@ async fn root_action(
                 files.base_dir, core_path, config_path, install_note
             )))
         }
-        "root_install" => {
-            let work = path("workdir")?;
-            let core = path("core")?;
-            let config_path = path("config")?;
-            config::validate_config(core.clone(), config_path.clone(), Some(work.clone())).await?;
-            service::service_install(core.clone(), config_path.clone(), work.clone()).await?;
-            Settings::edit(dir, |p| {
-                p.working_dir = work;
-                p.config_path = config_path;
-                p.singbox_path = core;
-                Ok(())
-            })?;
-            Ok(Reply::saved("本地服务已登记"))
-        }
         "root_status" => {
             let s = json!(service::service_status().await?);
             Ok(Reply::text(format!(
@@ -313,14 +297,6 @@ async fn root_action(
         "root_unboot" => {
             service::service_delete_boot_hook().await?;
             Ok(Reply::text("已取消开机启动"))
-        }
-        "root_log" => {
-            let log = service::service_error_log().await?;
-            Ok(Reply::text(if log.is_empty() {
-                "暂无服务日志".into()
-            } else {
-                log
-            }))
         }
         _ => Err("未知服务操作".into()),
     }
@@ -495,7 +471,6 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
     Ok(match op {
         Command::Format{text}=>json!(crate::editor::format(&text)?),
         Command::Modules{text}=>json!(crate::editor::modules(&text)?.into_iter().map(|(name,range)|json!({"name":name,"start":text[..range.start].encode_utf16().count(),"end":text[..range.end].encode_utf16().count()})).collect::<Vec<_>>()),
-        Command::CoreProgress=>json!(crate::core_actions::progress()),
         Command::CoreProgressState=>json!(crate::core_actions::progress_state()),
         Command::CancelCoreUpdate{ticket}=>{
             let key = (!ticket.is_empty()).then_some(ticket.as_str());
@@ -566,14 +541,10 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
             crate::settings::Settings::set_font_scale(&dir,scale)?;
             Value::Null
         }
-        Command::Tools=>json!(crate::tools::forms(&crate::settings::Settings::load(&dir)?)),
         Command::Tool{action,values,ticket}=>{
             let reply=if action.starts_with("core_"){crate::core_actions::run(&dir,&action,&values,ticket.as_deref()).await?}
                 else if action.starts_with("root_"){root_action(&dir,&action,&values).await?}
-                else{
-                    if action.starts_with("rules_"){root::set_enabled(prefs.native_root_enabled);}
-                    crate::tools::run(&dir,&action,&values).await?
-                };
+                else{crate::tools::run(&dir,&action,&values).await?};
             json!(reply)
         }
         Command::Preferences => json!(crate::settings::Settings::load(&dir)?),

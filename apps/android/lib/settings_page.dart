@@ -30,7 +30,7 @@ class SettingsPage extends StatefulWidget {
   final Future<void> Function(String mode) onSetMode;
   final Future<void> Function() onProbeRoot;
   final Future<void> Function(String action, String label) onRootAction;
-  final Future<void> Function([int initial]) onOpenTools;
+  final ValueChanged<CoreUpdateOutcome> onCoreUpdate;
   final ValueChanged<ThemeMode> onThemeChanged;
   final ValueChanged<double> onFontScaleChanged;
   final ValueChanged<double> onTintChanged;
@@ -56,7 +56,7 @@ class SettingsPage extends StatefulWidget {
     required this.onSetMode,
     required this.onProbeRoot,
     required this.onRootAction,
-    required this.onOpenTools,
+    required this.onCoreUpdate,
     required this.onThemeChanged,
     required this.onFontScaleChanged,
     required this.onTintChanged,
@@ -2088,6 +2088,12 @@ class _SettingsPageState extends State<SettingsPage>
     };
   }
 
+  void _coreResult(CoreUpdateOutcome outcome) {
+    if (!mounted) return;
+    setState(() => _messages['coreUpdate'] = outcome.text);
+    widget.onCoreUpdate(outcome);
+  }
+
   Future<void> _checkCore(Map<String, String> values) async {
     if (_busy.contains('coreUpdate')) return;
     setState(() {
@@ -2122,24 +2128,16 @@ class _SettingsPageState extends State<SettingsPage>
     if (!mounted) return;
     final text = reply['text'] as String? ?? '';
     if (reply['ticket'] case final String ticket) {
-      final lines = text.split('\n');
-      final summary = lines.isNotEmpty ? lines[0] : '';
-      final target = lines.length > 1 && lines[1].startsWith('更新目标：')
-          ? lines[1].substring('更新目标：'.length)
-          : '';
+      final summary = text.split('\n').first;
       setState(() => _messages['coreUpdate'] = '可用版本 $summary');
-      final updated = await showCoreUpdate(
+      await showCoreUpdate(
         context,
         dir: dir,
         summary: summary,
-        target: target,
         ticket: ticket,
         values: values,
+        onResult: _coreResult,
       );
-      if (updated != null && mounted) {
-        await widget.onReload();
-        if (mounted) setState(() => _messages['coreUpdate'] = updated);
-      }
     } else {
       setState(() => _messages['coreUpdate'] = text);
     }

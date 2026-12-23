@@ -2726,7 +2726,7 @@ impl Workspace {
                                     .text_color(p.muted())
                                     .child(match &progress {
                                         Some(state) => state.text.clone(),
-                                        None => "更新会先停止核心，替换后自动重启，期间代理短暂中断。".into(),
+                                        None => "如果核心正在运行，更新时会暂时停止服务，替换后自动重启。".into(),
                                     }),
                             )
                             .when_some(
@@ -2855,10 +2855,22 @@ impl Workspace {
                                             let _ = weak.update(cx, |v, cx| {
                                                 match r {
                                                     Ok(reply) => {
-                                                        v.close_settings_dialog(cx);
                                                         v.settings_layout
                                                             .results
                                                             .insert("core-update", reply.text);
+                                                        if let Some(update) = reply.core_update {
+                                                            v.settings_layout.dialog = Some(
+                                                                SettingsDialog::CoreUpdateDone {
+                                                                    version: update.version,
+                                                                    restarted: update.restarted,
+                                                                },
+                                                            );
+                                                            if update.restarted {
+                                                                v.refresh_summary(cx);
+                                                            }
+                                                        } else {
+                                                            v.close_settings_dialog(cx);
+                                                        }
                                                         v.refresh_local_state(cx);
                                                     }
                                                     Err(e) => {
@@ -2884,6 +2896,58 @@ impl Workspace {
                                         cx.notify();
                                     }))
                                 }),
+                            ),
+                    )
+            }
+            SettingsDialog::CoreUpdateDone { version, restarted } => {
+                let message = if version.is_empty() {
+                    "核心已更新".to_owned()
+                } else {
+                    format!("已更新到 {version}")
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(crate::theme::text_px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("核心更新完成"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .line_height(crate::theme::text_px(20.))
+                                    .text_color(p.ink())
+                                    .child(message),
+                            )
+                            .when(*restarted, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(crate::theme::text_px(18.))
+                                        .text_color(p.muted())
+                                        .child("核心已自动重启。"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                route_btn("dlg-core-done-ok", "完成", false, p).on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.close_settings_dialog(cx);
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
                     )
             }

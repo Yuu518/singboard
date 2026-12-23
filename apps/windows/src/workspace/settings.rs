@@ -72,6 +72,10 @@ pub(super) enum SettingsDialog {
         cancelling: bool,
         error: String,
     },
+    CoreUpdateDone {
+        version: String,
+        restarted: bool,
+    },
 }
 
 #[derive(Default)]

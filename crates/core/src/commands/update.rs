@@ -124,12 +124,7 @@ pub struct CoreUpdateInfo {
     pub asset_digest: String,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CoreUpdateResult {
-    pub(crate) version: String,
-    pub(crate) restarted: bool,
-}
+pub use crate::tools::CoreUpdateResult;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

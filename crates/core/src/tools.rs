@@ -1,6 +1,6 @@
 use crate::{
     clash::{Clash, Command},
-    commands::{ip_lookup, network, srs},
+    commands::{ip_lookup, network},
     settings::{Endpoint, Settings},
 };
 use serde::{Deserialize, Serialize};
@@ -23,25 +23,19 @@ pub async fn dns_records(dir: &Path, domain: String, record: String, server: Opt
     Ok(answer)
 }
 
-#[derive(Clone, Serialize)]
-pub struct Field {
-    pub key: &'static str,
-    pub label: &'static str,
-    pub value: String,
-    pub choices: Vec<(String, String)>,
-    pub secret: bool,
+#[derive(Clone, Deserialize, Serialize)]
+pub struct CoreUpdateResult {
+    pub version: String,
+    pub restarted: bool,
 }
-#[derive(Clone, Serialize)]
-pub struct Form {
-    pub title: &'static str,
-    pub fields: Vec<Field>,
-    pub actions: Vec<(&'static str, &'static str)>,
-}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Reply {
     pub text: String,
     pub refresh: bool,
     pub ticket: Option<String>,
+    #[serde(flatten)]
+    pub core_update: Option<CoreUpdateResult>,
 }
 impl Reply {
     pub fn text(value: impl Into<String>) -> Self {
@@ -57,265 +51,6 @@ impl Reply {
         }
     }
 }
-fn field(key: &'static str, label: &'static str, value: &str) -> Field {
-    Field {
-        key,
-        label,
-        value: value.into(),
-        choices: Vec::new(),
-        secret: false,
-    }
-}
-fn choice(key: &'static str, label: &'static str, value: &str, options: &[(&str, &str)]) -> Field {
-    let mut f = field(key, label, value);
-    f.choices = options
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    if !f.choices.iter().any(|(k, _)| k == value) {
-        f.value = f.choices.first().map(|p| p.0.clone()).unwrap_or_default();
-    }
-    f
-}
-fn toggle(key: &'static str, label: &'static str, yes: bool) -> Field {
-    choice(
-        key,
-        label,
-        if yes { "on" } else { "off" },
-        &[("on", "开启"), ("off", "关闭")],
-    )
-}
-pub fn forms(p: &Settings) -> Vec<Form> {
-    let default = Endpoint {
-        name: "默认 API".into(),
-        url: "http://127.0.0.1:9090".into(),
-        ..Default::default()
-    };
-    let active = p.active().unwrap_or(&default);
-    let apis = p
-        .clash_apis
-        .iter()
-        .map(|a| (a.id.as_str(), a.name.as_str()))
-        .collect::<Vec<_>>();
-    let mut secret = field("secret", "API 密钥", &active.secret);
-    secret.secret = true;
-    let mut token = field("token", "GitHub Token（可选）", &p.github_token);
-    token.secret = true;
-    let mut forms = vec![
-        Form {
-            title: "API 后端",
-            fields: vec![
-                field("id", "", &active.id),
-                field("name", "后端名称", &active.name),
-                field("url", "Clash API 地址", &active.url),
-                secret.clone(),
-            ],
-            actions: vec![
-                ("probe", "测试连接"),
-                ("save_api", "保存并使用"),
-                ("add_api", "另存为新后端"),
-            ],
-        },
-        Form {
-            title: "切换与移除后端",
-            fields: vec![choice("id", "已保存的后端", &active.id, &apis)],
-            actions: vec![("switch_api", "使用此后端"), ("delete_api", "移除此后端")],
-        },
-        Form {
-            title: "DNS 查询",
-            fields: vec![
-                field("domain", "域名", ""),
-                choice(
-                    "record",
-                    "记录类型",
-                    "A",
-                    &[("A", "A"), ("AAAA", "AAAA"), ("CNAME", "CNAME")],
-                ),
-                choice(
-                    "resolver",
-                    "解析器",
-                    network::DEFAULT_DOH_PROVIDER,
-                    &[
-                        ("cloudflare", "Cloudflare (DoH)"),
-                        ("google", "Google (DoH)"),
-                        ("alidns", "AliDNS (DoH)"),
-                        ("dnspod", "DNSPod (DoH)"),
-                    ],
-                ),
-                toggle("geo", "通过 ip.sb 查询 IP 归属地", false),
-            ],
-            actions: vec![("dns", "查询")],
-        },
-        Form {
-            title: "网络测试",
-            fields: vec![
-                field("test_url", "默认测速地址", &p.latency_test_url),
-                field("group", "代理组名称", ""),
-                field("group_url", "此组测速地址（留空恢复默认）", ""),
-                toggle("ipv6", "IPv6 可达性测试", p.ipv6_test_enabled),
-            ],
-            actions: vec![
-                ("test_settings", "保存测速设置"),
-                ("ping", "测试网址延迟"),
-                ("site_tests", "测试常用站点"),
-                ("exit_ip", "查询出口 IP"),
-            ],
-        },
-        Form {
-            title: "核心更新",
-            fields: vec![
-                choice(
-                    "source",
-                    "更新源",
-                    &p.core_update_source,
-                    &[
-                        ("official", "SagerNet 官方"),
-                        ("ref1nd", "reF1nd"),
-                        ("custom", "自定义仓库"),
-                    ],
-                ),
-                field("repo", "自定义 owner/repo", &p.core_update_custom_repo),
-                choice(
-                    "channel",
-                    "通道",
-                    &p.core_update_channel,
-                    &[("stable", "稳定版"), ("testing", "测试版")],
-                ),
-                field("mirror", "下载镜像（可选）", &p.core_update_mirror),
-                field("core", "核心文件路径", &p.singbox_path),
-                token,
-            ],
-            actions: vec![
-                ("save_token", "保存 GitHub Token"),
-                ("core_check", "检查核心更新"),
-            ],
-        },
-        Form {
-            title: "规则集内容与匹配",
-            fields: vec![
-                field("tag", "规则提供商名称", ""),
-                field("query", "域名、IP 或关键词", ""),
-                field("page", "结果页码（每页 200 条）", "1"),
-                field("workdir", "核心工作目录", &p.working_dir),
-                field("config", "配置文件", &p.config_path),
-                field("core", "核心文件", &p.singbox_path),
-            ],
-            actions: vec![
-                ("rules_list", "搜索规则内容"),
-                ("rules_match", "检查域名或 IP"),
-                ("rules_find", "查询全部提供商"),
-                ("rules_usage", "查看规则引用"),
-            ],
-        },
-    ];
-    let mut pages = vec![
-        ("/overview", "概览"),
-        ("/proxies", "代理"),
-        ("/connections", "连接"),
-        ("/logs", "日志"),
-        ("/rules", "规则"),
-    ];
-    if cfg!(windows) {
-        pages.push(("/config", "配置"));
-    }
-    pages.push(("/settings", "设置"));
-    let mut prefs = vec![
-        choice("start", "起始页", &p.start_page, &pages),
-        toggle(
-            "autocheck",
-            "启动时检查面板更新",
-            p.panel_auto_check_update.unwrap_or(true),
-        ),
-        choice(
-            "theme",
-            "主题",
-            p.theme.as_deref().unwrap_or("auto"),
-            &[("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
-        ),
-    ];
-    if cfg!(windows) {
-        prefs.push(toggle(
-            "tray",
-            "关闭到托盘",
-            p.close_to_tray.unwrap_or(false),
-        ));
-        prefs.push(toggle(
-            "autolaunch",
-            "开机自动启动面板",
-            crate::settings::get_auto_launch(),
-        ));
-    } else {
-        prefs.push(toggle("swipe", "左右滑动切换页面", p.page_swipe));
-    }
-    forms.push(Form {
-        title: "启动与偏好",
-        fields: prefs,
-        actions: vec![("preferences", "保存偏好")],
-    });
-    #[cfg(target_os = "android")]
-    forms.push(Form {
-        title: "本地核心与开机启动",
-        fields: vec![
-            field("workdir", "sing-box 工作目录", &p.working_dir),
-            field("core", "核心路径", &p.singbox_path),
-            field("config", "配置文件路径", &p.config_path),
-        ],
-        actions: vec![
-            ("root_enable", "启用 Root 模式"),
-            ("root_disable", "关闭 Root 模式"),
-            ("root_detect", "检测工作目录"),
-            ("root_install", "登记服务"),
-            ("root_status", "查询状态"),
-            ("root_start", "启动核心"),
-            ("root_restart", "重启核心"),
-            ("root_stop", "停止核心"),
-            ("root_boot", "启用开机启动"),
-            ("root_unboot", "取消开机启动"),
-            ("root_log", "服务日志"),
-        ],
-    });
-    forms.push(Form {
-        title: "首次配置",
-        fields: vec![
-            field("id", "", &active.id),
-            field("name", "后端名称", &active.name),
-            field("url", "Clash API 地址", &active.url),
-            secret,
-            field("workdir", "本地核心工作目录（可选）", &p.working_dir),
-        ],
-        actions: vec![
-            ("probe", "测试连接"),
-            ("setup", "完成配置"),
-            ("skip_setup", "稍后配置"),
-        ],
-    });
-    #[cfg(windows)]
-    {
-        let locals = p
-            .config_profiles
-            .iter()
-            .filter(|v| v.kind == "local")
-            .map(|v| (v.id.as_str(), v.name.as_str()))
-            .collect::<Vec<_>>();
-        forms.push(Form {
-            title: "本地配置档案",
-            fields: vec![
-                choice("profile", "现有配置", &p.active_config_profile_id, &locals),
-                field("name", "名称", ""),
-                field("path", "本地 JSONC 文件路径", ""),
-                field("core", "校验用核心", &p.singbox_path),
-                field("workdir", "工作目录", &p.working_dir),
-            ],
-            actions: vec![
-                ("local_add", "添加配置"),
-                ("local_rename", "修改名称"),
-                ("local_use", "校验并使用"),
-                ("local_remove", "移除档案"),
-            ],
-        });
-    }
-    forms
-}
 
 pub fn value<'a>(values: &'a Values, key: &str) -> &'a str {
     values.get(key).map(String::as_str).unwrap_or("")
@@ -326,19 +61,6 @@ fn http_url(input: &str) -> Result<(), String> {
         return Err("地址需使用 HTTP 或 HTTPS".into());
     }
     Ok(())
-}
-pub fn confirm(action: &str) -> bool {
-    matches!(
-        action,
-        "delete_api"
-            | "local_remove"
-            | "local_use"
-            | "root_install"
-            | "root_stop"
-            | "root_restart"
-            | "root_boot"
-            | "root_unboot"
-    )
 }
 fn endpoint_url(values: &Values) -> Result<String, String> {
     if !values.contains_key("host") {
@@ -729,200 +451,7 @@ pub async fn run(
             })?;
             Ok(Reply::saved("测速设置已保存"))
         }
-        "site_tests" => {
-            let results = futures_util::future::join_all(OVERVIEW_SITES.into_iter().map(
-                |(_, label, url)| async move {
-                    let result = network::http_ping(url.into(), 3)
-                        .await
-                        .map(|n| format!("{n:.0} ms"))
-                        .unwrap_or_else(|e| e);
-                    format!("{label}  {result}")
-                },
-            ))
-            .await;
-            Ok(Reply::text(results.join("\n")))
-        }
         "geo" => Ok(Reply::text(geo(get("ip")).await?)),
-        "ping" => {
-            let url = get("test_url");
-            http_url(url)?;
-            Ok(Reply::text(format!(
-                "{:.0} ms",
-                network::http_ping(url.into(), 3).await?
-            )))
-        }
-        "exit_ip" => {
-            let (direct, proxy, proxy_v4, proxy_v6) = tokio::join!(
-                ip_lookup::fetch_direct_ip(),
-                ip_lookup::fetch_exit_geo_with_fallback(),
-                ip_lookup::fetch_exit_ip_v4(),
-                ip_lookup::fetch_exit_ip_v6(),
-            );
-            let direct_text = direct.map(|d| d.exit_line()).unwrap_or_else(|e| e);
-            let proxy_text = proxy.map(|g| g.exit_line()).unwrap_or_else(|e| e);
-            let v4_text = proxy_v4
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|e| format!("不可用（{e}）"));
-            let v6_text = proxy_v6
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|e| format!("不可用（{e}）"));
-            Ok(Reply::text(format!(
-                "直连出口（IPIP） · {}\n代理出口（ip.sb） · {}\n代理 IPv4（ip.sb） · {}\n代理 IPv6（ip.sb） · {}",
-                direct_text,
-                proxy_text,
-                v4_text,
-                v6_text,
-            )))
-        }
-        "dns" => {
-            let resolver = get("resolver").trim();
-            let server = if resolver.is_empty() {
-                None
-            } else {
-                Some(resolver.to_owned())
-            };
-            let answer = json!(
-                network::lookup_dns(get("domain").into(), get("record").into(), server).await?
-            );
-            let mut lines = vec![];
-            for rec in answer["records"].as_array().into_iter().flatten() {
-                let mut line = format!(
-                    "{}  {}  {}  TTL {}",
-                    rec["name"].as_str().unwrap_or(""),
-                    rec["record_type"].as_str().unwrap_or(""),
-                    rec["value"].as_str().unwrap_or(""),
-                    rec["ttl"]
-                );
-                if flag("geo")
-                    && let Some(ip) = rec["ip"].as_str()
-                    && public_ip(ip)
-                {
-                    line.push_str(&format!("  {}", geo(ip).await.unwrap_or_else(|e| e)));
-                }
-                lines.push(line);
-            }
-            Ok(Reply::text(if lines.is_empty() {
-                "没有匹配记录".into()
-            } else {
-                lines.join("\n")
-            }))
-        }
-        "rules_find" | "rules_usage" => {
-            let prefs = Settings::load(dir)?;
-            let endpoint = prefs.active();
-            let api = Clash::new(
-                endpoint.map_or("http://127.0.0.1:9090", |e| e.url.as_str()),
-                endpoint.map_or("", |e| e.secret.as_str()),
-            )?;
-            if action == "rules_usage" {
-                let tag = get("tag").trim();
-                if tag.is_empty() {
-                    return Err("请选择提供商".into());
-                }
-                let data = api.execute(Command::Rules).await?;
-                let rows = data["rules"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        r["payload"]
-                            .as_str()
-                            .is_some_and(|p| p.split([',', ' ']).any(|v| v.trim() == tag))
-                    })
-                    .map(|(i, r)| format!("{}  {}  →  {}", i + 1, r["payload"], r["route"]))
-                    .collect::<Vec<_>>();
-                return Ok(Reply::text(if rows.is_empty() {
-                    "没有规则引用此提供商".into()
-                } else {
-                    rows.join("\n")
-                }));
-            }
-            let query = get("query").trim().to_owned();
-            if query.is_empty() {
-                return Err("请输入域名或 IP".into());
-            }
-            let providers = api.execute(Command::RuleProviders).await?;
-            let tags = providers["providers"]
-                .as_object()
-                .ok_or("核心返回的提供商无效")?
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            let work = get("workdir").to_owned();
-            let path = get("config").to_owned();
-            let core = get("core").to_owned();
-            let text = tokio::task::spawn_blocking(move || {
-                let mut found = Vec::new();
-                let mut errors = Vec::new();
-                for tag in tags {
-                    match srs::srs_match_provider(
-                        work.clone(),
-                        path.clone(),
-                        core.clone(),
-                        tag.clone(),
-                        query.clone(),
-                    ) {
-                        Ok(true) => found.push(tag),
-                        Ok(false) => {}
-                        Err(e) => errors.push(format!("{tag} · {e}")),
-                    }
-                }
-                let mut text = format!("匹配 {} 个提供商\n{}", found.len(), found.join("\n"));
-                if !errors.is_empty() {
-                    text.push_str(&format!("\n读取失败\n{}", errors.join("\n")));
-                }
-                text
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-            Ok(Reply::text(text))
-        }
-        "rules_list" | "rules_match" => {
-            if get("tag").trim().is_empty() {
-                return Err("请填写规则提供商名称".into());
-            }
-            let args = (
-                get("workdir").to_owned(),
-                get("config").to_owned(),
-                get("core").to_owned(),
-                get("tag").to_owned(),
-            );
-            let q = get("query").trim().to_lowercase();
-            let page = get("page").parse::<usize>().unwrap_or(1).max(1);
-            let matches = action == "rules_match";
-            let text = tokio::task::spawn_blocking(move || {
-                let (dir, config, core, tag) = args;
-                if matches {
-                    if q.is_empty() {
-                        return Err("请填写域名或 IP".into());
-                    }
-                    return srs::srs_match_provider(dir, config, core, tag, q)
-                        .map(|b| if b { "匹配" } else { "未匹配" }.to_owned());
-                }
-                let entries = srs::srs_list_provider(dir, config, core, tag)?;
-                let mut rows = entries.iter().filter(|r| {
-                    r.value.to_lowercase().contains(&q) || r.rule_type.to_lowercase().contains(&q)
-                });
-                let count = rows.clone().count();
-                let mut shown = Vec::new();
-                for r in rows
-                    .by_ref()
-                    .skip(page.saturating_sub(1).saturating_mul(200))
-                    .take(200)
-                {
-                    shown.push(format!("{}  {}", r.rule_type, r.value));
-                }
-                Ok(format!(
-                    "共 {count} 条，第 {page} 页，显示 {} 条\n{}",
-                    shown.len(),
-                    shown.join("\n")
-                ))
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            Ok(Reply::text(text))
-        }
         _ => Err("未知面板操作".into()),
     }
 }
@@ -1140,16 +669,19 @@ mod tests {
         })
     }
     #[test]
-    fn dns_tool_rejects_system_and_custom_resolvers() {
+    fn dns_records_reject_system_and_custom_resolvers() {
         crate::runtime().block_on(async {
             let dir = tempfile::tempdir().unwrap();
             for resolver in ["system", "custom", "8.8.8.8"] {
-                let input = values(&[
-                    ("domain", "sample.test"),
-                    ("record", "A"),
-                    ("resolver", resolver),
-                ]);
-                assert!(run(dir.path(), "dns", &input).await.is_err());
+                let result = dns_records(
+                    dir.path(),
+                    "sample.test".into(),
+                    "A".into(),
+                    Some(resolver.into()),
+                    false,
+                )
+                .await;
+                assert!(result.is_err());
             }
         })
     }

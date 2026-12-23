@@ -1892,6 +1892,16 @@ impl Workspace {
                         return;
                     }
                 }
+                if key.key == "enter"
+                    && this.page == Page::Settings
+                    && matches!(
+                        this.settings_layout.dialog,
+                        Some(settings::SettingsDialog::CoreUpdateDone { .. })
+                    )
+                {
+                    this.close_settings_dialog(cx);
+                    return;
+                }
                 if this.page == Page::Connections
                     && key.key == "delete"
                     && !this.history

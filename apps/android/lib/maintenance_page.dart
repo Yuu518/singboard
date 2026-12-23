@@ -309,27 +309,97 @@ class _PanelUpdateDialogState extends State<_PanelUpdateDialog> {
   }
 }
 
-Future<String?> showCoreUpdate(
+class CoreUpdateOutcome {
+  CoreUpdateOutcome.fromReply(Map reply)
+    : text = reply['text'] as String? ?? '',
+      version = reply['version'] as String?,
+      restarted = reply['restarted'] as bool?;
+
+  final String text;
+  final String? version;
+  final bool? restarted;
+
+  bool get installed => version != null && restarted != null;
+}
+
+class _CoreUpdateDoneBody extends StatelessWidget {
+  const _CoreUpdateDoneBody({
+    required this.version,
+    required this.restarted,
+    required this.onClose,
+  });
+  final String version;
+  final bool restarted;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    final message = version.isEmpty ? '核心已更新' : '已更新到 $version';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '核心更新完成',
+          style: TextStyle(
+            color: c.ink,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          message,
+          style: TextStyle(fontSize: 14, color: c.ink),
+        ),
+        if (restarted) ...[
+          const SizedBox(height: 6),
+          Text(
+            '核心已自动重启。',
+            style: TextStyle(fontSize: 12, color: c.muted),
+          ),
+        ],
+        const SizedBox(height: 14),
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            children: [
+              FilledButton(
+                autofocus: true,
+                onPressed: onClose,
+                child: const Text('完成'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+Future<void> showCoreUpdate(
   BuildContext context, {
   required String dir,
   required String summary,
-  required String target,
   required String ticket,
   required Map<String, String> values,
+  required ValueChanged<CoreUpdateOutcome> onResult,
 }) async {
-  if (_coreUpdateVisible) return null;
+  if (_coreUpdateVisible) return;
   _coreUpdateVisible = true;
   try {
-    return await showGlassDialog<String>(
+    await showGlassDialog<void>(
       context: context,
       barrierDismissible: false,
       requestFocus: true,
       builder: (_) => _CoreUpdateDialog(
         dir: dir,
         summary: summary,
-        target: target,
         ticket: ticket,
         values: values,
+        onResult: onResult,
       ),
     );
   } finally {
@@ -341,15 +411,15 @@ class _CoreUpdateDialog extends StatefulWidget {
   const _CoreUpdateDialog({
     required this.dir,
     required this.summary,
-    required this.target,
     required this.ticket,
     required this.values,
+    required this.onResult,
   });
   final String dir;
   final String summary;
-  final String target;
   final String ticket;
   final Map<String, String> values;
+  final ValueChanged<CoreUpdateOutcome> onResult;
 
   @override
   State<_CoreUpdateDialog> createState() => _CoreUpdateDialogState();
@@ -365,6 +435,7 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   int total = 0;
   String progress = '正在准备核心更新…';
   String error = '';
+  CoreUpdateOutcome? completed;
   Timer? timer;
 
   @override
@@ -438,7 +509,16 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
       }) as Map;
       timer?.cancel();
       if (!mounted) return;
-      Navigator.pop(context, reply['text'] as String? ?? '核心已更新');
+      final outcome = CoreUpdateOutcome.fromReply(reply);
+      if (outcome.installed) {
+        setState(() {
+          busy = false;
+          completed = outcome;
+        });
+      } else {
+        Navigator.pop(context);
+      }
+      widget.onResult(outcome);
     } catch (e) {
       timer?.cancel();
       if (mounted) {
@@ -458,6 +538,8 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
+    final done = completed;
+    final target = widget.values['core']?.trim() ?? '';
     return PopScope(
       canPop: !busy,
       child: Dialog(
@@ -468,7 +550,13 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
           child: GlassCard(
             popover: true,
             padding: const EdgeInsets.all(20),
-            child: Column(
+            child: done != null
+                ? _CoreUpdateDoneBody(
+                    version: done.version!,
+                    restarted: done.restarted!,
+                    onClose: () => Navigator.pop(context),
+                  )
+                : Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -499,10 +587,10 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                           fontFamily: 'monospace',
                         ),
                       ),
-                      if (widget.target.isNotEmpty) ...[
+                      if (target.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         Text(
-                          '目标：${widget.target}',
+                          '目标：$target',
                           style: TextStyle(
                             fontSize: 12,
                             color: c.muted,
@@ -517,7 +605,7 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                 Text(
                   busy
                       ? progress
-                      : '更新会先停止核心，替换后自动重启，期间代理短暂中断。',
+                      : '如果核心正在运行，更新时会暂时停止服务，替换后自动重启。',
                   style: TextStyle(fontSize: 14, color: c.muted),
                 ),
                 if (busy) ...[

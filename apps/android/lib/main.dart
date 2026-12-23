@@ -15,7 +15,6 @@ import 'settings_page.dart';
 import 'setup_wizard.dart';
 import 'tailscale_page.dart';
 import 'tailscale_service.dart';
-import 'tools_page.dart';
 
 final _theme = ValueNotifier(ThemeMode.system);
 final _fontScale = ValueNotifier<double>(1.0);
@@ -1504,17 +1503,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     _logSearchFocus.dispose();
     disconnect();
     super.dispose();
-  }
-
-  Future<void> openTools([int initial = 0]) async {
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) =>
-            ToolsPage(initial: initial, onSaved: () => loadPreferences()),
-      ),
-    );
-    if (mounted) await loadPreferences();
   }
 
   Future<void> probe() async {
@@ -4022,7 +4010,13 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                 onSetMode: setMode,
                 onProbeRoot: probe,
                 onRootAction: rootOperation,
-                onOpenTools: openTools,
+                onCoreUpdate: (outcome) {
+                  if (outcome.restarted == true) {
+                    unawaited(_sampleRoot(force: true));
+                    unawaited(readSummary());
+                  }
+                  unawaited(loadPreferences());
+                },
                 onThemeChanged: (m) => _theme.value = m,
                 onFontScaleChanged: (s) => _fontScale.value = s,
                 onTintChanged: (t) => _glassTint.value = t,

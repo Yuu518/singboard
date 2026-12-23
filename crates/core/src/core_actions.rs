@@ -97,10 +97,6 @@ pub fn progress_state() -> CoreProgressState {
     }
 }
 
-#[allow(dead_code)]
-pub fn progress() -> String {
-    progress_state().text
-}
 async fn detect_installed_version(dir: &Path, target: &Path, fallback: &str) -> Option<String> {
     #[cfg(windows)]
     let probed = {
@@ -133,6 +129,21 @@ async fn detect_installed_version(dir: &Path, target: &Path, fallback: &str) -> 
             let fallback = fallback.trim();
             (!fallback.is_empty()).then(|| fallback.to_owned())
         })
+}
+
+fn display_updated_version(probed: &str, fallback: &str) -> String {
+    let clean = update::normalize_core_version(probed);
+    if !clean.is_empty() && !clean.eq_ignore_ascii_case("unknown") {
+        if clean.as_bytes()[0].is_ascii_digit() {
+            return format!("v{clean}");
+        }
+        return clean.to_owned();
+    }
+    let fallback = fallback.trim();
+    if !fallback.is_empty() {
+        return fallback.to_owned();
+    }
+    probed.trim().to_owned()
 }
 
 pub async fn run(
@@ -253,23 +264,29 @@ async fn handle_release(
             ),
             ticket: Some(selection),
             refresh: false,
+            ..Default::default()
         });
     }
     if let Ok(mut value) = PROGRESS.lock() {
         *value = None;
     }
-    let result =
+    let mut result =
         update::platform::perform_core_update(context, &info, &mirror, get("core").trim().into())
             .await?;
-    Ok(Reply::text(format!(
-        "已更新：{}{}",
-        result.version,
-        if result.restarted {
-            "，核心已重启"
-        } else {
-            ""
-        }
-    )))
+    result.version = display_updated_version(&result.version, &info.version);
+    Ok(Reply {
+        text: format!(
+            "已更新到 {}{}",
+            result.version,
+            if result.restarted {
+                "，核心已重启"
+            } else {
+                ""
+            }
+        ),
+        core_update: Some(result),
+        ..Default::default()
+    })
 }
 
 #[cfg(all(test, windows))]
@@ -317,11 +334,54 @@ mod tests {
         let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None, None)
             .await
             .unwrap();
-        assert!(reply.ticket.is_none());
+        assert!(reply.ticket.is_none() && reply.core_update.is_none());
         values.insert("installed".into(), "1.14.3".into());
-        let reply = handle_release(dir.path(), "example/core", &values, info, None, None)
+        let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None, None)
             .await
             .unwrap();
         assert!(reply.ticket.is_some() && !reply.text.contains("重新安装"));
+        values.insert("installed".into(), "1.14.5".into());
+        let skipped = handle_release(
+            dir.path(),
+            "example/core",
+            &values,
+            info,
+            reply.ticket.as_deref(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(skipped.text.contains("本地核心版本高于上游版本"));
+        assert!(skipped.core_update.is_none());
+        let json = serde_json::to_value(skipped).unwrap();
+        assert!(json.get("version").is_none() && json.get("restarted").is_none());
+    }
+
+    #[test]
+    fn installed_core_reply_includes_version_and_restart_status() {
+        let reply = Reply {
+            core_update: Some(update::CoreUpdateResult {
+                version: "v1.14.4".into(),
+                restarted: false,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["version"], "v1.14.4");
+        assert_eq!(json["restarted"], false);
+    }
+
+    #[test]
+    fn display_updated_version_normalizes_probed_output() {
+        assert_eq!(
+            display_updated_version("sing-box version 1.11.4", "v1.11.4"),
+            "v1.11.4"
+        );
+        assert_eq!(
+            display_updated_version("sing-box version 1.12.0-beta.1-reF1nd", "v1.12.0-beta.1"),
+            "v1.12.0-beta.1-reF1nd"
+        );
+        assert_eq!(display_updated_version("unknown", "v1.11.4"), "v1.11.4");
+        assert_eq!(display_updated_version("", "v1.11.4"), "v1.11.4");
     }
 }
