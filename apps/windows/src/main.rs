@@ -109,9 +109,8 @@ impl Render for Overview {
         } else if let Some(stale) = self.prev_background.take() {
             cx.drop_image(stale, Some(window));
         }
-        let tint = self.workspace.read(cx).glass_tint;
         theme::Appearance::sync_adaptive_ink(
-            self.wallpaper.adaptive_ink(tint),
+            self.wallpaper.adaptive_ink(),
             self.wallpaper.modal_ink(),
             cx,
         );

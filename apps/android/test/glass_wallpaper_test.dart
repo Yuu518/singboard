@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -266,6 +267,91 @@ void main() {
       child: SizedBox.shrink(),
     );
     expect(brightScope.cardAlpha(false), lessThan(0.16));
+  });
+
+  testWidgets('深色、浅色和分区壁纸往返调节玻璃浓度时保持文字和玻璃明暗方向', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('singboard-glass-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    for (final darkWidth in [0, 16, 32]) {
+      final file = File('${dir.path}/$darkWidth.png');
+      await tester.runAsync(() async {
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder);
+        canvas.drawColor(const Color(0xFFF0E8F5), BlendMode.src);
+        canvas.drawRect(
+          Rect.fromLTWH(0, 0, darkWidth.toDouble(), 32),
+          Paint()..color = const Color(0xFF181228),
+        );
+        final picture = recorder.endRecording();
+        final image = await picture.toImage(32, 32);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        picture.dispose();
+        await file.writeAsBytes(data!.buffer.asUint8List());
+      });
+
+      for (final dark in [false, true]) {
+        final tint = ValueNotifier(0.25);
+        addTearDown(tint.dispose);
+        late GlassScope scope;
+        late SingboardColors colors;
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey((darkWidth, dark)),
+            theme: ThemeData(
+              brightness: dark ? Brightness.dark : Brightness.light,
+            ),
+            home: ValueListenableBuilder<double>(
+              valueListenable: tint,
+              builder: (_, value, child) => GlassEnvironment(
+                tint: value,
+                wallpaperPath: file.path,
+                wallpaperRevision: 1,
+                child: child!,
+              ),
+              child: Builder(
+                builder: (context) {
+                  scope = GlassScope.of(context);
+                  colors = SingboardColors.of(context);
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        );
+        for (var i = 0; i < 100 && scope.adaptiveInkLight == null; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump();
+        }
+        expect(scope.adaptiveInkLight, dark || darkWidth > 0);
+        final ink = colors.ink;
+        final glass = colors.glassRgb;
+        final floating = colors.floatingGlassRgb;
+        var previousCard = 0.0;
+        var previousFloat = 0.0;
+        for (var step = 0; step <= 200; step++) {
+          tint.value = (step <= 100 ? step : 200 - step) / 100;
+          await tester.pump();
+          expect(scope.tint, tint.value);
+          expect(colors.ink, ink);
+          expect(colors.glassRgb, glass);
+          expect(colors.floatingGlassRgb, floating);
+          final card = scope.cardAlpha(dark);
+          final bar = scope.floatingAlpha(dark);
+          if (step <= 100) {
+            expect(card, greaterThanOrEqualTo(previousCard));
+            expect(bar, greaterThanOrEqualTo(previousFloat));
+          } else {
+            expect(card, lessThanOrEqualTo(previousCard));
+            expect(bar, lessThanOrEqualTo(previousFloat));
+          }
+          previousCard = card;
+          previousFloat = bar;
+        }
+      }
+    }
   });
 
   testWidgets('GlassHeaderPill 阴影镂空内部不使胶囊变黑，且 GlassTopScrollEdge 使用窄条渐隐避免全屏离屏层', (

@@ -162,7 +162,6 @@ pub struct Wallpaper {
     source: Option<RgbaImage>,
     dark: Option<bool>,
     clear: RgbaImage,
-    sample: Option<RgbaImage>,
     material_source: Option<Arc<RgbaImage>>,
     thumb: Option<Arc<RenderImage>>,
     tone_light: bool,
@@ -171,7 +170,6 @@ pub struct Wallpaper {
     busy: bool,
     adaptive_ink: Option<crate::theme::AdaptiveInk>,
     modal_ink: Option<crate::theme::AdaptiveInk>,
-    adaptive_ink_tint: Option<u8>,
     nav_backdrop: [f32; 3],
     material_key: Option<(u16, u16)>,
 }
@@ -233,7 +231,7 @@ fn compute_modal_ink(sample: &RgbaImage, dark: bool) -> crate::theme::AdaptiveIn
     crate::theme::AdaptiveInk { light: dark, rgb }
 }
 
-fn compute_adaptive_ink(sample: &RgbaImage, dark: bool, tint: f32) -> crate::theme::AdaptiveInk {
+fn compute_adaptive_ink(sample: &RgbaImage, dark: bool) -> crate::theme::AdaptiveInk {
     let w = sample.width();
     let h = sample.height();
     let total = (w * h) as usize;
@@ -243,7 +241,7 @@ fn compute_adaptive_ink(sample: &RgbaImage, dark: bool, tint: f32) -> crate::the
             rgb: if dark { 0xf3f5fa } else { 0x1c1c1e },
         };
     }
-    let ta = card_glass_alpha(dark, tint);
+    let ta = card_glass_alpha(dark, 0.25);
     let (tr, tg, tb) = if dark {
         (0.055f32, 0.067, 0.102)
     } else {
@@ -420,12 +418,15 @@ impl Wallpaper {
                     .map_err(|e| format!("壁纸读取失败：{e}"))
             })
             .transpose()?;
+        Ok(Self::from_source(source))
+    }
+
+    fn from_source(source: Option<RgbaImage>) -> Self {
         let mut wallpaper = Self {
             custom: source.is_some(),
             source,
             dark: None,
             clear: RgbaImage::default(),
-            sample: None,
             material_source: None,
             thumb: None,
             tone_light: true,
@@ -434,26 +435,18 @@ impl Wallpaper {
             busy: false,
             adaptive_ink: None,
             modal_ink: None,
-            adaptive_ink_tint: None,
             nav_backdrop: [0.91, 0.94, 0.99],
             material_key: None,
         };
         wallpaper.set_dark(false);
-        Ok(wallpaper)
+        wallpaper
     }
 
     pub fn modal_ink(&self) -> Option<crate::theme::AdaptiveInk> {
         self.modal_ink
     }
 
-    pub fn adaptive_ink(&mut self, tint: f32) -> Option<crate::theme::AdaptiveInk> {
-        let bucket = (tint.clamp(0., 1.) * 50.).round() as u8;
-        if self.adaptive_ink_tint != Some(bucket)
-            && let (Some(sample), Some(dark)) = (self.sample.as_ref(), self.dark)
-        {
-            self.adaptive_ink = Some(compute_adaptive_ink(sample, dark, tint));
-            self.adaptive_ink_tint = Some(bucket);
-        }
+    pub fn adaptive_ink(&self) -> Option<crate::theme::AdaptiveInk> {
         self.adaptive_ink
     }
 
@@ -505,10 +498,8 @@ impl Wallpaper {
             self.contrast = false;
             self.busy = false;
         }
-        self.adaptive_ink = Some(compute_adaptive_ink(&sample, dark, 0.25));
+        self.adaptive_ink = Some(compute_adaptive_ink(&sample, dark));
         self.modal_ink = Some(compute_modal_ink(&sample, dark));
-        self.adaptive_ink_tint = None;
-        self.sample = Some(sample);
         let factor = (1280. / self.clear.width().max(self.clear.height()) as f32).min(1.);
         let scaled = image::imageops::resize(
             &self.clear,
@@ -2151,7 +2142,7 @@ mod tests {
         assert!(super::card_blur_sigma(1.0) > 18.0);
 
         let bright = image::RgbaImage::from_pixel(16, 16, image::Rgba([235, 240, 250, 255]));
-        assert!(!super::compute_adaptive_ink(&bright, false, 0.25).light);
+        assert!(!super::compute_adaptive_ink(&bright, false).light);
         let dark_split = image::RgbaImage::from_fn(16, 16, |x, _| {
             if x < 6 {
                 image::Rgba([24, 18, 40, 255])
@@ -2159,12 +2150,11 @@ mod tests {
                 image::Rgba([240, 232, 245, 255])
             }
         });
-        assert!(super::compute_adaptive_ink(&dark_split, false, 0.25).light);
-        assert!(!super::compute_adaptive_ink(&dark_split, false, 1.0).light);
+        assert!(super::compute_adaptive_ink(&dark_split, false).light);
         assert!(!super::compute_modal_ink(&dark_split, false).light);
-        assert!(super::compute_adaptive_ink(&bright, true, 0.25).light);
+        assert!(super::compute_adaptive_ink(&bright, true).light);
 
-        let smoked_ink = super::compute_adaptive_ink(&dark_split, false, 0.25);
+        let smoked_ink = super::compute_adaptive_ink(&dark_split, false);
         let smoked_palette =
             crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(smoked_ink)));
         let smoked_card = smoked_palette.card_tinted(true, 0.25);
@@ -2172,18 +2162,52 @@ mod tests {
         assert!(smoked_card.a > 0.20 && smoked_card.a < 0.28);
         let smoked_pill = smoked_palette.backdrop_pill_glass(0.25, 0.);
         assert!(smoked_pill.r < 0.15 && smoked_pill.a > 0.25 && smoked_pill.a < 0.35);
-
-        let tinted_ink = super::compute_adaptive_ink(&dark_split, false, 1.0);
-        let tinted_palette =
-            crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(tinted_ink)));
-        let tinted_card = tinted_palette.card_tinted(true, 1.0);
-        assert!(tinted_card.r > 0.95 && tinted_card.g > 0.95 && tinted_card.b > 0.95);
-
         let modal_ink = super::compute_modal_ink(&dark_split, false);
         let modal_palette =
             crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(modal_ink)));
         let modal_pop = modal_palette.popover(0.25);
         assert!(modal_pop.r > 0.95 && modal_pop.g > 0.95 && modal_pop.b > 0.95);
+    }
+
+    #[test]
+    fn tint_sweep_preserves_wallpaper_ink_and_glass_polarity() {
+        for dark_width in [0, 16, 32] {
+            let source = image::RgbaImage::from_fn(32, 32, |x, _| {
+                if x < dark_width {
+                    image::Rgba([24, 18, 40, 255])
+                } else {
+                    image::Rgba([240, 232, 245, 255])
+                }
+            });
+            let mut wallpaper = super::Wallpaper::from_source(Some(source));
+            for dark in [false, true, false] {
+                wallpaper.set_dark(dark);
+                let ink = wallpaper.adaptive_ink().unwrap();
+                assert_eq!(ink.light, dark || dark_width > 0);
+                let mut prev = (0., 0.);
+                for step in 0..=200 {
+                    let t = step.min(200 - step) as f32 / 100.;
+                    let current = wallpaper.adaptive_ink();
+                    assert!(current == Some(ink));
+                    let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(
+                        dark, true, current,
+                    ));
+                    let card = palette.card_tinted(true, t);
+                    let float = palette.floating(t);
+                    assert_eq!(card.r < 0.15, ink.light);
+                    assert_eq!(float.r < 0.15, ink.light);
+                    if dark {
+                        assert_eq!(palette.backdrop_pill_glass(t, 0.), float);
+                    }
+                    if step <= 100 {
+                        assert!(card.a >= prev.0 && float.a >= prev.1);
+                    } else {
+                        assert!(card.a <= prev.0 && float.a <= prev.1);
+                    }
+                    prev = (card.a, float.a);
+                }
+            }
+        }
     }
 
     #[test]

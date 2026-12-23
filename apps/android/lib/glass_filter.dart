@@ -116,10 +116,8 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
   bool? _lightToneLight, _darkToneLight;
   bool? _lightHeaderToneLight, _darkHeaderToneLight;
   Color? _lightNavRgb, _darkNavRgb;
-  List<int>? _sampleBytes;
   List<int>? _defaultLightSample;
   List<int>? _defaultDarkSample;
-  int _sampleW = 0, _sampleH = 0;
   int _revision = 0;
   ui.Image? _sourceImage;
   ui.Image? _lightTonedImage;
@@ -190,7 +188,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
         old.wallpaperRevision != widget.wallpaperRevision) {
       _sample();
     } else if (old.tint != widget.tint) {
-      _refreshAdaptiveInk();
       _maybeRebuildBlur();
     }
   }
@@ -431,8 +428,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     _lightToneLight = _darkToneLight = null;
     _lightHeaderToneLight = _darkHeaderToneLight = null;
     _lightNavRgb = _darkNavRgb = null;
-    _sampleBytes = null;
-    _sampleW = _sampleH = 0;
     if (path == null || path.isEmpty) {
       final oldSource = _sourceImage;
       final oldLightToned = _lightTonedImage;
@@ -592,20 +587,8 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       final sampleH = image.height;
       final light = analyze(false);
       final dark = analyze(true);
-      final lightInk = _computeAdaptiveInk(
-        sampleBytes,
-        sampleW,
-        sampleH,
-        false,
-        widget.tint,
-      );
-      final darkInk = _computeAdaptiveInk(
-        sampleBytes,
-        sampleW,
-        sampleH,
-        true,
-        widget.tint,
-      );
+      final lightInk = _computeAdaptiveInk(sampleBytes, sampleW, sampleH, false);
+      final darkInk = _computeAdaptiveInk(sampleBytes, sampleW, sampleH, true);
       final lightNav = sampleBottom(false);
       final darkNav = sampleBottom(true);
       final oldSource = _sourceImage;
@@ -614,9 +597,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       _sourceImage = decodedSource;
       _lightTonedImage = null;
       _darkTonedImage = null;
-      _sampleBytes = sampleBytes;
-      _sampleW = sampleW;
-      _sampleH = sampleH;
       _builtDark = null;
       _builtTint = null;
       _builtScreen = null;
@@ -894,7 +874,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       32,
       32,
       false,
-      widget.tint,
       rawSample: true,
     );
     final darkInk = _computeAdaptiveInk(
@@ -902,7 +881,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       32,
       32,
       true,
-      widget.tint,
       rawSample: true,
     );
     setState(() {
@@ -915,74 +893,17 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     });
   }
 
-  void _refreshAdaptiveInk() {
-    final bytes = _sampleBytes;
-    final ({bool light, Color color, Color modalColor}) lightInk;
-    final ({bool light, Color color, Color modalColor}) darkInk;
-    if (bytes != null && _sampleW > 0 && _sampleH > 0) {
-      lightInk = _computeAdaptiveInk(
-        bytes,
-        _sampleW,
-        _sampleH,
-        false,
-        widget.tint,
-      );
-      darkInk = _computeAdaptiveInk(
-        bytes,
-        _sampleW,
-        _sampleH,
-        true,
-        widget.tint,
-      );
-    } else if (_defaultLightSample != null && _defaultDarkSample != null) {
-      lightInk = _computeAdaptiveInk(
-        _defaultLightSample!,
-        32,
-        32,
-        false,
-        widget.tint,
-        rawSample: true,
-      );
-      darkInk = _computeAdaptiveInk(
-        _defaultDarkSample!,
-        32,
-        32,
-        true,
-        widget.tint,
-        rawSample: true,
-      );
-    } else {
-      return;
-    }
-    if (_lightInkLight != lightInk.light ||
-        _darkInkLight != darkInk.light ||
-        _lightInkColor != lightInk.color ||
-        _darkInkColor != darkInk.color ||
-        _lightModalInkColor != lightInk.modalColor ||
-        _darkModalInkColor != darkInk.modalColor) {
-      setState(() {
-        _lightInkLight = lightInk.light;
-        _darkInkLight = darkInk.light;
-        _lightInkColor = lightInk.color;
-        _darkInkColor = darkInk.color;
-        _lightModalInkColor = lightInk.modalColor;
-        _darkModalInkColor = darkInk.modalColor;
-      });
-    }
-  }
-
   ({bool light, Color color, Color modalColor}) _computeAdaptiveInk(
     List<int> bytes,
     int w,
     int h,
-    bool darkMode,
-    double tint, {
+    bool darkMode, {
     bool rawSample = false,
   }) {
     double lin(double v) => v <= .04045
         ? v / 12.92
         : math.pow((v + .055) / 1.055, 2.4).toDouble();
-    final t = tint.clamp(0.0, 1.0);
+    const t = 0.25;
     final ta = darkMode
         ? (0.14 + 0.22 * t + 0.46 * t * t)
         : (0.05 + 0.16 * t + 0.59 * t * t);
