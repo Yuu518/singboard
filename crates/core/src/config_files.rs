@@ -70,13 +70,30 @@ pub fn replace_checked(
     content: &[u8],
     expected: Option<&[u8]>,
 ) -> Result<bool, String> {
+    replace_checked_inner(path, content, expected, Some(&config_backup_path(path)))
+}
+
+pub fn replace_without_backup(
+    path: &Path,
+    content: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<bool, String> {
+    replace_checked_inner(path, content, expected, None)
+}
+
+fn replace_checked_inner(
+    path: &Path,
+    content: &[u8],
+    expected: Option<&[u8]>,
+    backup: Option<&Path>,
+) -> Result<bool, String> {
     let _lock = lock_config(path)?;
     match std::fs::read(path) {
         Ok(previous) if expected.is_some_and(|bytes| bytes != previous) => {
             return Err("磁盘上的配置已更改。请复制要保留的编辑，再重新打开文件。".into());
         }
         Ok(previous) if previous == content => return Ok(false),
-        Ok(_) => replace_existing(path, content)?,
+        Ok(_) => replace_existing(path, content, backup)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => {
             write_atomic(path, content)?
         }
@@ -85,12 +102,11 @@ pub fn replace_checked(
     Ok(true)
 }
 
-fn replace_existing(path: &Path, content: &[u8]) -> Result<(), String> {
+fn replace_existing(path: &Path, content: &[u8], backup_path: Option<&Path>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
     const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
     let staged = stage(path, content)?.into_temp_path();
-    let backup_path = config_backup_path(path);
     let wide = |p: &Path| {
         p.as_os_str()
             .encode_wide()
@@ -99,12 +115,12 @@ fn replace_existing(path: &Path, content: &[u8]) -> Result<(), String> {
     };
     let target = wide(path);
     let replacement = wide(&staged);
-    let backup = wide(&backup_path);
+    let backup = backup_path.map(wide);
     let success = unsafe {
         ReplaceFileW(
             target.as_ptr(),
             replacement.as_ptr(),
-            backup.as_ptr(),
+            backup.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
             0,
             std::ptr::null(),
             std::ptr::null(),
@@ -112,11 +128,13 @@ fn replace_existing(path: &Path, content: &[u8]) -> Result<(), String> {
     };
     if success == 0 {
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT) {
+        if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT)
+            && let Some(backup_path) = backup_path
+        {
             match staged.persist(path) {
                 Ok(()) => return Ok(()),
                 Err(persist_err) => {
-                    let restored = !path.exists() && std::fs::rename(&backup_path, path).is_ok();
+                    let restored = !path.exists() && std::fs::rename(backup_path, path).is_ok();
                     if !restored {
                         if let Ok(kept) = persist_err.path.keep() {
                             return Err(format!(
@@ -149,7 +167,7 @@ pub fn swap_with_backup(path: &Path) -> Result<(), String> {
         .try_exists()
         .map_err(|e| format!("读取当前配置失败：{e}"))?
     {
-        replace_existing(path, &previous)
+        replace_existing(path, &previous, Some(&backup))
     } else {
         write_atomic(path, &previous)?;
         std::fs::remove_file(&backup).map_err(|e| format!("清理上一版本失败：{e}"))

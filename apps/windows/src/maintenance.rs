@@ -75,7 +75,7 @@ pub fn apply(
     }
     let before = fs::read(&worker).map_err(|e| e.to_string())?;
     let content = fs::read(&staged).map_err(|e| e.to_string())?;
-    let replaced = match replace_update(target, &before, &content, digest) {
+    let replaced = match replace_update(target, Some(&before), &content, digest) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             let needs_elevation = target
@@ -107,7 +107,7 @@ pub fn apply(
         .arg(digest)
         .spawn()
     {
-        singboard_core::config_files::replace_checked(target, &before, Some(&content))
+        singboard_core::config_files::replace_without_backup(target, &before, Some(&content))
             .map_err(|error| format!("启动失败：{e}。恢复旧版失败：{error}"))?;
         Command::new(target)
             .args(restart_args)
@@ -147,14 +147,14 @@ pub fn finish(digest: &str) {
     });
 }
 
-fn replace_update(
+pub(crate) fn replace_update(
     target: &Path,
-    before: &[u8],
+    before: Option<&[u8]>,
     content: &[u8],
     digest: &str,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    if format!("{:x}", Sha256::digest(content)) != digest {
+    if !format!("{:x}", Sha256::digest(content)).eq_ignore_ascii_case(digest) {
         return Err("下载的 EXE 已发生变化".into());
     }
     let mut last_error = None;
@@ -162,7 +162,7 @@ fn replace_update(
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        match singboard_core::config_files::replace_checked(target, content, Some(before)) {
+        match singboard_core::config_files::replace_without_backup(target, content, before) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 if e.contains("磁盘上的配置已更改") {
@@ -186,11 +186,40 @@ mod tests {
         let exe = dir.path().join("singboard.exe");
         fs::write(&exe, b"old").unwrap();
         let digest = format!("{:x}", Sha256::digest(b"new"));
-        assert!(replace_update(&exe, b"old", b"wrong", &digest).is_err());
-        assert!(replace_update(&exe, b"stale", b"new", &digest).is_err());
+        assert!(replace_update(&exe, Some(b"old"), b"wrong", &digest).is_err());
+        assert!(replace_update(&exe, Some(b"stale"), b"new", &digest).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"old");
-        replace_update(&exe, b"old", b"new", &digest).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new");
-        assert_eq!(fs::read(exe.with_extension("exe.bak")).unwrap(), b"old");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn panel_update_and_recovery_leave_no_backup() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("singboard.exe");
+        let digest = format!("{:x}", Sha256::digest(b"new"));
+        for before in [Some(b"old".as_slice()), None] {
+            fs::write(&exe, b"old").unwrap();
+            replace_update(&exe, before, b"new", &digest).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), b"new");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            singboard_core::config_files::replace_without_backup(&exe, b"old", Some(b"new"))
+                .unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), b"old");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn panel_update_preserves_existing_backup() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("singboard.exe");
+        let backup = exe.with_extension("exe.bak");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&backup, b"existing").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"new"));
+        replace_update(&exe, Some(b"old"), b"new", &digest).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"existing");
     }
 }

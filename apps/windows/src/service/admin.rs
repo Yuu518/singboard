@@ -474,7 +474,6 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             target,
             hash,
         } => {
-            use sha2::{Digest, Sha256};
             let _source_dir =
                 super::protected::Directory::pin(source.parent().ok_or("更新源目录无效")?)?;
             let _target_dir =
@@ -482,25 +481,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             super::snapshot::require_regular_source(&source)?;
             super::snapshot::require_regular_source(&target)?;
             let content = std::fs::read(&source).map_err(|e| format!("读取更新文件失败: {e}"))?;
-            if format!("{:x}", Sha256::digest(&content)) != hash.to_ascii_lowercase() {
-                return Err("下载的 EXE 已发生变化".into());
-            }
-            let mut last_error = None;
-            for attempt in 0..5 {
-                if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                match singboard_core::config_files::replace_checked(&target, &content, None) {
-                    Ok(_) => {
-                        last_error = None;
-                        break;
-                    }
-                    Err(e) => last_error = Some(e),
-                }
-            }
-            if let Some(error) = last_error {
-                return Err(error);
-            }
+            crate::maintenance::replace_update(&target, None, &content, &hash)?;
         }
     }
     Ok(Value::Null)
