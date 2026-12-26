@@ -94,7 +94,8 @@
   - Core updates:
     - Sources: official SagerNet, reF1nd, or any `owner/repo`
     - Stable or testing channel, optional download mirror
-    - SHA-256 verified, rolled back if the new core fails to start
+    - SHA-256 verification and automatic rollback if the new core fails to restart
+    - If the new core rejects the configuration, you can stop the core, finish the update, edit the configuration and start it manually
     - The release check sends the GitHub token when one is set, avoiding the anonymous rate limit
   - Panel updates: checked on startup, SHA-256 verified (including same-version digest mismatch detection); the panel replaces itself without interrupting the proxy service
     - Tries the configured download mirror first, then the GitHub release link and GitHub API asset endpoint
@@ -139,7 +140,8 @@
   - Start on boot through `/data/adb/service.d/singboard.sh`; Magisk, KernelSU and APatch run it after boot completes
   - Core updates:
     - Downloaded from GitHub releases (`android-*.tar.gz`)
-    - Verified by SHA-256, and rolled back if the new core fails to start
+    - SHA-256 verification and a fresh backup before stopping a running core. If the new core fails to start, the app attempts to restore that backup.
+    - If the configuration is incompatible, you can reuse the verified download to update with the core stopped. Edit the configuration before starting it again.
     - Without an existing core, it installs to `bin/sing-box` (or `sing-box` in the working directory)
   - Every root operation goes through one long-lived `su` shell, so the root manager prompts once
 - **In-app updates**
@@ -212,8 +214,11 @@ The Windows build produces one self-contained executable with the service host e
   - Only SYSTEM and Administrators can replace these files or their parent directories. Only those accounts can read the configuration's contents.
 - **Approved snapshots**
   - The panel keeps editing the original configuration and uses the selected working directory for core data.
-  - Installing, starting or restarting through the panel approves a new protected snapshot of the core and configuration. The login task runs the last approved snapshot.
-  - Core updates replace the selected source files and the protected runtime together, and restore both on failure.
+  - Installation copies the selected core into the protected runtime. Starting or restarting refreshes the configuration and normally keeps the protected core.
+  - Update checks and configuration validation use the protected core. If you manually replace the core in the working directory, open the service settings and choose which copy to use.
+  - Updates replace the protected core first. When automatic restart is requested, the panel verifies that the new core stays running before updating the working directory. If startup fails, it attempts to restore the previous runtime and leaves the working directory unchanged.
+  - If copying to the working directory fails, the service keeps the updated core. The panel shows a warning and lets you retry synchronization in the service settings.
+  - Updating a stopped core leaves it stopped. If the configuration needs changes, edit it before starting the core.
 - **Migration**
   - Existing services are migrated through the startup elevation request.
   - A change in the service-host version also requests a component refresh.

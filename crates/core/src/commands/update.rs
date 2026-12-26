@@ -126,6 +126,64 @@ pub struct CoreUpdateInfo {
 
 pub use crate::tools::CoreUpdateResult;
 
+pub(crate) fn accept_config_check(
+    check: Result<(), String>,
+    was_running: bool,
+    stop_core: bool,
+) -> Result<Option<String>, String> {
+    match check {
+        Err(reason) if was_running && !stop_core => Err(reason),
+        Err(reason) => Ok(Some(format!(
+            "当前配置未通过新核心校验，请修改配置后再启动核心：{reason}"
+        ))),
+        Ok(()) if was_running && stop_core => Ok(Some("核心已停止，请手动启动。".into())),
+        Ok(()) => Ok(None),
+    }
+}
+
+pub enum CoreUpdateOutcome {
+    Installed(CoreUpdateResult),
+    Blocked(String),
+}
+
+fn version_line(output: &str) -> Result<String, String> {
+    let line = output.lines().next().unwrap_or("").trim();
+    if normalize_core_version(line).is_empty() {
+        return Err("未能读取核心版本".into());
+    }
+    Ok(line.to_owned())
+}
+
+pub(crate) async fn perform_core_update(
+    app: UpdateContext,
+    info: &CoreUpdateInfo,
+    mirror: &Option<String>,
+    singbox_path: &str,
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
+    core_asset_hash(&info.asset_digest)?;
+    let _guard = UPDATE_LOCK
+        .try_lock()
+        .map_err(|_| "更新正在进行中".to_string())?;
+    let target = singbox_path.trim();
+    if target.is_empty() {
+        return Err("请先在服务配置中设置 sing-box 路径".into());
+    }
+    let result = platform::install_core(&app, info, mirror, target, stop_core).await;
+    if !keep_staged_package(&result, stop_core) {
+        let _ = std::fs::remove_dir_all(app.directory.join("core-update"));
+    }
+    result
+}
+
+fn keep_staged_package(result: &Result<CoreUpdateOutcome, String>, stop_core: bool) -> bool {
+    match result {
+        Ok(CoreUpdateOutcome::Blocked(_)) => true,
+        Ok(CoreUpdateOutcome::Installed(_)) => false,
+        Err(_) => stop_core,
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StagedCore {
@@ -1159,6 +1217,22 @@ pub fn is_release_page_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_updates_keep_the_package_through_cancelled_retries() {
+        let blocked = Ok(CoreUpdateOutcome::Blocked("unknown field".into()));
+        let cancelled = Err(CANCELLED_MESSAGE.into());
+        let installed = Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+            version: "v1.15.0".into(),
+            restarted: false,
+            warning: None,
+        }));
+        assert!(keep_staged_package(&blocked, false));
+        assert!(keep_staged_package(&cancelled, true));
+        assert!(!keep_staged_package(&cancelled, false));
+        assert!(!keep_staged_package(&installed, true));
+        assert!(!keep_staged_package(&installed, false));
+    }
 
     #[test]
     fn release_page_urls_are_limited_to_github_releases() {

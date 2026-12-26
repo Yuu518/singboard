@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::CoreSync;
 use std::path::{Path, PathBuf};
 
 fn host_for_display(url: &str) -> String {
@@ -56,6 +57,12 @@ fn active_config_file(prefs: &Settings) -> Result<PathBuf, String> {
         }
     }
     Err("请先在配置页选择有效的配置文件".into())
+}
+
+fn copy_version(copy: &Option<crate::service::CoreCopy>) -> &str {
+    copy.as_ref().map_or("文件缺失", |copy| {
+        copy.version.as_deref().unwrap_or("版本检测失败")
+    })
 }
 
 impl Workspace {
@@ -219,6 +226,7 @@ impl Workspace {
                 if r.is_ok() {
                     set_cached_service_autostart(None);
                     v.refresh_local_state(cx);
+                    v.load_core_copies(false, cx);
                 }
                 v.settings_layout
                     .results
@@ -272,6 +280,7 @@ impl Workspace {
                 if r.is_ok() && action == "uninstall_service" {
                     set_cached_service_autostart(Some(false));
                     v.refresh_local_state(cx);
+                    v.load_core_copies(false, cx);
                 }
                 if r.is_ok()
                     && matches!(action, "save_api" | "add_api" | "delete_api" | "switch_api")
@@ -299,12 +308,17 @@ impl Workspace {
                                 target,
                                 ticket,
                                 values: values_copy,
+                                notice: reply.notice,
+                                blocked: false,
                                 busy: false,
                                 cancelling: false,
                                 error: String::new(),
                             });
                         } else {
                             v.settings_layout.results.insert(section, reply.text);
+                            if reply.mismatch {
+                                v.load_core_copies(true, cx);
+                            }
                         }
                     }
                     Err(e) => {
@@ -316,6 +330,385 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn load_core_copies(&mut self, resolve: bool, cx: &mut Context<Self>) {
+        self.settings_layout.core_copies_request += 1;
+        let request = self.settings_layout.core_copies_request;
+        let job = singboard_core::runtime().spawn(crate::service::core_copies());
+        cx.spawn(async move |weak, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = weak.update(cx, |v, cx| {
+                if v.settings_layout.core_copies_request != request {
+                    return;
+                }
+                match result {
+                    Ok(copies) => {
+                        if resolve
+                            && v.settings_layout.dialog.is_none()
+                            && let Some(copies) = copies.as_ref()
+                            && !copies.source_matches_service_files()
+                        {
+                            v.settings_layout.dialog = Some(SettingsDialog::CoreMismatch {
+                                copies: copies.clone(),
+                                blocked: false,
+                                busy: false,
+                                error: String::new(),
+                            });
+                        }
+                        v.settings_layout.core_copies = copies;
+                    }
+                    Err(error) => {
+                        v.settings_layout.core_copies = None;
+                        if resolve {
+                            v.settings_layout.results.insert("core-update", error);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_core_update(&mut self, cx: &mut Context<Self>) {
+        let Some(SettingsDialog::ConfirmCoreUpdate {
+            ticket,
+            values,
+            blocked,
+            busy,
+            cancelling,
+            error,
+            ..
+        }) = &mut self.settings_layout.dialog
+        else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        *cancelling = false;
+        error.clear();
+        let action = if *blocked {
+            crate::core_actions::STOP_UPDATE_ACTION
+        } else {
+            "core_check"
+        };
+        let ticket = ticket.clone();
+        let drop_ticket = ticket.clone();
+        let values = values.clone();
+        let job = singboard_core::runtime().spawn(async move {
+            let dir = crate::service::data_dir()?;
+            crate::core_actions::run(&dir, action, &values, Some(&ticket)).await
+        });
+        cx.spawn(async move |weak, cx| {
+            while !job.is_finished() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                    crate::core_actions::cancel_update(Some(&drop_ticket));
+                    return;
+                }
+            }
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = weak.update(cx, |v, cx| {
+                match result {
+                    Ok(reply) => {
+                        v.settings_layout.results.insert("core-update", reply.text);
+                        if let Some(reason) = reply.blocked {
+                            if let Some(SettingsDialog::ConfirmCoreUpdate {
+                                blocked,
+                                busy,
+                                cancelling,
+                                error,
+                                ..
+                            }) = &mut v.settings_layout.dialog
+                            {
+                                *blocked = true;
+                                *busy = false;
+                                *cancelling = false;
+                                *error = reason;
+                            }
+                        } else if let Some(update) = reply.core_update {
+                            v.settings_layout.dialog = Some(SettingsDialog::CoreUpdateDone {
+                                title: "核心更新完成",
+                                message: if update.version.is_empty() {
+                                    "核心已更新".to_owned()
+                                } else {
+                                    format!("已更新到 {}", update.version)
+                                },
+                                restarted: update.restarted,
+                                warning: update.warning,
+                            });
+                            if update.restarted {
+                                v.refresh_summary(cx);
+                            }
+                        } else {
+                            v.close_settings_dialog(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(SettingsDialog::ConfirmCoreUpdate {
+                            busy,
+                            cancelling,
+                            error,
+                            ..
+                        }) = &mut v.settings_layout.dialog
+                        {
+                            *busy = false;
+                            *cancelling = false;
+                            *error = e;
+                        }
+                    }
+                }
+                v.refresh_local_state(cx);
+                v.load_core_copies(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_core_sync(&mut self, direction: CoreSync, cx: &mut Context<Self>) {
+        let Some(SettingsDialog::CoreMismatch {
+            copies,
+            busy,
+            error,
+            ..
+        }) = &mut self.settings_layout.dialog
+        else {
+            return;
+        };
+        if *busy {
+            return;
+        }
+        let origin = match direction {
+            CoreSync::ToService { .. } => &copies.source,
+            CoreSync::ToSource => &copies.service,
+        };
+        let version = copy_version(origin).to_owned();
+        let Some(origin) = origin.clone() else {
+            return;
+        };
+        *busy = true;
+        error.clear();
+        let job = singboard_core::runtime().spawn(crate::service::sync_core(direction, origin));
+        cx.spawn(async move |weak, cx| {
+            let result = job.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let _ = weak.update(cx, |v, cx| {
+                match result {
+                    Ok(report) if report.blocked.is_some() => {
+                        if let Some(SettingsDialog::CoreMismatch {
+                            blocked,
+                            busy,
+                            error,
+                            ..
+                        }) = &mut v.settings_layout.dialog
+                        {
+                            *blocked = true;
+                            *busy = false;
+                            *error = report.blocked.unwrap_or_default();
+                        }
+                    }
+                    Ok(report) => {
+                        let message = match direction {
+                            CoreSync::ToService { .. } => {
+                                format!("服务已改用工作目录的核心（{version}）")
+                            }
+                            CoreSync::ToSource => {
+                                format!("工作目录已改用服务的核心（{version}）")
+                            }
+                        };
+                        v.settings_layout
+                            .results
+                            .insert("core-update", message.clone());
+                        v.settings_layout.dialog = Some(SettingsDialog::CoreUpdateDone {
+                            title: "核心同步完成",
+                            message,
+                            restarted: report.restarted,
+                            warning: (!report.warnings.is_empty())
+                                .then(|| report.warnings.join("\n")),
+                        });
+                        if report.restarted {
+                            v.refresh_summary(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(SettingsDialog::CoreMismatch { busy, error, .. }) =
+                            &mut v.settings_layout.dialog
+                        {
+                            *busy = false;
+                            *error = e;
+                        }
+                    }
+                }
+                v.refresh_local_state(cx);
+                v.load_core_copies(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn core_mismatch_dialog(
+        &self,
+        copies: &crate::service::CoreCopies,
+        blocked: bool,
+        busy: bool,
+        error: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let can_use_service = copies.service.as_ref().is_some_and(|c| c.version.is_ok());
+        let can_use_source = copies.source.as_ref().is_some_and(|c| c.version.is_ok());
+        let copy_row = |label: &'static str, copy: &Option<crate::service::CoreCopy>, path: &Path| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_color(p.ink())
+                        .child(format!("{label}：{}", copy_version(copy))),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_color(p.muted())
+                        .child(path.display().to_string()),
+                )
+                .when_some(copy.as_ref().and_then(|c| c.version.as_ref().err()), |el, error| {
+                    el.child(div().text_color(p.danger()).child(error.clone()))
+                })
+        };
+        let downgrades = [
+            (
+                "使用工作目录的核心会让服务",
+                &copies.service,
+                &copies.source,
+            ),
+            (
+                "使用服务当前的核心会让工作目录",
+                &copies.source,
+                &copies.service,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(label, from, to)| {
+            let from = from.as_ref()?.version.as_ref().ok()?;
+            let to = to.as_ref()?.version.as_ref().ok()?;
+            (crate::commands::update::compare_installed_core(from, to)
+                == Some(std::cmp::Ordering::Greater))
+            .then(|| format!("{label}从 {from} 降级到 {to}。"))
+        })
+        .collect::<Vec<_>>();
+        let description = if busy {
+            "正在同步核心，请在弹出的窗口中允许管理员授权…"
+        } else if blocked {
+            "核心未同步，服务仍在使用原核心。可以先停止核心并完成同步，修改配置后再启动。"
+        } else {
+            "服务运行的是受保护目录中的核心副本，只替换工作目录中的核心不会生效。请选择以哪一份为准，另一份会被覆盖，需要管理员授权。"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(crate::theme::text_px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("两份核心不一致"),
+            )
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(p.fill())
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_xs()
+                    .child(copy_row(
+                        "服务正在使用",
+                        &copies.service,
+                        &copies.service_path,
+                    ))
+                    .child(copy_row("工作目录", &copies.source, &copies.source_path)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .line_height(crate::theme::text_px(20.))
+                    .text_color(p.muted())
+                    .child(description),
+            )
+            .when(!busy, |el| {
+                el.children(downgrades.into_iter().map(|text| {
+                    div()
+                        .text_xs()
+                        .line_height(crate::theme::text_px(18.))
+                        .text_color(p.warning_ink())
+                        .child(text)
+                }))
+            })
+            .when(!error.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.danger())
+                        .child(error.to_owned()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        action_btn("dlg-mismatch-cancel", "稍后", busy, p).when(!busy, |b| {
+                            b.on_click(cx.listener(|v, _, _, cx| {
+                                v.close_settings_dialog(cx);
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                    .when(can_use_service && !blocked, |el| {
+                        el.child(
+                            action_btn("dlg-mismatch-service", "使用服务当前的核心", busy, p)
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|v, _, _, cx| {
+                                        v.start_core_sync(CoreSync::ToSource, cx)
+                                    }))
+                                }),
+                        )
+                    })
+                    .when(can_use_source, |el| {
+                        el.child(
+                            route_btn(
+                                "dlg-mismatch-source",
+                                if busy {
+                                    "同步中…"
+                                } else if blocked {
+                                    "停止核心并同步"
+                                } else {
+                                    "使用工作目录的核心"
+                                },
+                                busy,
+                                p,
+                            )
+                            .when(!busy, |b| {
+                                b.on_click(cx.listener(move |v, _, _, cx| {
+                                    v.start_core_sync(CoreSync::ToService { stop_core: blocked }, cx)
+                                }))
+                            }),
+                        )
+                    }),
+            )
     }
 
     fn run_dns_query(
@@ -667,6 +1060,46 @@ impl Workspace {
                 true,
             ))
             .child(path_row("browse-workdir", "工作目录", workdir_input, false))
+            .when_some(self.settings_layout.core_copies.as_ref(), |el, copies| {
+                let same = copies.source_matches_service_files();
+                let versions = format!(
+                    "服务使用：{}　工作目录：{}",
+                    copy_version(&copies.service),
+                    copy_version(&copies.source)
+                );
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_xs().text_color(p.muted()).child("核心版本"))
+                                .child(div().text_xs().text_color(p.ink()).child(versions))
+                                .when(!same, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.warning_ink())
+                                            .child("两份核心不一致，替换工作目录中的核心后需要同步才会生效。"),
+                                    )
+                                }),
+                        )
+                        .when(!same, |el| {
+                            el.child(
+                                action_btn("resolve-core-mismatch", "处理", false, p).on_click(
+                                    cx.listener(|v, _, _, cx| v.load_core_copies(true, cx)),
+                                ),
+                            )
+                        }),
+                )
+            })
             .child(
                 div().flex().justify_end().child(
                     action_btn(
@@ -2665,14 +3098,14 @@ impl Workspace {
                 summary,
                 target,
                 ticket,
-                values,
+                notice,
+                blocked,
                 busy,
                 cancelling,
                 error,
+                ..
             } => {
-                let ticket_val = ticket.clone();
                 let cancel_ticket = ticket.clone();
-                let values_val = values.clone();
                 let is_busy = *busy;
                 let is_cancelling = *cancelling;
                 let progress = is_busy.then(crate::core_actions::progress_state);
@@ -2726,9 +3159,19 @@ impl Workspace {
                                     .text_color(p.muted())
                                     .child(match &progress {
                                         Some(state) => state.text.clone(),
+                                        None if *blocked => "核心未更新，仍在使用原版本。新版本可能不再支持当前配置中的部分字段，可以先停止核心并完成更新，修改配置后再启动。已下载的文件会直接使用。".into(),
                                         None => "如果核心正在运行，更新时会暂时停止服务，替换后自动重启。".into(),
                                     }),
                             )
+                            .when_some(notice.clone().filter(|_| !is_busy), |el, notice| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(crate::theme::text_px(18.))
+                                        .text_color(p.warning_ink())
+                                        .child(notice),
+                                )
+                            })
                             .when_some(
                                 progress
                                     .as_ref()
@@ -2804,6 +3247,8 @@ impl Workspace {
                                     "dlg-core-confirm",
                                     if is_busy {
                                         "更新中…"
+                                    } else if *blocked {
+                                        "停止核心并更新"
                                     } else {
                                         "立即更新"
                                     },
@@ -2811,100 +3256,23 @@ impl Workspace {
                                     p,
                                 )
                                 .when(!is_busy, |b| {
-                                    b.on_click(cx.listener(move |v, _, _, cx| {
-                                        if let Some(SettingsDialog::ConfirmCoreUpdate {
-                                            busy,
-                                            cancelling,
-                                            error,
-                                            ..
-                                        }) = &mut v.settings_layout.dialog
-                                        {
-                                            *busy = true;
-                                            *cancelling = false;
-                                            error.clear();
-                                        }
-                                        let t = ticket_val.clone();
-                                        let drop_ticket = ticket_val.clone();
-                                        let vals = values_val.clone();
-                                        let job = singboard_core::runtime().spawn(async move {
-                                            let dir = crate::service::data_dir()?;
-                                            crate::core_actions::run(
-                                                &dir,
-                                                "core_check",
-                                                &vals,
-                                                Some(&t),
-                                            )
-                                            .await
-                                        });
-                                        cx.spawn(async move |weak, cx| {
-                                            while !job.is_finished() {
-                                                cx.background_executor()
-                                                    .timer(std::time::Duration::from_millis(120))
-                                                    .await;
-                                                if weak.update(cx, |_, cx| cx.notify()).is_err() {
-                                                    crate::core_actions::cancel_update(Some(
-                                                        &drop_ticket,
-                                                    ));
-                                                    return;
-                                                }
-                                            }
-                                            let r = job
-                                                .await
-                                                .map_err(|e| e.to_string())
-                                                .and_then(|r| r);
-                                            let _ = weak.update(cx, |v, cx| {
-                                                match r {
-                                                    Ok(reply) => {
-                                                        v.settings_layout
-                                                            .results
-                                                            .insert("core-update", reply.text);
-                                                        if let Some(update) = reply.core_update {
-                                                            v.settings_layout.dialog = Some(
-                                                                SettingsDialog::CoreUpdateDone {
-                                                                    version: update.version,
-                                                                    restarted: update.restarted,
-                                                                },
-                                                            );
-                                                            if update.restarted {
-                                                                v.refresh_summary(cx);
-                                                            }
-                                                        } else {
-                                                            v.close_settings_dialog(cx);
-                                                        }
-                                                        v.refresh_local_state(cx);
-                                                    }
-                                                    Err(e) => {
-                                                        if let Some(
-                                                            SettingsDialog::ConfirmCoreUpdate {
-                                                                busy,
-                                                                cancelling,
-                                                                error,
-                                                                ..
-                                                            },
-                                                        ) = &mut v.settings_layout.dialog
-                                                        {
-                                                            *busy = false;
-                                                            *cancelling = false;
-                                                            *error = e;
-                                                        }
-                                                    }
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                        cx.notify();
-                                    }))
+                                    b.on_click(cx.listener(|v, _, _, cx| v.start_core_update(cx)))
                                 }),
                             ),
                     )
             }
-            SettingsDialog::CoreUpdateDone { version, restarted } => {
-                let message = if version.is_empty() {
-                    "核心已更新".to_owned()
-                } else {
-                    format!("已更新到 {version}")
-                };
+            SettingsDialog::CoreMismatch {
+                copies,
+                blocked,
+                busy,
+                error,
+            } => self.core_mismatch_dialog(copies, *blocked, *busy, error, p, cx),
+            SettingsDialog::CoreUpdateDone {
+                title,
+                message,
+                restarted,
+                warning,
+            } => {
                 div()
                     .flex()
                     .flex_col()
@@ -2913,7 +3281,7 @@ impl Workspace {
                         div()
                             .text_size(crate::theme::text_px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("核心更新完成"),
+                            .child(*title),
                     )
                     .child(
                         div()
@@ -2925,7 +3293,7 @@ impl Workspace {
                                     .text_sm()
                                     .line_height(crate::theme::text_px(20.))
                                     .text_color(p.ink())
-                                    .child(message),
+                                    .child(message.clone()),
                             )
                             .when(*restarted, |el| {
                                 el.child(
@@ -2934,6 +3302,15 @@ impl Workspace {
                                         .line_height(crate::theme::text_px(18.))
                                         .text_color(p.muted())
                                         .child("核心已自动重启。"),
+                                )
+                            })
+                            .when_some(warning.clone(), |el, warning| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(crate::theme::text_px(18.))
+                                        .text_color(p.warning_ink())
+                                        .child(warning),
                                 )
                             }),
                     )

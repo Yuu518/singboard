@@ -304,13 +304,15 @@ async fn root_action(
     }
 }
 
-pub(crate) async fn check_staged_core(core: String, target: String) -> Result<(), String> {
+pub(crate) async fn check_staged_core(
+    core: String,
+    target: String,
+) -> Result<Result<(), String>, String> {
     let rt = tokio::task::spawn_blocking(runtime_files).await.map_err(|e| e.to_string())??;
     if rt.core != target {
         return Err("所选核心路径与已登记服务不一致，请先在设置中重新识别工作目录".into());
     }
-    crate::commands::config::validate_config(core, rt.config, Some(rt.dir)).await?;
-    Ok(())
+    crate::commands::config::check_config(&core, &rt.config, Some(&rt.dir)).await
 }
 
 fn runtime_files() -> Result<Runtime, String> {

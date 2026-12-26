@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateResult, TargetArch, TargetOs,
-    UPDATE_LOCK, core_asset_hash, emit_progress, prepare_core, verify_archive,
+    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateOutcome, CoreUpdateResult, TargetArch,
+    TargetOs, emit_progress, prepare_core, verify_archive,
 };
 
 pub(super) use singboard_core::update::hash as core_file_hash;
@@ -146,100 +146,76 @@ pub(crate) async fn probe_core_version(exe: &Path) -> Result<String, String> {
     )
     .await
     .map_err(|_| "核心版本检测超时".to_string())?
-    .map_err(|e| format!("下载的核心无法运行: {}", e))?;
+    .map_err(|e| format!("核心无法运行: {e}"))?;
     if !output.status.success() {
-        return Err("下载的核心无法运行（version 命令执行失败）".into());
+        return Err("核心无法运行（version 命令执行失败）".into());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().next().unwrap_or("unknown").to_string())
+    super::version_line(&stdout)
 }
 
-/// 服务刚停止时文件锁释放有延迟，重试几次（同 helper::deploy_helper）
-pub(crate) fn retry_io<F: FnMut() -> std::io::Result<()>>(
-    attempts: u32,
-    mut f: F,
-) -> std::io::Result<()> {
-    let mut last_err = None;
-    for attempt in 0..attempts.max(1) {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        match f() {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap())
-}
-
-pub async fn perform_core_update(
-    app: super::UpdateContext,
+pub(super) async fn install_core(
+    app: &super::UpdateContext,
     info: &CoreUpdateInfo,
     mirror: &Option<String>,
-    singbox_path: String,
-) -> Result<CoreUpdateResult, String> {
-    core_asset_hash(&info.asset_digest)?;
+    singbox_path: &str,
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
     let service_name = crate::service::service_name()?;
-    let _guard = UPDATE_LOCK
-        .try_lock()
-        .map_err(|_| "更新正在进行中".to_string())?;
 
     // 步骤 0：校验目标路径
-    let target = PathBuf::from(singbox_path.trim());
-    if singbox_path.trim().is_empty() {
-        return Err("请先在服务配置中设置 sing-box 路径".into());
-    }
+    let target = PathBuf::from(singbox_path);
     if !target.parent().is_some_and(|p| p.is_dir()) {
         return Err("sing-box 路径所在目录不存在".into());
     }
 
     // 临时目录
     let staging = app.directory.join("core-update");
-    let cleanup = |msg: String| {
-        let _ = std::fs::remove_dir_all(&staging);
-        msg
-    };
-
     let files_dir = staging.join("files");
     let staged_exe = files_dir.join(CORE_NAME);
-    let (dlls, core_hash) = prepare_core(&app, info, mirror).await.map_err(cleanup)?;
+    let (dlls, core_hash) = prepare_core(app, info, mirror).await?;
 
     // 步骤 3：健全性检查（staging 里 dll 就在 exe 旁边，加载依赖不受影响）
-    emit_progress(&app, CORE_PROGRESS_EVENT, "verify", 0, 0);
+    emit_progress(app, CORE_PROGRESS_EVENT, "verify", 0, 0);
     let version = tokio::select! {
         biased;
         _ = super::wait_cancel(app.cancel.as_ref()) => {
-            return Err(cleanup(super::CANCELLED_MESSAGE.into()));
+            return Err(super::CANCELLED_MESSAGE.into());
         }
-        res = probe_core_version(&staged_exe) => res.map_err(cleanup)?,
+        res = probe_core_version(&staged_exe) => res?,
     };
 
     // One consent covers replacement, restart and any rollback.
     let mut files = vec![(CORE_NAME.to_string(), core_hash)];
     for name in dlls {
-        let hash = crate::service::helper::sha256_file(&files_dir.join(&name)).map_err(cleanup)?;
+        let hash = crate::service::helper::sha256_file(&files_dir.join(&name))?;
         files.push((name, hash));
     }
     if let Some(cancel) = &app.cancel {
-        cancel.lock_for_replace().map_err(cleanup)?;
+        cancel.lock_for_replace()?;
     }
-    emit_progress(&app, CORE_PROGRESS_EVENT, "authorize", 0, 0);
+    emit_progress(app, CORE_PROGRESS_EVENT, "authorize", 0, 0);
     let operation = crate::service::admin::Operation::UpdateCore {
-            service: service_name,
-            staging: files_dir,
-            target,
-            files,
-        };
+        service: service_name,
+        staging: files_dir,
+        target,
+        files,
+        stop_core,
+    };
     let result = crate::service::request_with_progress(operation, |phase| {
         (app.progress)(phase, 0, 0);
     })
-    .await;
-    let restarted=result.map_err(cleanup)?.as_bool()
-    .ok_or("更新进程返回了无效结果")?;
-    // 步骤 10：清理
-    let _ = std::fs::remove_dir_all(&staging);
-
-    Ok(CoreUpdateResult { version, restarted })
+    .await?;
+    let report: crate::service::UpdateReport = serde_json::from_value(result)
+        .map_err(|_| "更新进程返回了无效结果")?;
+    if let Some(reason) = report.blocked {
+        return Ok(CoreUpdateOutcome::Blocked(reason));
+    }
+    Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+        version,
+        restarted: report.restarted,
+        warning: (!report.warnings.is_empty()).then(|| report.warnings.join("\n")),
+    }))
 }
 
 #[cfg(test)]

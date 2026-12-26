@@ -64,21 +64,39 @@ pub(super) struct RemoteUpdate {
     text: String,
 }
 
+async fn check_with_active_core(prefs: &Settings, config: &str) -> Result<(), String> {
+    let installed = tokio::task::spawn_blocking(crate::service::snapshot)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok()
+        .flatten()
+        .filter(|snapshot| snapshot.core.is_file());
+    let (core, working_dir) = match installed {
+        Some(snapshot) => (
+            snapshot.core.to_string_lossy().into_owned(),
+            snapshot.working_dir,
+        ),
+        None => (prefs.singbox_path.clone(), prefs.working_dir.clone()),
+    };
+    if core.trim().is_empty() {
+        return Ok(());
+    }
+    config_files::run_singbox_check(
+        &core,
+        config,
+        (!working_dir.trim().is_empty()).then_some(working_dir.as_str()),
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn validate_remote(prefs: &Settings, dest: &Path, text: &str) -> Result<(), String> {
     let parent = dest.parent().ok_or("配置路径无效")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    if prefs.singbox_path.trim().is_empty() {
-        return Ok(());
-    }
     let tmp = tempfile::Builder::new().suffix(".json").tempfile_in(parent)
         .map_err(|e| e.to_string())?.into_temp_path();
     std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    config_files::run_singbox_check(
-        &prefs.singbox_path,
-        &tmp.to_string_lossy(),
-        (!prefs.working_dir.trim().is_empty()).then_some(prefs.working_dir.as_str()),
-    ).await?;
-    Ok(())
+    check_with_active_core(prefs, &tmp.to_string_lossy()).await
 }
 
 impl RemoteUpdate {
@@ -640,14 +658,8 @@ impl Workspace {
                     let text = std::fs::read_to_string(&resolved)
                         .map_err(|e| format!("无法读取配置文件：{e}"))?;
                     validate_jsonc(&text)?;
-                    if is_active && !prefs.singbox_path.trim().is_empty() {
-                        config_files::run_singbox_check(
-                            &prefs.singbox_path,
-                            &next_source,
-                            (!prefs.working_dir.trim().is_empty())
-                                .then_some(prefs.working_dir.as_str()),
-                        )
-                        .await?;
+                    if is_active {
+                        check_with_active_core(&prefs, &next_source).await?;
                         restarted_note =
                             Some(format!("「{name_val}」改用了新的源文件，重启核心后生效。"));
                     }
@@ -714,14 +726,7 @@ impl Workspace {
             if !path.is_file() {
                 return Err(format!("找不到配置文件：{}", path.display()));
             }
-            if !prefs.singbox_path.trim().is_empty() {
-                config_files::run_singbox_check(
-                    &prefs.singbox_path,
-                    &path.to_string_lossy(),
-                    (!prefs.working_dir.trim().is_empty()).then_some(prefs.working_dir.as_str()),
-                )
-                .await?;
-            }
+            check_with_active_core(&prefs, &path.to_string_lossy()).await?;
             sync_service_config(&path).await?;
             let path_str = path.to_string_lossy().into_owned();
             Settings::edit(&dir, |p| {

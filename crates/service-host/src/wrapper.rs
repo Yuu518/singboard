@@ -295,7 +295,7 @@ pub fn check_config(
     work_dir: &Path,
     bytes: &[u8],
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<Result<(), String>, String> {
     let mut command = Command::new(executable);
     command
         .args(["check", "--disable-color", "-c", "stdin", "-D"])
@@ -326,14 +326,20 @@ pub fn check_config(
             match process.child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
-                        let detail = read_stderr_output(&process)
-                            .unwrap_or_else(|| format!("sing-box 校验进程退出 ({status})"));
-                        return Err(format!("配置校验失败: {detail}"));
+                        let detail = read_stderr_output(&process);
+                        return match (status.code(), detail) {
+                            (Some(1), Some(detail)) => Ok(Err(format!("配置校验失败: {detail}"))),
+                            (_, Some(detail)) => {
+                                Err(format!("sing-box 校验进程异常退出 ({status}): {detail}"))
+                            }
+                            _ => Err(format!("sing-box 校验进程退出 ({status})")),
+                        };
                     }
-                    return writer
+                    writer
                         .join()
                         .map_err(|_| "配置校验输入线程异常")?
-                        .map_err(|err| format!("写入配置校验数据失败: {err}"));
+                        .map_err(|err| format!("写入配置校验数据失败: {err}"))?;
+                    return Ok(Ok(()));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(err) => {
@@ -1625,7 +1631,7 @@ impl SupervisorBackend for WindowsServiceBackend {
                 &saved
             }
         };
-        check_config(Path::new(&singbox_path), &work_dir, config, is_cancelled)
+        check_config(Path::new(&singbox_path), &work_dir, config, is_cancelled)?
     }
 
     fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String> {

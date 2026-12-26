@@ -68,22 +68,33 @@ pub(super) fn start_core_via_daemon(service: &str) -> Result<(), String> {
     block_on_control(control::start_core(service, pid)).map(|_| ())
 }
 
-pub(super) fn stop_core_via_daemon(service: &str) -> Result<bool, String> {
+pub(super) fn stop_core(service: &str) -> Result<(), String> {
     let status = scm::query_service_status(service)?;
-    if status.state != "running" {
-        return Ok(true);
+    if matches!(status.state.as_str(), "stopped" | "not_installed") {
+        return Ok(());
     }
-    let Some(pid) = status.pid else {
-        return Ok(false);
+    let reply = if let Some(pid) = status.pid.filter(|_| status.state == "running") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("初始化控制通道失败: {e}"))?;
+        Some(runtime.block_on(control::stop_core(service, pid)).map(|live| {
+            live.core_state == CoreLifecycleState::Stopped && live.core_pid.is_none()
+        }))
+    } else {
+        None
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("初始化控制通道失败: {e}"))?;
-    match runtime.block_on(control::stop_core(service, pid)) {
-        Ok(_) => Ok(true),
-        Err(ClientError::Unavailable(_)) => Ok(false),
-        Err(e) => Err(e.to_string()),
+    confirm_stop(reply, || scm::stop_service(service))
+}
+
+fn confirm_stop(
+    reply: Option<Result<bool, ClientError>>,
+    stop_service: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match reply {
+        Some(Ok(true)) => Ok(()),
+        None | Some(Ok(false) | Err(ClientError::Unavailable(_))) => stop_service(),
+        Some(Err(e)) => Err(e.to_string()),
     }
 }
 
@@ -225,4 +236,25 @@ pub fn configure(
         tx.commit();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_stops_require_a_successful_service_stop() {
+        for reply in [
+            None,
+            Some(Ok(false)),
+            Some(Err(ClientError::Unavailable("offline".into()))),
+        ] {
+            let error = confirm_stop(reply, || Err("service still running".into()));
+            assert_eq!(error.unwrap_err(), "service still running");
+        }
+        assert!(confirm_stop(None, || Ok(())).is_ok());
+        assert!(confirm_stop(Some(Ok(true)), || panic!()).is_ok());
+        let rejected = Some(Err(ClientError::Rejected("denied".into())));
+        assert_eq!(confirm_stop(rejected, || panic!()).unwrap_err(), "denied");
+    }
 }

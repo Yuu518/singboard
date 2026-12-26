@@ -8,8 +8,8 @@ use std::time::Duration;
 
 pub const RUNTIME_DIR_NAME: &str = "runtime";
 pub const CONFIG_FILE_NAME: &str = "config.json";
-const FILE_LOCK_ATTEMPTS: usize = 6;
-const FILE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(400);
+pub(super) const FILE_LOCK_ATTEMPTS: usize = 6;
+pub(super) const FILE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(400);
 const STAGED_PREFIX: &str = ".singboard-new";
 const BACKUP_PREFIX: &str = ".singboard-backup";
 const DAEMON_TEMP_PREFIX: &str = ".singboard-config-";
@@ -72,7 +72,7 @@ impl Snapshot {
         self.is_valid_protected_in(is_legacy_runtime_path, false)
     }
 
-    fn has_protected_binaries(&self) -> bool {
+    pub(super) fn has_protected_binaries(&self) -> bool {
         let Ok(root) = protected::Directory::open(false) else {
             return false;
         };
@@ -274,6 +274,10 @@ impl SnapshotPlan {
     }
 
     pub fn check_before_stop(&self) -> Result<(), String> {
+        self.check_config()?
+    }
+
+    pub fn check_config(&self) -> Result<Result<(), String>, String> {
         let root = protected::Directory::open(true)?;
         let runtime = root.path().join(RUNTIME_DIR_NAME);
         let work_dir = if self.working_dir.trim().is_empty() {
@@ -666,7 +670,7 @@ fn is_regular_file(path: &Path) -> Result<bool, String> {
     check_existing_regular_file(path)
 }
 
-fn retry_fs<T>(
+pub(super) fn retry_fs<T>(
     attempts: usize,
     delay: Duration,
     mut op: impl FnMut() -> std::io::Result<T>,
@@ -789,13 +793,20 @@ fn is_legacy_runtime_path(path: &Path, root: &Path) -> bool {
             })
 }
 
-fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(super) fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    core_file_paths(core)?
+        .into_iter()
+        .map(|(name, path)| {
+            let bytes = std::fs::read(&path).map_err(|e| format!("读取核心失败: {e}"))?;
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
+pub(super) fn core_file_paths(core: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let parent = core.parent().ok_or("核心目录无效")?;
     require_regular_source(core)?;
-    let mut files = vec![(
-        "sing-box.exe".into(),
-        std::fs::read(core).map_err(|e| format!("读取核心失败: {e}"))?,
-    )];
+    let mut files = vec![("sing-box.exe".to_string(), core.to_path_buf())];
     for entry in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -805,7 +816,7 @@ fn read_core_files(core: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
                 return Err(format!("核心依赖不能是目录或重解析点: {}", path.display()));
             }
-            files.push((name, std::fs::read(&path).map_err(|e| e.to_string())?));
+            files.push((name, path));
         }
     }
     Ok(files)

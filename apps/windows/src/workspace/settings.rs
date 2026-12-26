@@ -68,13 +68,23 @@ pub(super) enum SettingsDialog {
         target: String,
         ticket: String,
         values: Values,
+        notice: Option<String>,
+        blocked: bool,
         busy: bool,
         cancelling: bool,
         error: String,
     },
+    CoreMismatch {
+        copies: crate::service::CoreCopies,
+        blocked: bool,
+        busy: bool,
+        error: String,
+    },
     CoreUpdateDone {
-        version: String,
+        title: &'static str,
+        message: String,
         restarted: bool,
+        warning: Option<String>,
     },
 }
 
@@ -155,6 +165,8 @@ pub(super) struct SettingsLayout {
     pub(super) service_protocol: Option<String>,
     pub(super) service_ca_editor: Option<(Entity<EditorState>, String)>,
     pub(super) dialog: Option<SettingsDialog>,
+    pub(super) core_copies: Option<crate::service::CoreCopies>,
+    pub(super) core_copies_request: u64,
 }
 
 impl SettingsLayout {

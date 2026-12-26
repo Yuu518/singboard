@@ -43,6 +43,27 @@ void main() {
     }
   });
 
+  test('配置不兼容时保留原因且不视为已安装', () {
+    final outcome = CoreUpdateOutcome.fromReply({
+      'text': '当前配置未通过新核心校验，核心未更新',
+      'blocked': 'unknown field',
+    });
+    expect(outcome.installed, isFalse);
+    expect(outcome.blocked, 'unknown field');
+  });
+
+  test('停止核心更新后保留修改配置的提示', () {
+    final outcome = CoreUpdateOutcome.fromReply({
+      'text': '已更新到 v1.15.0',
+      'version': 'v1.15.0',
+      'restarted': false,
+      'warning': '请修改配置后再启动核心',
+    });
+    expect(outcome.installed, isTrue);
+    expect(outcome.blocked, isNull);
+    expect(outcome.warning, '请修改配置后再启动核心');
+  });
+
   test('安装成功时保留版本和实际重启状态', () {
     for (final restarted in [false, true]) {
       final outcome = CoreUpdateOutcome.fromReply({

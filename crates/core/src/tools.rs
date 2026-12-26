@@ -27,6 +27,8 @@ pub async fn dns_records(dir: &Path, domain: String, record: String, server: Opt
 pub struct CoreUpdateResult {
     pub version: String,
     pub restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -34,6 +36,12 @@ pub struct Reply {
     pub text: String,
     pub refresh: bool,
     pub ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mismatch: bool,
     #[serde(flatten)]
     pub core_update: Option<CoreUpdateResult>,
 }

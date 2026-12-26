@@ -1925,7 +1925,10 @@ impl Workspace {
                     if this.page == Page::Settings && this.settings_layout.dialog.is_some() {
                         if !matches!(
                             this.settings_layout.dialog,
-                            Some(settings::SettingsDialog::ConfirmCoreUpdate { busy: true, .. })
+                            Some(
+                                settings::SettingsDialog::ConfirmCoreUpdate { busy: true, .. }
+                                    | settings::SettingsDialog::CoreMismatch { busy: true, .. }
+                            )
                         ) {
                             this.close_settings_dialog(cx);
                         }
@@ -2014,6 +2017,9 @@ impl Workspace {
                 }
             })
             .detach();
+        }
+        if page == Page::Settings {
+            self.load_core_copies(false, cx);
         }
         if self.api_enabled && page == Page::Settings {
             let generation = self.generation;
@@ -3370,7 +3376,12 @@ impl Workspace {
             })
             .or_else(|| {
                 let prefs = crate::maintenance::preferences().ok()?;
-                let exe = std::path::PathBuf::from(prefs.singbox_path.trim());
+                let exe = self
+                    .local
+                    .as_ref()
+                    .map(|s| s.core.clone())
+                    .filter(|core| core.is_file())
+                    .unwrap_or_else(|| prefs.singbox_path.trim().into());
                 if !exe.is_file() {
                     return None;
                 }

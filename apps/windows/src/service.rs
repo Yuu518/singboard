@@ -18,7 +18,7 @@ mod source_files;
 
 use std::path::Path;
 
-pub use runtime::Snapshot;
+pub use runtime::{CoreSync, Snapshot, UpdateReport};
 
 pub fn snapshot() -> Result<Option<Snapshot>, String> {
     let name = service_name()?;
@@ -26,6 +26,97 @@ pub fn snapshot() -> Result<Option<Snapshot>, String> {
         return Ok(None);
     }
     Snapshot::read(&name).map(Some)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreCopy {
+    pub files: Vec<(String, String)>,
+    pub version: Result<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreCopies {
+    pub service_path: std::path::PathBuf,
+    pub source_path: std::path::PathBuf,
+    pub service: Option<CoreCopy>,
+    pub source: Option<CoreCopy>,
+}
+
+impl CoreCopies {
+    pub fn source_matches_service_files(&self) -> bool {
+        let (Some(service), Some(source)) = (&self.service, &self.source) else {
+            return false;
+        };
+        service.files.iter().all(|(name, hash)| {
+            source
+                .files
+                .iter()
+                .any(|(other, known)| other.eq_ignore_ascii_case(name) && known == hash)
+        })
+    }
+}
+
+fn core_file_hashes(core: &Path) -> Result<Option<Vec<(String, String)>>, String> {
+    if !core.is_file() {
+        return Ok(None);
+    }
+    snapshot::core_file_paths(core)?
+        .into_iter()
+        .map(|(name, path)| Ok((name, singboard_core::update::hash(&path)?)))
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
+}
+
+pub async fn core_copies() -> Result<Option<CoreCopies>, String> {
+    let read = tokio::task::spawn_blocking(|| {
+        let Some(snapshot) = snapshot()? else {
+            return Ok::<_, String>(None);
+        };
+        let service = core_file_hashes(&snapshot.core)
+            .map_err(|e| format!("读取服务核心失败：{e}"))?;
+        let source = core_file_hashes(&snapshot.source_core)
+            .map_err(|e| format!("读取工作目录核心失败：{e}"))?;
+        Ok(Some((snapshot, service, source)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let Some((snapshot, service, source)) = read else {
+        return Ok(None);
+    };
+    let describe = async |path: &Path, files: Option<Vec<(String, String)>>| {
+        let files = files?;
+        let version = crate::commands::update::platform::probe_core_version(path)
+            .await
+            .map(|text| crate::core_actions::display_updated_version(&text, ""));
+        Some(CoreCopy { files, version })
+    };
+    let (service, source) = tokio::join!(
+        describe(&snapshot.core, service),
+        describe(&snapshot.source_core, source)
+    );
+    Ok(Some(CoreCopies {
+        service_path: snapshot.core,
+        source_path: snapshot.source_core,
+        service,
+        source,
+    }))
+}
+
+pub async fn sync_core(
+    direction: CoreSync,
+    origin: CoreCopy,
+) -> Result<UpdateReport, String> {
+    origin.version?;
+    let service = tokio::task::spawn_blocking(service_name)
+        .await
+        .map_err(|e| e.to_string())??;
+    let value = request_value(admin::Operation::SyncCore {
+        service,
+        direction,
+        files: origin.files,
+    })
+    .await?;
+    serde_json::from_value(value).map_err(|_| "同步进程返回了无效结果".into())
 }
 
 pub fn install(core: &Path, config: &Path) -> Result<(), String> {
@@ -352,4 +443,63 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
         error,
         startup_progress: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn broken_executable_cannot_be_synced_even_when_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sing-box.exe");
+        std::fs::write(&path, b"invalid executable").unwrap();
+        let version = crate::commands::update::platform::probe_core_version(&path).await;
+        assert!(version.is_err());
+        let origin = CoreCopy {
+            files: core_file_hashes(&path).unwrap().unwrap(),
+            version,
+        };
+        for direction in [
+            CoreSync::ToService { stop_core: false },
+            CoreSync::ToService { stop_core: true },
+            CoreSync::ToSource,
+        ] {
+            let error = sync_core(direction, origin.clone()).await.unwrap_err();
+            assert_eq!(&error, origin.version.as_ref().unwrap_err());
+        }
+        let result = singboard_service::wrapper::check_config(&path, dir.path(), b"{}", &|| false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn extra_source_libraries_do_not_count_as_a_mismatch() {
+        let copy = |files: &[(&str, &str)]| {
+            Some(CoreCopy {
+                files: files
+                    .iter()
+                    .map(|(name, hash)| (name.to_string(), hash.to_string()))
+                    .collect(),
+                version: Ok("v1.14.4".into()),
+            })
+        };
+        let copies = |service, source| CoreCopies {
+            service_path: Default::default(),
+            source_path: Default::default(),
+            service,
+            source,
+        };
+        let service = copy(&[("sing-box.exe", "a"), ("libcronet.dll", "b")]);
+        let same = copy(&[("sing-box.exe", "a"), ("LIBCRONET.dll", "b"), ("other.dll", "c")]);
+        assert!(copies(service.clone(), same).source_matches_service_files());
+        for source in [
+            copy(&[("sing-box.exe", "x"), ("libcronet.dll", "b")]),
+            copy(&[("sing-box.exe", "a"), ("libcronet.dll", "x")]),
+            copy(&[("sing-box.exe", "a")]),
+            None,
+        ] {
+            assert!(!copies(service.clone(), source).source_matches_service_files());
+        }
+        assert!(!copies(None, service).source_matches_service_files());
+    }
 }

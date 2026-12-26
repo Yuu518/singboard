@@ -1,4 +1,5 @@
 use super::protected::Directory;
+use super::snapshot::{FILE_LOCK_ATTEMPTS, FILE_LOCK_RETRY_DELAY, retry_fs};
 use std::collections::HashSet;
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
@@ -46,6 +47,20 @@ impl SourceFiles {
         Ok(transaction)
     }
 
+    pub fn save_backup(target: &Path, bytes: &[u8]) -> Result<(), String> {
+        let directory = Directory::pin(target.parent().ok_or("源核心目录无效")?)?;
+        let mut name = target.file_name().ok_or("源核心文件名无效")?.to_os_string();
+        name.push(".bak");
+        let mut transaction = Self {
+            directory,
+            replacements: Vec::new(),
+            finished: false,
+        };
+        transaction.replace_file(&target.with_file_name(name), bytes)?;
+        transaction.commit();
+        Ok(())
+    }
+
     fn replace_file(&mut self, destination: &Path, bytes: &[u8]) -> Result<(), String> {
         let had_old = match std::fs::symlink_metadata(destination) {
             Ok(metadata) => {
@@ -79,9 +94,7 @@ impl SourceFiles {
                 .create_new(true)
                 .open(&backup)
                 .map_err(|error| format!("创建源核心备份失败: {error}"))?;
-            if let Err(error) =
-                crate::commands::update::platform::retry_io(3, || std::fs::rename(destination, &backup))
-            {
+            if let Err(error) = retry(|| std::fs::rename(destination, &backup)) {
                 let _ = std::fs::remove_file(&backup);
                 return Err(format!("备份源核心文件失败: {error}"));
             }
@@ -93,7 +106,7 @@ impl SourceFiles {
             destination: destination.to_path_buf(),
             backup,
         });
-        std::fs::rename(&staged.0, destination)
+        retry(|| std::fs::rename(&staged.0, destination))
             .map_err(|error| format!("替换源核心文件失败: {error}"))?;
         Ok(())
     }
@@ -115,14 +128,13 @@ impl SourceFiles {
         self.finished = true;
         let mut errors = Vec::new();
         for replacement in self.replacements.iter().rev() {
-            let result = (|| {
-                match std::fs::remove_file(&replacement.destination) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+            let result: std::io::Result<()> = (|| {
+                retry(|| match std::fs::remove_file(&replacement.destination) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                })?;
                 if let Some(backup) = &replacement.backup {
-                    std::fs::rename(backup, &replacement.destination)?;
+                    retry(|| std::fs::rename(backup, &replacement.destination))?;
                 }
                 Ok(())
             })();
@@ -147,6 +159,10 @@ impl Drop for SourceFiles {
             let _ = self.restore();
         }
     }
+}
+
+fn retry<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    retry_fs(FILE_LOCK_ATTEMPTS, FILE_LOCK_RETRY_DELAY, op)
 }
 
 fn destinations(target: &Path, files: &[(String, Vec<u8>)]) -> Result<Vec<PathBuf>, String> {
@@ -351,6 +367,45 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(&backups[0]).unwrap(), b"old dll");
         drop(locked);
+    }
+
+    #[test]
+    fn rollback_waits_for_a_briefly_locked_core() {
+        let directory = TestDirectory::new();
+        let target = directory.0.join("sing-box.exe");
+        std::fs::write(&target, b"old core").unwrap();
+        let transaction = SourceFiles::replace(&target, &new_files()).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            drop(locked);
+        });
+
+        transaction.rollback().unwrap();
+        release.join().unwrap();
+
+        assert_eq!(std::fs::read(target).unwrap(), b"old core");
+        directory.assert_no_temporary_files();
+    }
+
+    #[test]
+    fn previous_core_is_saved_next_to_the_target() {
+        let directory = TestDirectory::new();
+        let target = directory.0.join("custom-core.exe");
+        std::fs::write(&target, b"new core").unwrap();
+        for bytes in [b"first", b"later"] {
+            SourceFiles::save_backup(&target, bytes).unwrap();
+            assert_eq!(
+                std::fs::read(directory.0.join("custom-core.exe.bak")).unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(std::fs::read(target).unwrap(), b"new core");
+        directory.assert_no_temporary_files();
     }
 
     #[test]

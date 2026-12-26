@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::root::{self, SERVICE_HOME, quote};
 
 use super::{
-    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateResult, TargetArch, TargetOs,
-    UPDATE_LOCK, core_asset_hash, emit_progress, prepare_core, verify_archive,
+    AssetTarget, CORE_PROGRESS_EVENT, CoreUpdateInfo, CoreUpdateOutcome, CoreUpdateResult, TargetArch,
+    TargetOs, emit_progress, prepare_core, verify_archive,
 };
 
 pub(super) use crate::root::fs::sha256 as core_file_hash;
@@ -177,12 +177,26 @@ async fn start_verified() -> Result<(), String> {
     Ok(())
 }
 
+fn backup_script(target: &str, backup: &str, was_running: bool) -> String {
+    let missing = if was_running {
+        "echo '正在运行的原核心文件不存在，已取消更新'; exit 1"
+    } else {
+        "exit 0"
+    };
+    format!(
+        "set -e\n[ -f {target} ] || {{ {missing}; }}\n[ ! -d {backup} ] || exit 1\ntmp=$(mktemp {backup}.XXXXXX)\ntrap 'rm -f \"$tmp\"' EXIT\ncp -f {target} \"$tmp\"\nchmod 755 \"$tmp\"\nmv -f \"$tmp\" {backup}",
+        target = quote(target),
+        backup = quote(backup),
+    )
+}
+
 async fn swap_core(
     app: &super::UpdateContext,
     staged: &Path,
     target: &str,
     pending: &str,
-) -> Result<(String, bool), String> {
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
     use crate::commands::service;
 
     emit_progress(app, CORE_PROGRESS_EVENT, "verify", 0, 0);
@@ -194,18 +208,23 @@ async fn swap_core(
     ))
     .await
     .map_err(|e| format!("下载的核心无法运行：{e}"))?;
-    let version = version_line.lines().next().ok_or("未能读取新核心版本")?.to_string();
+    let version = super::version_line(&version_line)?;
     let status = service::query_status().await?;
     let was_running = match status.state.as_str() {
         "running" => true,
         "stopped" | "not_installed" => false,
         _ => return Err("无法确认原核心状态，已取消替换".into()),
     };
+    let start = was_running && !stop_core;
+    let mut warning = None;
     if status.state != "not_installed" {
         emit_progress(app, CORE_PROGRESS_EVENT, "check", 0, 0);
-        crate::android_config::check_staged_core(pending.into(), target.into())
-            .await
-            .map_err(|e| format!("新核心配置校验失败，原核心未变更：{e}"))?;
+        let check =
+            crate::android_config::check_staged_core(pending.into(), target.into()).await?;
+        match super::accept_config_check(check, was_running, stop_core) {
+            Ok(notice) => warning = notice,
+            Err(reason) => return Ok(CoreUpdateOutcome::Blocked(reason)),
+        }
     }
     if let Some(cancel) = &app.cancel {
         cancel.lock_for_replace()?;
@@ -218,10 +237,10 @@ async fn swap_core(
     let t = quote(target);
     let b = quote(&backup);
     let p = quote(pending);
+    root::run_async(backup_script(target, &backup, was_running))
+        .await
+        .map_err(|e| format!("备份原核心失败：{e}"))?;
     if was_running {
-        root::run_async(format!("set -e\ncp -f {t} {b}\nchmod 755 {b}"))
-            .await
-            .map_err(|e| format!("备份原核心失败：{e}"))?;
         service::stop().await?;
     }
     let replace = root::run_async(format!(
@@ -235,8 +254,12 @@ async fn swap_core(
         }
         return Err(format!("替换核心失败：{e}"));
     }
-    if !was_running {
-        return Ok((version, false));
+    if !start {
+        return Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+            version,
+            restarted: false,
+            warning,
+        }));
     }
     emit_progress(app, CORE_PROGRESS_EVENT, "restart", 0, 0);
     if let Err(reason) = start_verified().await {
@@ -253,43 +276,30 @@ async fn swap_core(
         return Err(format!("新核心启动失败，已恢复旧版本并确认运行：{reason}"));
     }
     let _ = root::run_async(format!("rm -f {b}")).await;
-    Ok((version, true))
+    Ok(CoreUpdateOutcome::Installed(CoreUpdateResult {
+        version,
+        restarted: true,
+        warning: None,
+    }))
 }
 
-pub async fn perform_core_update(
-    app: super::UpdateContext,
+pub(super) async fn install_core(
+    app: &super::UpdateContext,
     info: &CoreUpdateInfo,
     mirror: &Option<String>,
-    singbox_path: String,
-) -> Result<CoreUpdateResult, String> {
-    core_asset_hash(&info.asset_digest)?;
+    target: &str,
+    stop_core: bool,
+) -> Result<CoreUpdateOutcome, String> {
     if !root::enabled() {
         return Err("核心更新需要启用 root 模式".into());
     }
-    let _guard = UPDATE_LOCK
-        .try_lock()
-        .map_err(|_| "更新正在进行中".to_string())?;
-
-    let target = singbox_path.trim().to_string();
-    if target.is_empty() {
-        return Err("请先在服务配置中设置 sing-box 路径".into());
-    }
-
-    let staging = app.directory.join("core-update");
-    let cleanup = |msg: String| {
-        let _ = std::fs::remove_dir_all(&staging);
-        msg
-    };
-
-    prepare_core(&app, info, mirror).await.map_err(cleanup)?;
+    prepare_core(app, info, mirror).await?;
 
     let pending = format!("{SERVICE_HOME}/.staging/{CORE_NAME}");
-    let staged = staging.join("files").join(CORE_NAME);
-    let result = swap_core(&app, &staged, &target, &pending).await;
+    let staged = app.directory.join("core-update").join("files").join(CORE_NAME);
+    let result = swap_core(app, &staged, target, &pending, stop_core).await;
     let _ = root::run_async(format!("rm -f {}", quote(&pending))).await;
-    let _ = std::fs::remove_dir_all(&staging);
-    let (version, restarted) = result?;
-    Ok(CoreUpdateResult { version, restarted })
+    result
 }
 
 #[cfg(test)]
@@ -297,6 +307,25 @@ mod tests {
     use super::super::STAGED_ASSET_FILE;
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn running_core_requires_a_fresh_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sing-box");
+        let backup = dir.path().join("sing-box.bak");
+        let save = |running| {
+            let script = backup_script(target.to_str().unwrap(), backup.to_str().unwrap(), running);
+            std::process::Command::new("sh").args(["-c", &script]).output().unwrap().status.success()
+        };
+        std::fs::write(&backup, b"stale").unwrap();
+        assert!(!save(true));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"stale");
+        assert!(save(false));
+        std::fs::write(&target, b"current").unwrap();
+        assert!(save(true));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"current");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn extracts_only_the_core_binary_from_a_verified_archive() {

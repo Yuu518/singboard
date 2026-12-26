@@ -206,6 +206,15 @@ pub(crate) async fn run_singbox_check(
     config_path: &str,
     working_dir: Option<&str>,
 ) -> Result<String, String> {
+    check_config(singbox_path, config_path, working_dir).await??;
+    Ok("Configuration is valid".into())
+}
+
+pub(crate) async fn check_config(
+    singbox_path: &str,
+    config_path: &str,
+    working_dir: Option<&str>,
+) -> Result<Result<(), String>, String> {
     if singbox_path.trim().is_empty() {
         return Err("未在工作目录中找到 sing-box 核心".into());
     }
@@ -220,14 +229,25 @@ pub(crate) async fn run_singbox_check(
         .filter(|dir| !dir.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| parent(config_path).to_string());
-    root::run_async(format!(
-        "[ -f {core} ] || {{ echo 'sing-box 核心不存在: '{core}; exit 1; }}\n[ -f {config} ] || {{ echo '配置文件不存在: '{config}; exit 1; }}\ncd {cwd} || exit 1\ntimeout 60 {core} check -c {config} --disable-color",
+    let script = format!(
+        "[ -f {core} ] || {{ echo 'sing-box 核心不存在: '{core}; exit 125; }}\n[ -f {config} ] || {{ echo '配置文件不存在: '{config}; exit 125; }}\ncd {cwd} || exit 125\ntimeout 60 {core} check -c {config} --disable-color",
         core = quote(singbox_path),
         cwd = quote(&cwd),
         config = quote(config_path)
-    ))
-    .await
-    .map(|_| "Configuration is valid".to_string())
+    );
+    let (code, output) = tokio::task::spawn_blocking(move || root::exec(&script))
+        .await
+        .map_err(|e| e.to_string())??;
+    check_result(code, String::from_utf8_lossy(&output).trim())
+}
+
+fn check_result(code: i32, detail: &str) -> Result<Result<(), String>, String> {
+    match code {
+        0 => Ok(Ok(())),
+        1 if !detail.is_empty() => Ok(Err(detail.into())),
+        _ if detail.is_empty() => Err(format!("sing-box 校验进程退出（退出码 {code}）")),
+        _ => Err(format!("sing-box 校验失败（退出码 {code}）：{detail}")),
+    }
 }
 
 pub async fn validate_config(
@@ -241,6 +261,16 @@ pub async fn validate_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_config_rejections_can_be_overridden() {
+        assert_eq!(check_result(0, ""), Ok(Ok(())));
+        assert_eq!(check_result(1, "unknown field"), Ok(Err("unknown field".into())));
+        assert!(check_result(1, "").is_err());
+        for code in [124, 125, 126, 127, 137, 139] {
+            assert!(check_result(code, "check failed").is_err());
+        }
+    }
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()

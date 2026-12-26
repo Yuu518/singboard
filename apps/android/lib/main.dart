@@ -4048,8 +4048,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                 onProbeRoot: probe,
                 onRootAction: rootOperation,
                 onCoreUpdate: (outcome) {
-                  if (outcome.restarted == true) {
+                  if (outcome.installed) {
                     unawaited(_sampleRoot(force: true));
+                  }
+                  if (outcome.restarted == true) {
                     unawaited(readSummary());
                   }
                   unawaited(loadPreferences());

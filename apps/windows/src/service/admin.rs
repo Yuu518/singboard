@@ -56,6 +56,12 @@ pub enum Operation {
         staging: PathBuf,
         target: PathBuf,
         files: Vec<(String, String)>,
+        stop_core: bool,
+    },
+    SyncCore {
+        service: String,
+        direction: runtime::CoreSync,
+        files: Vec<(String, String)>,
     },
     ReplacePanel {
         source: PathBuf,
@@ -284,18 +290,15 @@ fn validate(request: &Request) -> Result<(), String> {
             staging,
             target,
             files,
+            ..
         } => {
             absolute(staging)?;
             absolute(target)?;
-            if files.is_empty()
-                || files.iter().any(|(name, hash)| {
-                    !valid_asset_name(name)
-                        || hash.len() != 64
-                        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                return Err("无效的更新文件清单".into());
-            }
+            validate_files(files)?;
+            Some(service)
+        }
+        Operation::SyncCore { service, files, .. } => {
+            validate_files(files)?;
             Some(service)
         }
         Operation::ReplacePanel {
@@ -313,6 +316,19 @@ fn validate(request: &Request) -> Result<(), String> {
     };
     if service.is_some_and(|name| !valid_service(name)) {
         return Err("无效的服务名称".into());
+    }
+    Ok(())
+}
+
+fn validate_files(files: &[(String, String)]) -> Result<(), String> {
+    if files.is_empty()
+        || files.iter().any(|(name, hash)| {
+            !valid_asset_name(name)
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err("无效的更新文件清单".into());
     }
     Ok(())
 }
@@ -336,11 +352,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
         Operation::Start { service } => {
             super::managed::start_with_snapshot(&data_dir, &service, &user_sid, false)?
         }
-        Operation::Stop { service } => {
-            if !super::install::stop_core_via_daemon(&service)? {
-                scm::stop_service(&service)?;
-            }
-        }
+        Operation::Stop { service } => super::install::stop_core(&service)?,
         Operation::Restart { service } => {
             super::managed::start_with_snapshot(&data_dir, &service, &user_sid, true)?
         }
@@ -421,6 +433,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             staging,
             target,
             files,
+            stop_core,
         } => {
             use sha2::{Digest, Sha256};
             let mut verified = Vec::new();
@@ -440,10 +453,21 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             } else {
                 service
             };
-            return runtime::apply_update(
-                &user_sid, &service, &target, &verified, &progress,
-            )
-            .map(Value::Bool);
+            let report = runtime::apply_update(
+                &user_sid, &service, &target, &verified, stop_core, &progress,
+            )?;
+            return serde_json::to_value(report).map_err(|e| e.to_string());
+        }
+        Operation::SyncCore {
+            service,
+            direction,
+            files,
+        } => {
+            if service != super::SERVICE_NAME {
+                return Err("请先同步旧版服务组件".into());
+            }
+            let report = runtime::sync_core(&user_sid, &service, direction, &files, &progress)?;
+            return serde_json::to_value(report).map_err(|e| e.to_string());
         }
         Operation::ReplacePanel {
             source,

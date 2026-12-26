@@ -313,11 +313,15 @@ class CoreUpdateOutcome {
   CoreUpdateOutcome.fromReply(Map reply)
     : text = reply['text'] as String? ?? '',
       version = reply['version'] as String?,
-      restarted = reply['restarted'] as bool?;
+      restarted = reply['restarted'] as bool?,
+      warning = reply['warning'] as String?,
+      blocked = reply['blocked'] as String?;
 
   final String text;
   final String? version;
   final bool? restarted;
+  final String? warning;
+  final String? blocked;
 
   bool get installed => version != null && restarted != null;
 }
@@ -326,10 +330,12 @@ class _CoreUpdateDoneBody extends StatelessWidget {
   const _CoreUpdateDoneBody({
     required this.version,
     required this.restarted,
+    required this.warning,
     required this.onClose,
   });
   final String version;
   final bool restarted;
+  final String? warning;
   final VoidCallback onClose;
 
   @override
@@ -359,6 +365,10 @@ class _CoreUpdateDoneBody extends StatelessWidget {
             '核心已自动重启。',
             style: TextStyle(fontSize: 12, color: c.muted),
           ),
+        ],
+        if (warning case final String text) ...[
+          const SizedBox(height: 6),
+          Text(text, style: TextStyle(fontSize: 12, color: c.error)),
         ],
         const SizedBox(height: 14),
         SizedBox(
@@ -435,6 +445,7 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
   int total = 0;
   String progress = '正在准备核心更新…';
   String error = '';
+  bool blocked = false;
   CoreUpdateOutcome? completed;
   Timer? timer;
 
@@ -503,14 +514,22 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
     });
     try {
       final reply = await configRequest(widget.dir, 'tool', {
-        'action': 'core_check',
+        'action': blocked ? 'core_stop_update' : 'core_check',
         'values': widget.values,
         'ticket': widget.ticket,
       }) as Map;
       timer?.cancel();
       if (!mounted) return;
       final outcome = CoreUpdateOutcome.fromReply(reply);
-      if (outcome.installed) {
+      if (outcome.blocked case final String reason) {
+        setState(() {
+          busy = false;
+          cancelling = false;
+          cancellable = false;
+          blocked = true;
+          error = reason;
+        });
+      } else if (outcome.installed) {
         setState(() {
           busy = false;
           completed = outcome;
@@ -554,6 +573,7 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                 ? _CoreUpdateDoneBody(
                     version: done.version!,
                     restarted: done.restarted!,
+                    warning: done.warning,
                     onClose: () => Navigator.pop(context),
                   )
                 : Column(
@@ -605,6 +625,8 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                 Text(
                   busy
                       ? progress
+                      : blocked
+                      ? '核心未更新，仍在使用原版本。新版本可能不再支持当前配置中的部分字段，可以先停止核心并完成更新，修改配置后再启动。已下载的文件会直接使用。'
                       : '如果核心正在运行，更新时会暂时停止服务，替换后自动重启。',
                   style: TextStyle(fontSize: 14, color: c.muted),
                 ),
@@ -647,7 +669,11 @@ class _CoreUpdateDialogState extends State<_CoreUpdateDialog> {
                       ),
                       FilledButton(
                         onPressed: busy ? null : _confirm,
-                        child: Text(busy ? '更新中…' : '立即更新'),
+                        child: Text(
+                          busy
+                              ? '更新中…'
+                              : (blocked ? '停止核心并更新' : '立即更新'),
+                        ),
                       ),
                     ],
                   ),
