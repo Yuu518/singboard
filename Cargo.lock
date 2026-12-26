@@ -6714,7 +6714,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-core"
-version = "5.2.8"
+version = "5.2.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6747,7 +6747,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-gpui"
-version = "5.2.8"
+version = "5.2.9"
 dependencies = [
  "anyhow",
  "embed-resource",
