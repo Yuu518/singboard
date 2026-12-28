@@ -235,7 +235,7 @@ impl Render for Overview {
     }
 }
 
-fn close_window(window: &Window, cx: &mut App) {
+fn close_window(window: &mut Window, cx: &mut App) {
     let _ = window_state::save(window.window_bounds());
     if maintenance::preferences()
         .ok()
@@ -244,7 +244,7 @@ fn close_window(window: &Window, cx: &mut App) {
     {
         visibility(window, false)
     } else {
-        editor::quit(cx)
+        editor::quit_in_window(window, cx)
     }
 }
 

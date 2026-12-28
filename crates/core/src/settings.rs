@@ -42,6 +42,8 @@ pub struct Settings {
     pub expanded_proxy_groups: Vec<String>,
     pub tailscale_collapsed_groups: Vec<String>,
     pub native_root_enabled: bool,
+    #[cfg(any(target_os = "android", test))]
+    pub root_install_pending: bool,
     pub github_token: String,
     pub setup_completed: bool,
     pub core_update_source: String,

@@ -159,11 +159,10 @@ async fn detect_installed_version(dir: &Path, target: &Path, fallback: &str) -> 
     #[cfg(windows)]
     let probed = {
         let _ = dir;
-        if target.is_file() {
-            update::platform::probe_core_version(target).await.ok()
-        } else {
-            None
+        if !target.is_file() {
+            return None;
         }
+        update::platform::probe_core_version(target).await.ok()
     };
     #[cfg(target_os = "android")]
     let probed = if !target.as_os_str().is_empty()
@@ -172,9 +171,13 @@ async fn detect_installed_version(dir: &Path, target: &Path, fallback: &str) -> 
             .is_some_and(|prefs| prefs.native_root_enabled)
     {
         crate::root::set_enabled(true);
+        let path = target.to_owned();
+        if !tokio::task::spawn_blocking(move || crate::root::fs::is_file(&path)).await.ok()? {
+            return None;
+        }
         update::platform::probe_core_version(target).await.ok()
     } else {
-        None
+        return None;
     };
     #[cfg(not(any(windows, target_os = "android")))]
     let probed: Option<String> = {
@@ -420,6 +423,14 @@ mod tests {
             asset_size: 6,
             asset_digest: format!("sha256:{:x}", Sha256::digest(b"MZnew!")),
         };
+        for version in ["1.14.4", "1.14.5"] {
+            let mut remote = values.clone();
+            remote.insert("installed".into(), version.into());
+            let reply = handle_release(dir.path(), "example/core", &remote, info.clone(), None, None, UpdateOptions::default())
+                .await
+                .unwrap();
+            assert!(reply.ticket.is_some() && !reply.text.contains("重新安装"));
+        }
         for (bytes, reinstall) in [(b"MZold!", true), (b"MZnew!", false)] {
             std::fs::write(&core, bytes).unwrap();
             let reply = handle_release(dir.path(), "example/core", &values, info.clone(), None, None, UpdateOptions::default())

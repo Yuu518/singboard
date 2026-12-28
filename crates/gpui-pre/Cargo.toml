@@ -9,9 +9,9 @@ name = "gpui"
 path = "lib.rs"
 
 [dependencies]
-gpui.workspace = true
+gpui_fast = { package = "gpui-fast", version = "=0.1.22", default-features = false }
 
 [features]
-default = ["gpui/default"]
-inspector = ["gpui/inspector"]
-test-support = ["gpui/test-support"]
+default = ["gpui_fast/default"]
+inspector = ["gpui_fast/inspector"]
+test-support = ["gpui_fast/test-support"]

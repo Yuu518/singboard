@@ -18,6 +18,13 @@ pub struct ServiceCandidate {
     pub url: String,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Recipient {
+    binding: String,
+    endpoint: String,
+    peer: String,
+}
+
 #[derive(Clone)]
 pub struct PeerItem {
     pub stable_id: String,
@@ -30,6 +37,7 @@ pub struct PeerItem {
 
 #[derive(Clone)]
 pub struct EndpointPeers {
+    pub binding_id: String,
     pub endpoint_tag: String,
     pub peers: Vec<PeerItem>,
 }
@@ -80,7 +88,7 @@ fn peer_display_name(peer: &Value) -> String {
     peer["stableId"].as_str().unwrap_or("未命名").to_owned()
 }
 
-fn parse_endpoints(snap: &Value, last_peer: Option<&str>) -> Vec<EndpointPeers> {
+fn parse_endpoints(snap: &Value, last_peer: Option<&Recipient>, binding_id: &str) -> Vec<EndpointPeers> {
     let mut result = Vec::new();
     let Some(eps) = snap["endpoints"].as_array() else {
         return result;
@@ -138,7 +146,9 @@ fn parse_endpoints(snap: &Value, last_peer: Option<&str>) -> Vec<EndpointPeers> 
                     os: p["os"].as_str().unwrap_or_default().to_owned(),
                     primary_ip,
                     online: is_online,
-                    is_last: last_peer == Some(stable_id),
+                    is_last: last_peer.is_some_and(|last| {
+                        last.binding == binding_id && ep["endpointTag"] == last.endpoint.as_str() && last.peer == stable_id
+                    }),
                 };
                 if is_online {
                     online.push(item);
@@ -154,6 +164,7 @@ fn parse_endpoints(snap: &Value, last_peer: Option<&str>) -> Vec<EndpointPeers> 
         let mut peers = online;
         peers.extend(offline);
         result.push(EndpointPeers {
+            binding_id: binding_id.into(),
             endpoint_tag: ep["endpointTag"].as_str().unwrap_or_default().to_owned(),
             peers,
         });
@@ -210,24 +221,23 @@ pub fn load_tailscale_targets(dir: PathBuf, requested_service: Option<String>) -
                 error: String::new(),
             };
         }
-        if let Err(e) = api
-            .execute(ApiCommand::Connect {
-                service_tag: chosen.clone().filter(|s| !s.is_empty()),
-            })
-            .await
-        {
-            return LoadResult {
+        let binding = match api.execute(ApiCommand::ConnectShare {
+            service_tag: chosen.clone(),
+            expected_binding: None,
+        }).await {
+            Ok(result) => result,
+            Err(e) => return LoadResult {
                 services: discovered,
                 selected_service: chosen,
                 endpoints: Vec::new(),
                 error: e.message,
-            };
-        }
+            },
+        };
         match api.execute(ApiCommand::Status).await {
             Ok(snap) => LoadResult {
                 services: discovered,
                 selected_service: chosen,
-                endpoints: parse_endpoints(&snap, last_peer.as_deref()),
+                endpoints: parse_endpoints(&snap, last_peer.as_ref(), binding["bindingId"].as_str().unwrap_or_default()),
                 error: String::new(),
             },
             Err(e) => LoadResult {
@@ -245,12 +255,15 @@ fn upload_files(
     target: &popup::SelectedTarget,
     paths: Vec<PathBuf>,
 ) -> Result<(), String> {
-    let service_tag = target.service_tag.clone().filter(|s| !s.is_empty());
+    let service_tag = target.service_tag.clone();
     let endpoint_tag = Some(target.endpoint_tag.clone()).filter(|s| !s.is_empty());
     let peer_stable_id = target.peer.stable_id.clone();
     singboard_core::runtime().block_on(async move {
         let mut api = ServiceApi::new(dir);
-        api.execute(ApiCommand::Connect { service_tag })
+        api.execute(ApiCommand::ConnectShare {
+            service_tag,
+            expected_binding: Some(target.binding_id.clone()),
+        })
             .await
             .map_err(|e| e.message)?;
         let opened = api
@@ -298,7 +311,6 @@ fn run_with_paths(paths: Vec<PathBuf>, anchor: Option<POINT>) -> Result<(), Stri
     let Some(target) = popup::pick_target(dir.clone(), &files, anchor)? else {
         return Ok(());
     };
-    registry::save_last_peer_id(&target.peer.stable_id);
 
     let count = files.len();
     let peer_name = target.peer.display_name.clone();
@@ -306,6 +318,11 @@ fn run_with_paths(paths: Vec<PathBuf>, anchor: Option<POINT>) -> Result<(), Stri
 
     match upload_files(dir, &target, files) {
         Ok(()) => {
+            registry::save_last_peer_id(&Recipient {
+                binding: target.binding_id.clone(),
+                endpoint: target.endpoint_tag.clone(),
+                peer: target.peer.stable_id.clone(),
+            });
             notifier.notify(
                 "Taildrop 发送成功",
                 &format!("已发送 {count} 个文件到 {peer_name}"),
@@ -402,7 +419,10 @@ mod tests {
             }]
         });
 
-        let eps = parse_endpoints(&snap, Some("online-b"));
+        let last = super::Recipient { binding: "test".into(), endpoint: "default-TS".into(), peer: "online-b".into() };
+        let other = parse_endpoints(&snap, Some(&last), "other");
+        assert!(!other[0].peers.iter().any(|p| p.is_last));
+        let eps = parse_endpoints(&snap, Some(&last), "test");
         assert_eq!(eps.len(), 1);
         let ids: Vec<&str> = eps[0].peers.iter().map(|p| p.stable_id.as_str()).collect();
         assert_eq!(ids, vec!["online-b", "online-a", "shared-1", "offline-1"]);

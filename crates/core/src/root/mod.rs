@@ -172,6 +172,33 @@ impl Drop for Shell {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct SetupSession {
+    restore_disabled: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl SetupSession {
+    pub(crate) fn begin() -> Self {
+        let restore_disabled = !enabled();
+        set_enabled(true);
+        Self { restore_disabled }
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.restore_disabled = false;
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Drop for SetupSession {
+    fn drop(&mut self) {
+        if self.restore_disabled {
+            set_enabled(false);
+        }
+    }
+}
+
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -299,12 +326,27 @@ pub fn quote(value: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn test_shell() -> String {
+    if cfg!(windows) {
+        for path in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            if path.join("git.exe").is_file() {
+                let shell = path.join("../bin/sh.exe");
+                if shell.is_file() {
+                    return shell.display().to_string();
+                }
+            }
+        }
+    }
+    "sh".into()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn shell_protocol_keeps_output_exit_codes_and_session_state() {
-        let Ok(mut shell) = Shell::spawn_program("sh") else {
+        let Ok(mut shell) = Shell::spawn_program(&test_shell()) else {
             return;
         };
         let wait = Duration::from_secs(30);
@@ -329,7 +371,7 @@ mod tests {
 
     #[test]
     fn stalled_command_times_out_and_the_shell_is_released_without_blocking() {
-        let Ok(mut shell) = Shell::spawn_program("sh") else {
+        let Ok(mut shell) = Shell::spawn_program(&test_shell()) else {
             return;
         };
         let started = Instant::now();
@@ -337,5 +379,19 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         drop(shell);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn setup_keeps_authorized_shell_only_after_commit() {
+        let shell = Shell::spawn_program(&test_shell()).unwrap();
+        let pid = shell.child.as_ref().unwrap().id();
+        *SHELL.lock().unwrap() = Some(shell);
+        let session = SetupSession::begin();
+        session.commit();
+        let current = SHELL.lock().unwrap().as_ref().and_then(|s| s.child.as_ref().map(Child::id));
+        set_enabled(false);
+        assert_eq!(current, Some(pid));
+        drop(SetupSession::begin());
+        assert!(!enabled());
     }
 }

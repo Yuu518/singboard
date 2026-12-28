@@ -52,6 +52,7 @@ const STATUS_HEIGHT_DP: i32 = 58;
 const PAD_DP: i32 = 10;
 
 pub struct SelectedTarget {
+    pub binding_id: String,
     pub service_tag: Option<String>,
     pub endpoint_tag: String,
     pub peer: PeerItem,
@@ -340,6 +341,7 @@ impl PopupState {
             return;
         };
         self.chosen = Some(SelectedTarget {
+            binding_id: ep.binding_id.clone(),
             service_tag: self.selected_service.clone(),
             endpoint_tag: ep.endpoint_tag.clone(),
             peer,

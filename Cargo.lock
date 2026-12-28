@@ -6724,6 +6724,7 @@ dependencies = [
  "libc",
  "prost",
  "protox",
+ "regex",
  "reqwest",
  "semver",
  "serde",
@@ -6773,7 +6774,7 @@ dependencies = [
 
 [[package]]
 name = "singboard-service"
-version = "2.0.3"
+version = "2.0.6"
 dependencies = [
  "embed-resource",
  "serde",

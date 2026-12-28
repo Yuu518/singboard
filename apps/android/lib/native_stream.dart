@@ -1,9 +1,20 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io' show InternetAddress;
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+
+bool usesLocalRoot(String endpoint, Map<String, dynamic> preferences) =>
+    preferences['nativeRootEnabled'] == true && isLocalEndpoint(endpoint);
+
+bool isLocalEndpoint(String endpoint) {
+  final host = Uri.tryParse(endpoint)?.host;
+  if (host == null || host.isEmpty) return false;
+  return host.toLowerCase() == 'localhost' ||
+      (InternetAddress.tryParse(host)?.isLoopback ?? false);
+}
 
 final _library = DynamicLibrary.open('libsingboard_core.so');
 final _open = _library
@@ -328,4 +339,25 @@ Future<dynamic> configRequest(
       return result['data'];
     }),
   );
+}
+
+Future<Map<String, dynamic>> registrationPreferences(
+  String action,
+  Map<String, dynamic> previous,
+  Future<Map<String, dynamic>> Function() read,
+) async {
+  if (previous['rootInstallPending'] != true ||
+      !const {'root_start', 'root_restart'}.contains(action)) {
+    return previous;
+  }
+  return read();
+}
+
+String serviceTarget(Map<String, dynamic> prefs) {
+  final apis = (prefs['clashApis'] as List? ?? const []).whereType<Map>();
+  final api = apis.where((a) => a['id'] == prefs['activeClashApiId']).firstOrNull ?? apis.firstOrNull;
+  if (api == null) return '';
+  final manual = api['serviceApi'];
+  final local = manual == null && usesLocalRoot(api['url'] as String? ?? '', prefs);
+  return jsonEncode([api['id'], manual, if (local) prefs['configPath']]);
 }

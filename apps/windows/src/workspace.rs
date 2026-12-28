@@ -208,6 +208,7 @@ pub struct Workspace {
     service_syncing: bool,
     traffic_reconnect: bool,
     service_checked: Option<std::time::Instant>,
+    core_activity: crate::service::CoreActivity,
     service_uptime: Option<(u64, std::time::Instant)>,
     uptime_tick: u64,
     relative_tick: std::time::Instant,
@@ -641,9 +642,15 @@ impl Workspace {
     }
 
     pub fn sync_service(&mut self, cx: &mut Context<Self>) {
-        self.service_syncing = true;
-        let task = singboard_core::runtime().spawn(crate::service::sync());
+        let (ready, starting) = tokio::sync::oneshot::channel();
+        let task = singboard_core::runtime().spawn(crate::service::sync(ready));
         cx.spawn(async move |weak, cx| {
+            if starting.await.is_ok() {
+                let _ = weak.update(cx, |this, cx| {
+                    this.service_syncing = true;
+                    cx.notify();
+                });
+            }
             let result = task.await.map_err(|e| e.to_string()).and_then(|r| r);
             let _ = weak.update(cx, |this, cx| {
                 this.service_syncing = false;
@@ -836,6 +843,7 @@ impl Workspace {
             service_syncing: false,
             traffic_reconnect: false,
             service_checked: None,
+            core_activity: Default::default(),
             service_uptime: None,
             uptime_tick: 0,
             relative_tick: std::time::Instant::now(),
@@ -996,8 +1004,9 @@ impl Workspace {
         }
     }
 
-    fn apply_core_status(&mut self, status: RuntimeStatus) {
-        let RuntimeStatus { state, uptime, error, startup_progress } = status;
+    fn apply_core_status(&mut self, status: RuntimeStatus) -> bool {
+        let activated = self.core_activity.observe(&status);
+        let RuntimeStatus { state, uptime, error, startup_progress, .. } = status;
         self.local_state = state;
         self.startup_progress = startup_progress;
         if error.is_some()
@@ -1011,6 +1020,7 @@ impl Workspace {
         self.service_uptime = uptime.map(|seconds| (seconds, std::time::Instant::now()));
         self.uptime_tick = 0;
         self.service_settled = true;
+        activated
     }
 
     pub fn refresh_local_state(&mut self, cx: &mut Context<Self>) {
@@ -1026,8 +1036,11 @@ impl Workspace {
                 let was_running = this.local_state == CoreState::Running;
                 let status = status.unwrap_or_default();
                 let now_running = status.state == CoreState::Running;
-                this.apply_core_status(status);
+                let activated = this.apply_core_status(status);
                 this.invalidate_if_core_restarted();
+                if activated {
+                    this.refresh_tailscale_target(cx);
+                }
                 if !was_running && now_running {
                     this.reconnect_feeds(cx);
                     this.refresh(cx);
@@ -2162,6 +2175,7 @@ impl Workspace {
             return;
         }
         self.rules_silent_inflight = true;
+        let read = self.rule_browser.begin_read();
         self.last_read = std::time::Instant::now();
         let generation = self.generation;
         let api = self.api.clone();
@@ -2174,12 +2188,15 @@ impl Workspace {
                     return;
                 }
                 this.rules_silent_inflight = false;
+                if !this.rule_browser.current_read(read) {
+                    return;
+                }
                 match result {
                     Ok(data) => {
                         let error_cleared = !this.load_error.is_empty();
                         this.load_error.clear();
                         let changed =
-                            this.apply_rules(data["rules"].as_array().cloned().unwrap_or_default());
+                            this.apply_rules(data["rules"].as_array().cloned().unwrap_or_default(), cx);
                         if changed || error_cleared {
                             cx.notify();
                         }
@@ -2249,6 +2266,9 @@ impl Workspace {
                 return;
             }
             self.refreshing = true;
+            if matches!(command, Command::Rules) {
+                self.rule_browser.begin_read();
+            }
         } else if is_exclusive_action {
             if self.busy {
                 return;
@@ -2290,14 +2310,14 @@ impl Workspace {
         }
         let generation = self.generation;
         let endpoint_generation = self.endpoint_generation;
-        let is_exit_mutation = matches!(command, Command::Select { .. } | Command::SetMode { .. });
+        let is_endpoint_mutation = matches!(command, Command::Select { .. } | Command::SetMode { .. } | Command::ToggleRule { .. });
         let api = self.api.clone();
         let request = command.clone();
         let task = singboard_core::runtime().spawn(async move { api.execute(request).await });
         cx.spawn(async move |weak, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
-                if is_exit_mutation {
+                if is_endpoint_mutation {
                     if this.endpoint_generation != endpoint_generation {
                         return;
                     }
@@ -2318,7 +2338,9 @@ impl Workspace {
                     Err(error) => {
                         match &command {
                             Command::Proxies => this.groups.clear(),
-                            Command::Rules => this.rules.clear(),
+                            Command::Rules => {
+                                this.apply_rules(Vec::new(), cx);
+                            }
                             Command::ProxyProviders | Command::RuleProviders => {
                                 this.providers.clear()
                             }
@@ -2356,11 +2378,11 @@ impl Workspace {
                         }
                         Command::Rules => {
                             let _ = this
-                                .apply_rules(data["rules"].as_array().cloned().unwrap_or_default());
+                                .apply_rules(data["rules"].as_array().cloned().unwrap_or_default(), cx);
                         }
                         Command::ToggleRule { uuid } => {
                             this.rule_browser.toggling.remove(&uuid);
-                            if this.rule_browser.toggling.is_empty() {
+                            if this.page == Page::Rules && this.rule_browser.toggling.is_empty() {
                                 this.refresh(cx);
                             }
                         }
@@ -2596,6 +2618,9 @@ impl Workspace {
                     }
                     Ok(None) => {
                         if this.is_provider_page(proxies) {
+                            if !proxies {
+                                this.schedule_rule_search(cx);
+                            }
                             this.refresh(cx);
                         }
                     }
@@ -2689,6 +2714,9 @@ impl Workspace {
                 state.all = None;
                 state.updating.clear();
                 if any_succeeded {
+                    if !proxies && this.page == Page::Rules {
+                        this.schedule_rule_search(cx);
+                    }
                     this.refresh_providers_coalesced(proxies, endpoint_generation, true, cx);
                 }
                 if !failures.is_empty() {
@@ -3331,7 +3359,9 @@ impl Workspace {
                 }
                 Page::Rules => {
                     if self.show_providers {
-                        query.is_empty() || self.rule_browser.matched.contains(&self.providers[i].0)
+                        query.is_empty()
+                            || self.providers[i].0.to_lowercase().contains(query)
+                            || self.rule_browser.matched.get(&self.providers[i].0).is_some_and(|hit| hit.matched)
                     } else {
                         self.rule_matches_query(i, query)
                     }

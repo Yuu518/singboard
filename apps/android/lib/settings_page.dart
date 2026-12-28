@@ -119,6 +119,7 @@ class _SettingsPageState extends State<SettingsPage>
   Map<String, dynamic>? _dnsAnswer;
   bool _showDnsHistory = false;
   bool? _newApi, _boot;
+  bool _bootPaused = false;
   String _protocol = 'http';
   String _serviceProtocol = 'http';
 
@@ -174,9 +175,12 @@ class _SettingsPageState extends State<SettingsPage>
         widget.preferences['activeClashApiId']) {
       _newApi = null;
     }
-    if (old.preferences['nativeRootEnabled'] !=
-        widget.preferences['nativeRootEnabled']) {
+    if (old.preferences['nativeRootEnabled'] != widget.preferences['nativeRootEnabled'] ||
+        old.preferences['rootInstallPending'] != widget.preferences['rootInstallPending'] ||
+        old.preferences['workingDir'] != widget.preferences['workingDir'] ||
+        old.preferences['singboxPath'] != widget.preferences['singboxPath']) {
       _boot = null;
+      _bootPaused = false;
       if (widget.preferences['nativeRootEnabled'] == true) _loadBoot();
     }
   }
@@ -745,15 +749,23 @@ class _SettingsPageState extends State<SettingsPage>
     }
   }
 
+  int _bootGeneration = 0;
+
   Future<void> _loadBoot() async {
+    final epoch = ++_bootGeneration;
     try {
       final value = await configRequest(await configDirectory(), 'tool', {
         'action': 'root_boot_status',
         'values': <String, String>{},
       });
-      if (mounted) setState(() => _boot = value['text'] == 'on');
+      if (mounted && epoch == _bootGeneration && widget.preferences['nativeRootEnabled'] == true) {
+        setState(() {
+          _bootPaused = value['text'] == 'paused';
+          _boot = _bootPaused || value['text'] == 'on';
+        });
+      }
     } catch (e) {
-      if (mounted) {
+      if (mounted && epoch == _bootGeneration && widget.preferences['nativeRootEnabled'] == true) {
         setState(
           () => _messages['root'] = e is StateError ? e.message : e.toString(),
         );
@@ -2574,7 +2586,9 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                     SettingsRow(
                       title: '开机自启动',
-                      subtitle: '通过 /data/adb/service.d 在开机完成后启动核心。',
+                      subtitle: _bootPaused
+                          ? '已暂停，完成新核心登记后恢复。关闭此开关可取消。'
+                          : '通过 /data/adb/service.d 在开机完成后启动核心。',
                       inline: true,
                       trailing: GlassToggle(
                         value: _boot == true,
@@ -2791,7 +2805,7 @@ class _SettingsPageState extends State<SettingsPage>
                 ])),
                 section(const SettingsSectionHeader('更新')),
                 if (root) ...[
-                  section(_coreUpdate(version)),
+                  section(_coreUpdate(isLocalEndpoint(widget.endpoint) ? version : '')),
                   const SizedBox(height: 10),
                 ],
                 section(_panelUpdate(prefs)),

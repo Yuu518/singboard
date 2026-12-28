@@ -1,16 +1,21 @@
 use super::*;
 use gpui_component::scroll::ScrollableElement;
-use singboard_core::commands::srs::{RuleEntry, srs_list_provider, srs_match_provider};
+use singboard_core::commands::rule_lookup::{self, is_destination, parse_condition_items, split_payload_terms, split_raw_values};
+use singboard_core::commands::srs::{ProviderMatch, RuleEntry, srs_list_provider};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 #[derive(Default)]
 pub(super) struct RuleBrowser {
-    pub(super) matched: HashSet<String>,
+    pub(super) matched: HashMap<String, ProviderMatch>,
+    decisions: Vec<Option<bool>>,
+    references: Vec<Vec<String>>,
+    relations: Vec<HashMap<String, bool>>,
     pub(super) toggling: HashSet<String>,
     pub(super) searching: bool,
     pub(super) pre_expanded: bool,
-    criteria: Option<(String, Vec<String>, bool)>,
+    criteria: Option<(String, Vec<String>, bool, u64)>,
+    read_revision: u64,
     status: String,
     search_task: Option<Task<()>>,
     pub(super) detail: Option<RuleDetail>,
@@ -27,6 +32,8 @@ pub(super) struct RuleDetail {
     query: String,
     status: String,
     match_status: String,
+    source_fallback: bool,
+    source: Option<String>,
     pub(super) scroll: UniformListScrollHandle,
     task: Option<Task<()>>,
 }
@@ -37,12 +44,49 @@ pub(super) struct RuleInspect {
     pub(super) scroll: ScrollHandle,
 }
 
-fn rule_paths() -> Result<(String, String, String), String> {
+const SOURCE_NOTICE: &str = "当前按源配置查询，未重启的修改可能与运行中的规则不同";
+
+struct RulePaths {
+    dir: String,
+    config: String,
+    core: String,
+    source_fallback: bool,
+}
+
+fn service_rule_paths(snapshot: crate::service::Snapshot) -> Result<RulePaths, String> {
+    let source_fallback = std::fs::File::open(&snapshot.config).is_err();
+    let config = if source_fallback {
+        let source = if snapshot.config_pending {
+            singboard_core::service_api::running_config(&snapshot.source_config)
+                .ok_or("无法确认待切换前的运行配置")?
+        } else {
+            snapshot.source_config
+        };
+        std::fs::File::open(&source)
+            .map_err(|e| format!("无法读取服务配置及源配置：{e}"))?;
+        source
+    } else {
+        snapshot.config
+    };
+    Ok(RulePaths {
+        dir: snapshot.working_dir,
+        config: config.to_string_lossy().into_owned(),
+        core: snapshot.source_core.to_string_lossy().into_owned(),
+        source_fallback,
+    })
+}
+
+fn rule_paths() -> Result<RulePaths, String> {
+    if let Some(snapshot) = crate::service::snapshot()? {
+        return service_rule_paths(snapshot);
+    }
     let prefs = crate::maintenance::preferences()?;
-    let config = crate::service::snapshot()?
-        .map(|s| s.config.to_string_lossy().into_owned())
-        .unwrap_or(prefs.config_path);
-    Ok((prefs.working_dir, config, prefs.singbox_path))
+    Ok(RulePaths {
+        dir: prefs.working_dir,
+        config: prefs.config_path,
+        core: prefs.singbox_path,
+        source_fallback: false,
+    })
 }
 
 pub(super) fn lookup_query(q: &str) -> bool {
@@ -112,6 +156,135 @@ struct RuleTrace {
     passed: HashSet<usize>,
     shadowed: HashSet<usize>,
     pending: bool,
+}
+
+impl RuleBrowser {
+    pub(super) fn begin_read(&mut self) -> u64 {
+        self.read_revision = self.read_revision.wrapping_add(1);
+        self.read_revision
+    }
+
+    pub(super) fn current_read(&self, revision: u64) -> bool {
+        self.read_revision == revision
+    }
+
+    fn replace_rules(&mut self, current: &mut Vec<Value>, mut next: Vec<Value>) -> bool {
+        if !self.toggling.is_empty() {
+            let pending: HashMap<String, bool> = current
+                .iter()
+                .filter_map(|r| {
+                    let u = rule_uuid(r)?;
+                    self.toggling
+                        .contains(u)
+                        .then(|| (u.to_owned(), is_rule_disabled(r)))
+                })
+                .collect();
+            for r in &mut next {
+                if let Some(u) = rule_uuid(r)
+                    && let Some(&disabled) = pending.get(u)
+                {
+                    r["disabled"] = Value::Bool(disabled);
+                }
+            }
+        }
+        if *current == next {
+            return false;
+        }
+        *current = next;
+        true
+    }
+
+    fn sync_inspect(&mut self, current: &[Value]) -> Option<RuleInspect> {
+        if let Some(inspect) = &mut self.inspect {
+            let index = match rule_uuid(&inspect.rule) {
+                Some(u) => current.iter().position(|r| rule_uuid(r) == Some(u)),
+                None => Some(inspect.index),
+            };
+            if let Some(i) = index && let Some(rule) = current.get(i) {
+                inspect.index = i;
+                inspect.rule = rule.clone();
+            } else {
+                return self.inspect.take();
+            }
+        }
+        None
+    }
+
+    fn update_search(
+        &mut self,
+        current: &mut Vec<Value>,
+        next: Option<Vec<Value>>,
+        criteria: (String, Vec<String>, bool, u64),
+    ) -> (bool, bool) {
+        let changed = next.is_some_and(|next| self.replace_rules(current, next));
+        if !changed && self.criteria.as_ref() == Some(&criteria) {
+            return (false, false);
+        }
+        self.search_task = None;
+        self.status.clear();
+        self.matched.clear();
+        self.decisions.clear();
+        self.references.clear();
+        self.relations.clear();
+        let (query, _, providers, _) = &criteria;
+        self.searching = !query.is_empty() && (*providers || lookup_query(query));
+        self.criteria = Some(criteria);
+        if self.searching {
+            self.status = "正在查找命中的规则提供商…".into();
+        }
+        (changed, self.searching)
+    }
+
+    fn rule_tags(&self, idx: usize, payload: &str) -> Vec<String> {
+        self.references.get(idx).cloned().unwrap_or_else(|| rule_lookup::rule_set_tags(payload, None))
+    }
+
+    fn matches_query(&self, idx: usize, r: &Value, query: &str) -> bool {
+        if ["payload", "type", "proxy", "condition", "route", "chain"]
+            .iter()
+            .any(|key| !r[key].is_null() && r[key].to_string().to_lowercase().contains(query))
+        {
+            return true;
+        }
+        self.decisions.get(idx) == Some(&Some(true))
+            || self.references.get(idx).is_some_and(|tags| {
+                tags.iter().any(|tag| self.matched.get(tag).is_some_and(|hit| hit.matched))
+            })
+    }
+
+    fn trace(&self, rules: &[Value], query: &str) -> RuleTrace {
+        let mut winner = None;
+        let mut passed = HashSet::new();
+        let mut shadowed = HashSet::new();
+        for (i, r) in rules.iter().enumerate() {
+            if is_rule_disabled(r) {
+                continue;
+            }
+            match self.decisions.get(i) {
+                Some(Some(true)) => {}
+                Some(Some(false)) => continue,
+                _ if winner.is_none() && !matches!(parse_rule_action(r), RuleAction::Pass(_)) => break,
+                _ => continue,
+            }
+            let action = parse_rule_action(r);
+            if matches!(action, RuleAction::Pass(_)) {
+                if winner.is_none() {
+                    passed.insert(i);
+                }
+            } else if winner.is_none() {
+                winner = Some(i);
+            } else {
+                shadowed.insert(i);
+            }
+        }
+        RuleTrace {
+            query: query.to_owned(),
+            winner,
+            passed,
+            shadowed,
+            pending: self.searching,
+        }
+    }
 }
 
 fn field_label(key: &str) -> Option<&'static str> {
@@ -246,57 +419,8 @@ fn is_upper_field(key: &str) -> bool {
     matches!(key, "protocol" | "network")
 }
 
-fn parse_condition_items(body: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let key_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if i == key_start || i >= bytes.len() || bytes[i] != b'=' {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            continue;
-        }
-        let key = body[key_start..i].to_owned();
-        i += 1;
-        let val_start = i;
-        if i < bytes.len() && bytes[i] == b'[' {
-            while i < bytes.len() && bytes[i] != b']' {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-        } else {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-        }
-        let val = body[val_start..i].to_owned();
-        if !val.is_empty() {
-            out.push((key, val));
-        }
-    }
-    out
-}
-
-fn split_raw_values(raw: &str) -> Vec<&str> {
-    if raw.starts_with('[') && raw.ends_with(']') {
-        raw[1..raw.len() - 1].split_whitespace().collect()
-    } else {
-        vec![raw]
-    }
-}
-
 fn item_to_clause(key: &str, raw: &str, negated: bool) -> ClausePart {
-    let list = split_raw_values(raw);
+    let list = split_raw_values(key, raw);
     if key == "rule_set" {
         let sets = list
             .into_iter()
@@ -349,7 +473,7 @@ fn item_to_clause(key: &str, raw: &str, negated: bool) -> ClausePart {
     }
 }
 
-fn term_to_clauses(term: &str) -> Vec<ClausePart> {
+fn term_to_clauses(term: &str, relations: Option<&HashMap<String, bool>>) -> Vec<ClausePart> {
     let mut body = term.trim();
     let mut negated = false;
     if let Some(inner) = body.strip_prefix("!(").and_then(|s| s.strip_suffix(')')) {
@@ -359,7 +483,7 @@ fn term_to_clauses(term: &str) -> Vec<ClausePart> {
         body = inner;
     }
     let items = parse_condition_items(body);
-    if items.is_empty() {
+    if items.is_empty() || split_payload_terms(body).len() > 1 {
         return vec![ClausePart::Item {
             negated,
             label: None,
@@ -368,48 +492,41 @@ fn term_to_clauses(term: &str) -> Vec<ClausePart> {
         }];
     }
     let mut out = Vec::new();
-    for (i, (k, v)) in items.into_iter().enumerate() {
+    let grouped = negated && items.len() > 1;
+    if grouped {
+        out.push(ClausePart::Op("非（"));
+    }
+    let (destinations, others): (Vec<_>, Vec<_>) = items.into_iter().partition(|(key, value)| {
+        is_destination(key) || (key == "rule_set" && relations.and_then(|r| r.get(value)) == Some(&true))
+    });
+    let wrap = destinations.len() > 1 && (!grouped || !others.is_empty());
+    let has_destination = !destinations.is_empty();
+    if wrap {
+        out.push(ClausePart::Op("（"));
+    }
+    for (i, (k, v)) in destinations.into_iter().enumerate() {
         if i > 0 {
-            out.push(ClausePart::Op("且"));
+            out.push(ClausePart::Op("或"));
         }
-        out.push(item_to_clause(&k, &v, negated && i == 0));
+        out.push(item_to_clause(&k, &v, negated && !grouped));
+    }
+    if wrap {
+        out.push(ClausePart::Op("）"));
+    }
+    for (i, (k, v)) in others.into_iter().enumerate() {
+        if has_destination || i > 0 {
+            let mixed = has_destination && k == "rule_set" && relations.and_then(|r| r.get(&v)).is_none();
+            out.push(ClausePart::Op(if mixed { "关联" } else { "且" }));
+        }
+        out.push(item_to_clause(&k, &v, negated && !grouped));
+    }
+    if grouped {
+        out.push(ClausePart::Op("）"));
     }
     out
 }
 
-fn split_payload_terms(payload: &str) -> Vec<(Option<&'static str>, &str)> {
-    let mut out = Vec::new();
-    let mut rest = payload.trim();
-    let mut pending_op: Option<&'static str> = None;
-    while !rest.is_empty() {
-        let and_pos = rest.find(" && ");
-        let or_pos = rest.find(" || ");
-        match (and_pos, or_pos) {
-            (Some(a), Some(o)) if a < o => {
-                out.push((pending_op, &rest[..a]));
-                pending_op = Some("且");
-                rest = &rest[a + 4..];
-            }
-            (Some(a), None) => {
-                out.push((pending_op, &rest[..a]));
-                pending_op = Some("且");
-                rest = &rest[a + 4..];
-            }
-            (_, Some(o)) => {
-                out.push((pending_op, &rest[..o]));
-                pending_op = Some("或");
-                rest = &rest[o + 4..];
-            }
-            (None, None) => {
-                out.push((pending_op, rest));
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn parse_condition_clauses(rule: &Value) -> Vec<ClausePart> {
+fn parse_condition_clauses(rule: &Value, relations: Option<&HashMap<String, bool>>) -> Vec<ClausePart> {
     if rule["condition"].as_str() == Some("最终回退") {
         return vec![ClausePart::Final];
     }
@@ -422,180 +539,9 @@ fn parse_condition_clauses(rule: &Value) -> Vec<ClausePart> {
         if let Some(op_str) = op {
             parts.push(ClausePart::Op(op_str));
         }
-        parts.extend(term_to_clauses(term));
+        parts.extend(term_to_clauses(term, relations));
     }
     parts
-}
-
-fn is_private_ip(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(ip) => {
-            ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_unspecified()
-                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
-        }
-        IpAddr::V6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-        }
-    }
-}
-
-fn ip_in_cidr(addr: IpAddr, cidr: &str) -> bool {
-    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
-        return cidr.parse::<IpAddr>().is_ok_and(|net| net == addr);
-    };
-    let Ok(net) = net_str.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix_str.parse::<u32>() else {
-        return false;
-    };
-    match (addr, net) {
-        (IpAddr::V4(a), IpAddr::V4(n)) if prefix <= 32 => {
-            if prefix == 0 {
-                true
-            } else {
-                let mask = !0u32 << (32 - prefix);
-                (u32::from(a) & mask) == (u32::from(n) & mask)
-            }
-        }
-        (IpAddr::V6(a), IpAddr::V6(n)) if prefix <= 128 => {
-            if prefix == 0 {
-                true
-            } else {
-                let mask = !0u128 << (128 - prefix);
-                (u128::from(a) & mask) == (u128::from(n) & mask)
-            }
-        }
-        _ => false,
-    }
-}
-
-fn eval_item_for_lookup(key: &str, raw: &str, q: &str, ip: Option<IpAddr>, matched_sets: &HashSet<String>) -> Option<bool> {
-    let list = split_raw_values(raw);
-    match key {
-        "rule_set" => Some(list.iter().any(|tag| matched_sets.contains(*tag))),
-        "domain" => {
-            if ip.is_some() {
-                return Some(false);
-            }
-            let host = q.trim_end_matches('.');
-            Some(list.iter().any(|v| host.eq_ignore_ascii_case(v.trim_end_matches('.'))))
-        }
-        "domain_suffix" => {
-            if ip.is_some() {
-                return Some(false);
-            }
-            let host = q.trim_end_matches('.').to_ascii_lowercase();
-            Some(list.iter().any(|v| {
-                let suffix = v.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-                !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")))
-            }))
-        }
-        "domain_keyword" => {
-            if ip.is_some() {
-                return Some(false);
-            }
-            let host = q.to_ascii_lowercase();
-            Some(list.iter().any(|v| !v.is_empty() && host.contains(&v.to_ascii_lowercase())))
-        }
-        "ip_cidr" => {
-            let addr = ip?;
-            Some(list.iter().any(|cidr| ip_in_cidr(addr, cidr)))
-        }
-        "ip_is_private" => {
-            let addr = ip?;
-            let expect = raw == "true";
-            Some(is_private_ip(addr) == expect)
-        }
-        "ip_version" => {
-            let addr = ip?;
-            Some(matches!(
-                (addr, raw),
-                (IpAddr::V4(_), "4") | (IpAddr::V6(_), "6")
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn eval_term_for_lookup(term: &str, q: &str, ip: Option<IpAddr>, matched_sets: &HashSet<String>) -> Option<bool> {
-    let mut body = term.trim();
-    let mut negated = false;
-    if let Some(inner) = body.strip_prefix("!(").and_then(|s| s.strip_suffix(')')) {
-        negated = true;
-        body = inner;
-    } else if let Some(inner) = body.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        body = inner;
-    }
-    let items = parse_condition_items(body);
-    if items.is_empty() {
-        return None;
-    }
-    let mut all_known = true;
-    for (k, v) in items {
-        match eval_item_for_lookup(&k, &v, q, ip, matched_sets) {
-            Some(false) => return Some(negated),
-            Some(true) => {}
-            None => all_known = false,
-        }
-    }
-    if all_known {
-        Some(!negated)
-    } else {
-        None
-    }
-}
-
-fn eval_rule_for_lookup(rule: &Value, q: &str, matched_sets: &HashSet<String>) -> bool {
-    if rule["condition"].as_str() == Some("最终回退") {
-        return true;
-    }
-    let payload = rule["payload"].as_str().unwrap_or("").trim();
-    if payload.is_empty() {
-        return true;
-    }
-    let host = q.split_once('/').map_or(q, |(h, _)| h);
-    let ip = host.parse::<IpAddr>().ok();
-    let terms = split_payload_terms(payload);
-    let mut acc: Option<bool> = None;
-    for (op, term) in terms {
-        let val = eval_term_for_lookup(term, q, ip, matched_sets);
-        acc = match (acc, op, val) {
-            (_, None, v) => v,
-            (Some(a), Some("且"), Some(b)) => Some(a && b),
-            (Some(false), Some("且"), None) | (None, Some("且"), Some(false)) => Some(false),
-            (Some(true), Some("且"), None) | (None, Some("且"), Some(true)) => None,
-            (Some(a), Some("或"), Some(b)) => Some(a || b),
-            (Some(true), Some("或"), None) | (None, Some("或"), Some(true)) => Some(true),
-            (Some(false), Some("或"), None) | (None, Some("或"), Some(false)) => None,
-            _ => None,
-        };
-    }
-    acc == Some(true)
-}
-
-pub(super) fn rule_set_tags_from_payload(payload: &str) -> Vec<String> {
-    payload
-        .split("rule_set=")
-        .skip(1)
-        .flat_map(|tail| {
-            let tags = if let Some(rest) = tail.strip_prefix('[') {
-                rest.split(']').next().unwrap_or("")
-            } else {
-                tail.split(|c: char| c.is_whitespace() || matches!(c, ']' | ')'))
-                    .next()
-                    .unwrap_or("")
-            };
-            tags.split_whitespace().map(str::to_owned)
-        })
-        .collect()
 }
 
 fn is_direct_label(label: &str) -> bool {
@@ -976,40 +922,8 @@ impl Workspace {
         }
     }
 
-    pub(super) fn apply_rules(&mut self, mut next: Vec<Value>) -> bool {
-        if !self.rule_browser.toggling.is_empty() {
-            let pending: HashMap<String, bool> = self
-                .rules
-                .iter()
-                .filter_map(|r| {
-                    let u = rule_uuid(r)?;
-                    self.rule_browser
-                        .toggling
-                        .contains(u)
-                        .then(|| (u.to_owned(), is_rule_disabled(r)))
-                })
-                .collect();
-            for r in &mut next {
-                if let Some(u) = rule_uuid(r)
-                    && let Some(&disabled) = pending.get(u)
-                {
-                    r["disabled"] = Value::Bool(disabled);
-                }
-            }
-        }
-        let changed = self.rules != next;
-        self.rules = next;
-        if let Some(inspect) = &mut self.rule_browser.inspect {
-            let updated = if let Some(u) = rule_uuid(&inspect.rule).map(str::to_owned) {
-                self.rules.iter().find(|r| rule_uuid(r) == Some(u.as_str()))
-            } else {
-                self.rules.get(inspect.index)
-            };
-            if let Some(rule) = updated {
-                inspect.rule = rule.clone();
-            }
-        }
-        changed
+    pub(super) fn apply_rules(&mut self, next: Vec<Value>, cx: &mut Context<Self>) -> bool {
+        self.update_rule_search(Some(next), cx)
     }
 
     pub(super) fn rule_matches_query(&self, idx: usize, query: &str) -> bool {
@@ -1019,59 +933,21 @@ impl Workspace {
         let Some(r) = self.rules.get(idx) else {
             return false;
         };
-        if ["payload", "type", "proxy", "condition", "route", "chain"]
-            .iter()
-            .any(|key| !r[key].is_null() && r[key].to_string().to_lowercase().contains(query))
-        {
-            return true;
-        }
-        if rule_set_tags_from_payload(r["payload"].as_str().unwrap_or(""))
-            .iter()
-            .any(|tag| self.rule_browser.matched.contains(tag))
-        {
-            return true;
-        }
-        if lookup_query(query) {
-            return eval_rule_for_lookup(r, query, &self.rule_browser.matched);
-        }
-        false
+        self.rule_browser.matches_query(idx, r, query)
     }
 
     fn compute_rule_trace(&self, query: &str) -> Option<RuleTrace> {
         if self.show_providers || !lookup_query(query) {
             return None;
         }
-        let mut winner = None;
-        let mut passed = HashSet::new();
-        let mut shadowed = HashSet::new();
-        for (i, r) in self.rules.iter().enumerate() {
-            if is_rule_disabled(r) {
-                continue;
-            }
-            if !eval_rule_for_lookup(r, query, &self.rule_browser.matched) {
-                continue;
-            }
-            let action = parse_rule_action(r);
-            if matches!(action, RuleAction::Pass(_)) {
-                if winner.is_none() {
-                    passed.insert(i);
-                }
-            } else if winner.is_none() {
-                winner = Some(i);
-            } else {
-                shadowed.insert(i);
-            }
-        }
-        Some(RuleTrace {
-            query: query.to_owned(),
-            winner,
-            passed,
-            shadowed,
-            pending: self.rule_browser.searching,
-        })
+        Some(self.rule_browser.trace(&self.rules, query))
     }
 
     pub(super) fn schedule_rule_search(&mut self, cx: &mut Context<Self>) {
+        self.update_rule_search(None, cx);
+    }
+
+    fn update_rule_search(&mut self, next: Option<Vec<Value>>, cx: &mut Context<Self>) -> bool {
         let q = self
             .filter
             .as_ref()
@@ -1082,61 +958,59 @@ impl Workspace {
             .iter()
             .map(|p| p.0.clone())
             .collect::<Vec<_>>();
-        let criteria = (q.clone(), tags.clone(), self.show_providers);
-        if self.rule_browser.criteria.as_ref() == Some(&criteria) {
-            return;
+        let revision = singboard_core::commands::srs::provider_revision();
+        let (changed, search) = self.rule_browser.update_search(
+            &mut self.rules, next, (q.clone(), tags.clone(), self.show_providers, revision),
+        );
+        if changed && let Some(inspect) = self.rule_browser.sync_inspect(&self.rules)
+            && self.rule_browser.detail.is_none()
+        {
+            self.leave_dialog(dialog::LeavingDialog::RuleInspect(inspect), cx);
         }
-        self.rule_browser.criteria = Some(criteria);
-        self.rule_browser.search_task = None;
-        self.rule_browser.searching = false;
-        self.rule_browser.status.clear();
-        self.rule_browser.matched.clear();
-        if q.is_empty() || tags.is_empty() || (!self.show_providers && !lookup_query(&q)) {
-            return;
+        if !search {
+            return changed;
         }
-        self.rule_browser.searching = true;
-        self.rule_browser.status = "正在查找命中的规则提供商…".into();
+        let local = self.local_endpoint();
+        let rules = if self.show_providers { Vec::new() } else { self.rules.clone() };
         self.rule_browser.search_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(400))
                 .await;
             let result = singboard_core::runtime()
                 .spawn_blocking(move || {
-                    let (dir, path, core) = rule_paths()?;
-                    let mut hits = HashSet::new();
-                    let mut errors = Vec::new();
-                    for tag in tags {
-                        match srs_match_provider(
-                            dir.clone(),
-                            path.clone(),
-                            core.clone(),
-                            tag.clone(),
-                            q.clone(),
-                        ) {
-                            Ok(true) => {
-                                hits.insert(tag);
-                            }
-                            Ok(false) => {}
-                            Err(e) => errors.push(format!("{tag} · {e}")),
-                        }
+                    let paths = local.then(rule_paths).transpose();
+                    let source = paths.as_ref().ok().and_then(|p| p.as_ref());
+                    let mut result = rule_lookup::search(
+                        source.map(|p| (p.dir.as_str(), p.config.as_str(), p.core.as_str())),
+                        &tags, &rules, &q,
+                    );
+                    if source.is_some_and(|p| p.source_fallback) {
+                        result.notices.push(SOURCE_NOTICE.to_owned());
                     }
-                    Ok::<_, String>((hits, errors.join("；")))
+                    if let Err(e) = paths {
+                        result.notices.push(e);
+                    } else if !local && !tags.is_empty() {
+                        result.notices.push("远程端点无法读取本机规则集".into());
+                    }
+                    result
                 })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|v| v);
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 this.rule_browser.searching = false;
                 match result {
-                    Ok((hits, errors)) => {
-                        this.rule_browser.matched = hits;
-                        this.rule_browser.status = errors;
+                    Ok(result) => {
+                        this.rule_browser.matched = result.providers;
+                        this.rule_browser.decisions = result.decisions;
+                        this.rule_browser.references = result.references;
+                        this.rule_browser.relations = result.relations;
+                        this.rule_browser.status = result.notices.join("；");
                     }
-                    Err(e) => this.rule_browser.status = e,
+                    Err(e) => this.rule_browser.status = e.to_string(),
                 }
                 cx.notify();
             });
         }));
+        changed
     }
 
     pub(super) fn open_rule_inspect(&mut self, index: usize) {
@@ -1152,6 +1026,10 @@ impl Workspace {
     }
 
     pub(super) fn open_rule_detail(&mut self, tag: String, cx: &mut Context<Self>) {
+        if !self.local_endpoint() {
+            self.message("远程端点无法读取本机规则集".into(), true, cx);
+            return;
+        }
         if !self.providers.iter().any(|p| p.0 == tag) {
             return;
         }
@@ -1179,14 +1057,16 @@ impl Workspace {
             query: String::new(),
             status: "正在读取…".into(),
             match_status: String::new(),
+            source_fallback: false,
+            source: None,
             scroll: UniformListScrollHandle::new(),
             task: None,
         });
         cx.spawn(async move |weak, cx| {
             let result = singboard_core::runtime()
                 .spawn_blocking(move || {
-                    let (dir, config, core) = rule_paths()?;
-                    srs_list_provider(dir, config, core, tag)
+                    let RulePaths { dir, config, core, source_fallback } = rule_paths()?;
+                    srs_list_provider(dir, config, core, tag).map(|entries| (entries, source_fallback))
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -1196,7 +1076,10 @@ impl Workspace {
                     && d.search.entity_id() == identity
                 {
                     match result {
-                        Ok(mut entries) => {
+                        Ok((details, source_fallback)) => {
+                            d.source_fallback = source_fallback;
+                            d.source = details.source;
+                            let mut entries = details.entries;
                             sort_rule_entries(&mut entries);
                             d.type_counts = collect_type_counts(&entries);
                             d.active_type = None;
@@ -1229,6 +1112,9 @@ impl Workspace {
     }
 
     fn filter_rule_detail(&mut self, q: String, cx: &mut Context<Self>) {
+        if !self.local_endpoint() {
+            return;
+        }
         let Some(d) = &mut self.rule_browser.detail else {
             return;
         };
@@ -1246,19 +1132,20 @@ impl Workspace {
                     .await;
                 let result = singboard_core::runtime()
                     .spawn_blocking(move || {
-                        let (dir, config, core) = rule_paths()?;
-                        srs_match_provider(dir, config, core, tag, q)
+                        let RulePaths { dir, config, core, .. } = rule_paths()?;
+                        let result = rule_lookup::search(Some((&dir, &config, &core)), std::slice::from_ref(&tag), &[], &q);
+                        let mut lines = result.notices;
+                        if let Some(hit) = result.providers.get(&tag) {
+                            lines.insert(0, if hit.matched { "命中" } else { "未命中" }.into());
+                        }
+                        Ok::<_, String>(lines.join("；"))
                     })
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|v| v);
                 let _ = weak.update(cx, |this, cx| {
                     if let Some(d) = &mut this.rule_browser.detail {
-                        d.match_status = match result {
-                            Ok(true) => "命中".into(),
-                            Ok(false) => "未命中".into(),
-                            Err(e) => e,
-                        };
+                        d.match_status = result.unwrap_or_else(|e| e);
                         cx.notify();
                     }
                 });
@@ -1450,7 +1337,7 @@ impl Workspace {
         let mut provider_usage: HashMap<String, Vec<(usize, String)>> = HashMap::new();
         for (idx, r) in self.rules.iter().enumerate() {
             let payload = r["payload"].as_str().unwrap_or("");
-            let tags = rule_set_tags_from_payload(payload);
+            let tags = self.rule_browser.rule_tags(idx, payload);
             if tags.is_empty() {
                 continue;
             }
@@ -1949,7 +1836,7 @@ impl Workspace {
                                             .filter(|&(_, i)| i < this.rules.len())
                                             .map(|(pos, i)| {
                                                 let r = &this.rules[i];
-                                                let clauses = parse_condition_clauses(r);
+                                                let clauses = parse_condition_clauses(r, this.rule_browser.relations.get(i));
                                                 let action = parse_rule_action(r);
                                                 let is_first = pos == 0;
                                                 let is_last = pos + 1 == total_rows;
@@ -2083,7 +1970,7 @@ impl Workspace {
                                                                 let matched = this
                                                                     .rule_browser
                                                                     .matched
-                                                                    .contains(&full);
+                                                                    .get(&full).is_some_and(|hit| hit.matched);
                                                                 let prov_count =
                                                                     counts_map.get(&full).copied();
                                                                 let clickable =
@@ -2468,7 +2355,7 @@ impl Workspace {
             .child(header)
             .child(div().w_full().children(self.filter.clone()))
             .children(trace_banner)
-            .when(!self.rule_browser.status.is_empty() && !has_trace_banner, |el| {
+            .when(!self.rule_browser.status.is_empty() && (!has_trace_banner || !self.rule_browser.searching), |el| {
                 el.child(
                     div()
                         .text_xs()
@@ -2510,7 +2397,7 @@ impl Workspace {
         let inspect_toggling = inspect_uuid
             .as_deref()
             .is_some_and(|u| self.rule_browser.toggling.contains(u));
-        let clauses = parse_condition_clauses(r);
+        let clauses = parse_condition_clauses(r, self.rule_browser.relations.get(inspect.index));
         let action = parse_rule_action(r);
         let payload = r["payload"].as_str().unwrap_or("").trim().to_owned();
         let chain: Vec<String> = r["chain"]
@@ -2524,7 +2411,7 @@ impl Workspace {
             .unwrap_or_default();
 
         let mut related_sets: Vec<String> = Vec::new();
-        for tag in rule_set_tags_from_payload(&payload) {
+        for tag in self.rule_browser.rule_tags(inspect.index, &payload) {
             if !related_sets.contains(&tag) {
                 related_sets.push(tag);
             }
@@ -3031,8 +2918,8 @@ impl Workspace {
             .rules
             .iter()
             .enumerate()
-            .filter(|(_, r)| {
-                rule_set_tags_from_payload(r["payload"].as_str().unwrap_or(""))
+            .filter(|(idx, r)| {
+                self.rule_browser.rule_tags(*idx, r["payload"].as_str().unwrap_or(""))
                     .contains(&detail.tag)
             })
             .map(|(i, r)| (i + 1, parse_rule_action(r).summary_label()))
@@ -3134,6 +3021,12 @@ impl Workspace {
                         e.child(div().text_xs().child(crate::emoji::text(uses)))
                     })
                     .child(d.search.clone())
+                    .when(d.source_fallback, |e| {
+                        e.child(div().text_xs().text_color(palette.muted()).child(SOURCE_NOTICE))
+                    })
+                    .when_some(d.source.as_ref().filter(|_| d.query.is_empty()), |e, source| {
+                        e.child(div().text_xs().text_color(palette.muted()).child(source.clone()))
+                    })
                     .when(!d.match_status.is_empty(), |e| {
                         e.child(
                             div()
@@ -3427,18 +3320,28 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClausePart, eval_rule_for_lookup, format_compact_count, is_rule_disabled,
+        ClausePart, format_compact_count, is_rule_disabled,
         parse_condition_clauses, rule_uuid,
     };
     use serde_json::json;
-    use std::collections::HashSet;
+    use std::collections::HashMap;
+
+    fn eval_rule_for_lookup(rule: &serde_json::Value, q: &str, sets: &HashMap<String, super::ProviderMatch>) -> bool {
+        super::rule_lookup::evaluate(rule, q, sets, &Default::default()) == Some(true)
+    }
+
+    fn configured_regex(patterns: serde_json::Value, payload: &str, q: &str) -> bool {
+        let mut originals = super::rule_lookup::Originals::default();
+        originals.collect(&json!({"rules": [{"domain_regex":patterns}]}));
+        super::rule_lookup::evaluate(&json!({"payload":payload}), q, &HashMap::new(), &originals) == Some(true)
+    }
 
     #[test]
     fn parses_compound_clauses_and_negation() {
         let rule = json!({
             "payload": "!(rule_set=geosite-cn) && port=[80 443] && network=tcp"
         });
-        let clauses = parse_condition_clauses(&rule);
+        let clauses = parse_condition_clauses(&rule, None);
         assert_eq!(
             clauses,
             vec![
@@ -3465,9 +3368,68 @@ mod tests {
     }
 
     #[test]
+    fn rule_lookup_uses_the_service_directory_and_readable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("private.json");
+        let source = dir.path().join("source.json");
+        let snapshot = crate::service::Snapshot {
+            core: dir.path().join("runtime.exe"),
+            config: protected.clone(),
+            working_dir: dir.path().to_string_lossy().into_owned(),
+            source_core: dir.path().join("source.exe"),
+            source_config: source.clone(),
+            config_pending: false,
+        };
+        assert!(super::service_rule_paths(snapshot.clone()).is_err());
+        std::fs::write(&source, r#"{"route":{"rule_set":[{"tag":"test","type":"inline","rules":[{"domain":"a.test"}]}]}}"#).unwrap();
+        let paths = super::service_rule_paths(snapshot.clone()).unwrap();
+        assert!(paths.source_fallback);
+        assert_eq!(paths.dir, snapshot.working_dir);
+        assert!(singboard_core::commands::srs::srs_match_provider(paths.dir, paths.config, paths.core, "test".into(), "a.test".into()).unwrap());
+        std::fs::write(&protected, "{}").unwrap();
+        let paths = super::service_rule_paths(snapshot).unwrap();
+        assert!(!paths.source_fallback);
+        assert_eq!(paths.config, protected.to_string_lossy());
+    }
+
+    #[test]
+    fn lookup_keeps_regex_classes_and_negated_groups() {
+        let sets = HashMap::new();
+        let matches = |payload: &str, query: &str| eval_rule_for_lookup(&json!({"payload": payload}), query, &sets);
+        let pattern = r"domain_regex=[0-9]+\.example\.com$";
+        assert!(matches(pattern, "12.example.com"));
+        assert!(!matches(pattern, "0-9.org"));
+        let mixed = r"domain_regex=[0-9]+\.example\.com$ domain=[a.test b.test]";
+        assert!(matches(mixed, "12.example.com"));
+        assert!(matches(mixed, "b.test"));
+        assert!(!matches(mixed, "z.test"));
+        assert!(configured_regex(json!([r"^api[0-9]+\.example\.com$", r"^foo\.example\.com$"]), r"domain_regex=[^api[0-9]+\.example\.com$ ^foo\.example\.com$]", "foo.example.com"));
+        assert!(matches(r"domain_regex=(?i)^FOO\.example\.com$", "foo.example.com"));
+        assert!(matches("domain_regex=[0-9]", "api5.test"));
+        assert!(!matches("domain_regex=[0-9]", "foo.test"));
+        assert!(matches("domain=[a.test b.test c.test...]", "c.test"));
+        assert!(!matches("!(domain=[a.test b.test c.test...])", "other.test"));
+        assert!(matches("!(domain=a.test || domain=b.test)", "z.test"));
+        assert!(!matches("!(domain=a.test || domain=b.test)", "b.test"));
+        assert!(!matches("!(domain=a.test || rule_set=unknown)", "z.test"));
+        assert!(matches("!(domain=a.test && domain=b.test) && domain=z.test", "z.test"));
+    }
+
+    #[test]
+    fn domain_lookup_groups_destination_items() {
+        let rule = json!({ "payload": "domain=exact.net domain_suffix=.example.com ip_cidr=10.0.0.0/8" });
+        let sets = HashMap::new();
+        assert!(eval_rule_for_lookup(&rule, "exact.net", &sets));
+        assert!(eval_rule_for_lookup(&rule, "www.example.com", &sets));
+        assert!(eval_rule_for_lookup(&rule, "10.0.0.1", &sets));
+        let suffix = json!({ "payload": "domain_suffix=.example.com" });
+        assert!(!eval_rule_for_lookup(&suffix, "example.com", &sets));
+    }
+
+    #[test]
     fn evaluates_domain_ip_and_rule_set_lookup() {
-        let mut matched = HashSet::new();
-        matched.insert("geosite-cn".to_owned());
+        let mut matched = HashMap::new();
+        matched.insert("geosite-cn".to_owned(), super::ProviderMatch { matched: true, ..Default::default() });
 
         let suffix_rule = json!({ "payload": "domain_suffix=[openai.com claude.ai]" });
         assert!(eval_rule_for_lookup(&suffix_rule, "api.openai.com", &matched));
@@ -3478,8 +3440,10 @@ mod tests {
         assert!(!eval_rule_for_lookup(&cidr_rule, "192.168.2.1", &matched));
 
         let neg_rule = json!({ "payload": "!(rule_set=geosite-cn)" });
+        assert!(!eval_rule_for_lookup(&neg_rule, "www.google.com", &HashMap::new()));
         assert!(!eval_rule_for_lookup(&neg_rule, "www.baidu.com", &matched));
-        assert!(eval_rule_for_lookup(&neg_rule, "www.google.com", &HashSet::new()));
+        matched.insert("geosite-cn".into(), super::ProviderMatch::default());
+        assert!(eval_rule_for_lookup(&neg_rule, "www.google.com", &matched));
     }
 
     #[test]
@@ -3507,5 +3471,170 @@ mod tests {
         let ref1nd_disabled = json!({ "uuid": "550e8400-e29b-41d4-a716-446655440000", "disabled": true });
         assert_eq!(rule_uuid(&ref1nd_disabled), Some("550e8400-e29b-41d4-a716-446655440000"));
         assert!(is_rule_disabled(&ref1nd_disabled));
+    }
+
+    #[test]
+    fn lookup_handles_regex_classes_and_incomplete_summaries() {
+        let matches = |payload: &str, query: &str| eval_rule_for_lookup(&json!({"payload":payload}), query, &HashMap::new());
+        assert!(configured_regex(json!("[^a b]"), "domain_regex=[^a b]", "ccc"));
+        assert!(configured_regex(json!("[a-z 0-9]"), "domain_regex=[a-z 0-9]", "abc.test"));
+        assert!(!matches("domain_regex=[foo b]", "fox.test"));
+        assert!(!matches("!(domain_regex=[a b c])", "zzz.zzz"));
+        assert!(!matches("!(domain_regex=[a-b c d])", "zzz.zzz"));
+        assert!(!configured_regex(json!([r"foo\.test",r"bar\.test"]), r"domain_regex=[foo\.test bar\.test]", "zzz.com"));
+        assert!(configured_regex(json!([r"foo\.test",r"bar\.test"]), r"domain_regex=[foo\.test bar\.test]", "bar.test"));
+        let outer = json!({"payload":"domain=a.test domain_suffix=.test && network=tcp"});
+        let parts = parse_condition_clauses(&outer, None);
+        assert!(matches!(parts.as_slice(), [ClausePart::Op("（"), _, ClausePart::Op("或"), _, ClausePart::Op("）"), ClausePart::Op("且"), _]));
+        assert!(!configured_regex(json!("[^a b]"), "domain_regex=[^a b]", "aaa"));
+        assert!(!matches("!(domain_regex=[^aaa$ ^bbb$ ^ccc$])", "ddd"));
+        assert!(configured_regex(json!(["^aaa$", "^bbb$", "^ccc$"]), "domain_regex=[^aaa$ ^bbb$ ^ccc$]", "bbb"));
+        let clauses = parse_condition_clauses(&json!({"payload":"!(domain=a.test domain_suffix=.test)"}), None);
+        assert!(matches!(clauses.as_slice(), [ClausePart::Op("非（"), _, ClausePart::Op("或"), _, ClausePart::Op("）")]));
+    }
+
+    #[test]
+    fn only_single_default_provider_merges_with_outer_destinations() {
+        let rule = json!({"payload":"domain=a.test rule_set=b"});
+        for (domain, hit, mergeable, expected) in [
+            ("b.test", true, true, true), ("a.test", false, true, true),
+            ("b.test", true, false, false), ("a.test", false, false, false),
+            ("c.test", false, true, false),
+        ] {
+            let hits = HashMap::from([("b".into(), super::ProviderMatch { matched: hit, mergeable, ..Default::default() })]);
+            assert_eq!(eval_rule_for_lookup(&rule, domain, &hits), expected);
+            let mut relations = HashMap::new();
+            super::rule_lookup::evaluate_with_relations(&rule, "10.1.2.3", &hits, &Default::default(), &mut relations);
+            let clauses = parse_condition_clauses(&rule, Some(&relations));
+            assert!(clauses.contains(&ClausePart::Op(if mergeable { "或" } else { "且" })));
+        }
+    }
+
+    #[test]
+    fn ambiguous_regex_summaries_are_not_definitive() {
+        let matches = |payload: &str, q: &str| eval_rule_for_lookup(&json!({"payload":payload}), q, &HashMap::new());
+        assert!(!matches("domain_regex=[^foo bar]", "zzz.test"));
+        assert!(!matches("!(domain_regex=[^foo bar])", "zzz.test"));
+        assert!(configured_regex(json!("[a-z 0-9_]"), "domain_regex=[a-z 0-9_]", "abc.test"));
+        assert!(!matches("!(domain_regex=[^foo bar$ ^x$ ^y$])", "hidden.test"));
+    }
+
+    #[test]
+    fn regex_anchors_and_private_addresses_use_core_semantics() {
+        let matches = |payload: &str, q: &str| eval_rule_for_lookup(&json!({"payload":payload}), q, &HashMap::new());
+        assert!(matches(r"domain_regex=\Afoo\.test\z", "foo.test"));
+        assert!(!matches("ip_is_private=true", "0.1.2.3"));
+        assert!(matches("ip_is_private=true", "0.0.0.0"));
+        assert!(!matches("!(domain_regex=(?=bad))", "other.test"));
+    }
+
+    #[test]
+    fn source_sets_and_unavailable_sets_do_not_create_matches() {
+        let rule = json!({"payload":"domain=a.test rule_set=b", "rule_set_ip_cidr_match_source":true});
+        let hits = HashMap::from([("b".into(), super::ProviderMatch { matched: true, mergeable: true, depends_on_cidr: true })]);
+        assert!(!eval_rule_for_lookup(&rule, "10.1.2.3", &hits));
+        assert!(!eval_rule_for_lookup(&json!({"payload":"!(domain=a.test rule_set=b)"}), "b.test", &HashMap::new()));
+    }
+
+    #[test]
+    fn direct_cidr_queries_test_range_intersection() {
+        for (cidr, q, matches) in [
+            ("10.2.0.0/16", "10.0.0.0/8", true),
+            ("10.0.0.0/8", "10.1.0.0/16", true),
+            ("10.2.0.0/16", "10.1.0.0/16", false),
+            ("2001:db8:1::/48", "2001:db8::/32", true),
+            ("2001:db8:1::/48", "2001:db9::/32", false),
+        ] {
+            assert_eq!(eval_rule_for_lookup(&json!({"payload":format!("ip_cidr={cidr}")}), q, &HashMap::new()), matches);
+        }
+    }
+
+    #[test]
+    fn provider_hit_remains_visible_when_the_route_is_unknown() {
+        let mut browser = super::RuleBrowser::default();
+        let rule = json!({"payload":"network=tcp rule_set=b","proxy":"route(foo)"});
+        browser.matched.insert("b".into(), super::ProviderMatch { matched: true, ..Default::default() });
+        browser.references = super::rule_lookup::search(None, &[], std::slice::from_ref(&rule), "foo.test").references;
+        browser.decisions.push(super::rule_lookup::evaluate(&rule, "foo.test", &browser.matched, &Default::default()));
+        assert!(browser.matches_query(0, &rule, "foo.test"));
+        assert!(browser.trace(&[rule], "foo.test").winner.is_none());
+    }
+
+    #[test]
+    fn only_unknown_terminal_rules_block_a_later_route() {
+        let mut browser = super::RuleBrowser::default();
+        browser.decisions = vec![None, Some(true)];
+        for (action, expected) in [("route-options", Some(1)), ("sniff", Some(1)), ("reject", None)] {
+            let rules = [json!({"proxy":action}), json!({"proxy":"route(foo)"})];
+            let trace = browser.trace(&rules, "foo.test");
+            assert_eq!(trace.winner, expected);
+            assert!(trace.passed.is_empty());
+        }
+    }
+
+    #[test]
+    fn provider_references_must_be_conditions() {
+        for body in ["domain_regex=^rule_set=b", "domain_regex=(rule_set=b)"] {
+            assert!(super::rule_lookup::rule_set_tags(body, None).is_empty());
+        }
+        assert_eq!(super::rule_lookup::rule_set_tags("!(network=tcp && (rule_set=[a b] || rule_set=c))", None), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn source_cidr_labels_distinguish_each_use_of_the_same_set() {
+        let hits = HashMap::from([("b".into(), super::ProviderMatch {
+            matched: true, mergeable: true, depends_on_cidr: true,
+        })]);
+        for (source, label) in [(Some(true), "且"), (Some(false), "或"), (None, "关联")] {
+            let rule = json!({"payload":"domain=a.test rule_set=b", "rule_set_ip_cidr_match_source":source});
+            let mut relations = HashMap::new();
+            super::rule_lookup::evaluate_with_relations(&rule, "10.1.2.3", &hits, &Default::default(), &mut relations);
+            let clauses = parse_condition_clauses(&rule, Some(&relations));
+            assert!(clauses.contains(&ClausePart::Op(label)));
+        }
+    }
+
+    #[test]
+    fn rule_refresh_restarts_the_active_query_only_for_a_changed_list() {
+        let query = "api.example.com";
+        for in_flight in [false, true] {
+            let mut browser = super::RuleBrowser::default();
+            let mut rules = vec![json!({"payload":"domain_suffix=example.com"})];
+            let criteria = || (query.to_owned(), vec![], false, 0);
+            assert_eq!(browser.update_search(&mut rules, None, criteria()), (false, true));
+            browser.searching = in_flight;
+            if !in_flight {
+                browser.decisions = super::rule_lookup::search(None, &[], &rules, query).decisions;
+                assert!(browser.matches_query(0, &rules[0], query));
+            }
+            let mut next = rules.clone();
+            assert_eq!(browser.update_search(&mut rules, Some(next.clone()), criteria()), (false, false));
+            assert_eq!(browser.searching, in_flight);
+            next.push(json!({"payload":"domain=other.test"}));
+            assert_eq!(browser.update_search(&mut rules, Some(next), criteria()), (true, true));
+            assert!(browser.searching);
+            assert!(browser.decisions.is_empty());
+            browser.decisions = super::rule_lookup::search(None, &[], &rules, query).decisions;
+            assert_eq!(browser.decisions, [Some(true), Some(false)]);
+            assert!(browser.matches_query(0, &rules[0], query));
+            assert!(!browser.matches_query(1, &rules[1], query));
+        }
+    }
+
+    #[test]
+    fn explicit_refresh_supersedes_an_older_silent_read_and_follows_the_selected_rule() {
+        let mut browser = super::RuleBrowser::default();
+        let silent = browser.begin_read();
+        let manual = browser.begin_read();
+        assert!(browser.current_read(manual));
+        assert!(!browser.current_read(silent));
+        let rule = json!({"uuid":"b", "payload":"domain=a.test rule_set=b"});
+        browser.inspect = Some(super::RuleInspect {
+            index: 0, rule: rule.clone(), scroll: super::ScrollHandle::new(),
+        });
+        assert!(browser.sync_inspect(&[json!({"uuid":"a"}), rule]).is_none());
+        assert_eq!(browser.inspect.as_ref().unwrap().index, 1);
+        assert!(browser.sync_inspect(&[json!({"uuid":"a"})]).is_some());
+        assert!(browser.inspect.is_none());
     }
 }

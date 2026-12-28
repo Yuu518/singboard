@@ -94,11 +94,15 @@ impl Connection {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Target {
+pub struct Target {
     id: String,
     connection: Option<Connection>,
     config_path: Option<PathBuf>,
 }
+
+#[cfg(not(target_os = "android"))]
+#[derive(PartialEq, Eq)]
+pub struct Listeners(Vec<Candidate>);
 
 fn local_config(settings: &Settings, endpoint: &Endpoint) -> Option<PathBuf> {
     if settings.config_path.is_empty()
@@ -115,21 +119,60 @@ fn local_config(settings: &Settings, endpoint: &Endpoint) -> Option<PathBuf> {
     local.then(|| PathBuf::from(&settings.config_path))
 }
 
+#[cfg(windows)]
+pub fn same_config_file(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+#[cfg(windows)]
+pub fn running_config(selected: &Path) -> Option<PathBuf> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\singboard.service\Parameters").ok()?;
+    let pending = key.get_value::<u32, _>("ConfigPending").ok()? != 0;
+    let source = key.get_value::<String, _>("SourceConfigPath").ok()?;
+    if !same_config_file(Path::new(&source), selected) {
+        return None;
+    }
+    let runtime = key.get_value::<String, _>("ConfigPath").ok().map(PathBuf::from);
+    if runtime.as_ref().is_some_and(|path| std::fs::File::open(path).is_ok()) {
+        return runtime;
+    }
+    if pending {
+        return key.get_value::<String, _>("ActiveSourceConfigPath").ok().map(PathBuf::from).or(runtime);
+    }
+    Some(source.into())
+}
+
 impl Target {
-    fn active(settings: &Settings) -> Option<Self> {
+    pub fn active(settings: &Settings) -> Option<Self> {
+        #[cfg(windows)]
+        let resolve = running_config;
+        #[cfg(not(windows))]
+        let resolve = |_: &Path| None;
+        Self::active_with(settings, resolve)
+    }
+
+    pub(super) fn active_with(settings: &Settings, resolve: impl FnOnce(&Path) -> Option<PathBuf>) -> Option<Self> {
         let endpoint = settings.active()?;
+        let config_path = endpoint.service_api.is_none()
+            .then(|| local_config(settings, endpoint))
+            .flatten()
+            .map(|selected| resolve(&selected).unwrap_or(selected));
         Some(Self {
             id: endpoint.id.clone(),
             connection: endpoint.service_api.clone(),
-            config_path: endpoint
-                .service_api
-                .is_none()
-                .then(|| local_config(settings, endpoint))
-                .flatten(),
+            config_path,
         })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn listeners(&self) -> Option<Listeners> {
+        local_candidates(self.config_path.as_deref()?).ok().map(Listeners)
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
     pub tag: String,
     pub connection: Connection,
@@ -198,11 +241,12 @@ pub(super) struct Binding {
 static BINDINGS: Mutex<Vec<Weak<Binding>>> = Mutex::new(Vec::new());
 
 pub(crate) fn settings_changed(dir: &Path, settings: &Settings) {
+    let mut target = None;
     BINDINGS.lock().unwrap().retain(|weak| {
         let Some(binding) = weak.upgrade() else {
             return false;
         };
-        if binding.dir == dir && Some(&binding.target) != Target::active(settings).as_ref() {
+        if binding.dir == dir && Some(&binding.target) != target.get_or_insert_with(|| Target::active(settings)).as_ref() {
             binding.cancel.cancel();
             return false;
         }
@@ -225,6 +269,13 @@ impl Binding {
         Ok(binding)
     }
 
+    pub fn share_id(&self, candidate: &Candidate) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let identity = (&self.target.id, &self.target.config_path, &candidate.tag, &candidate.connection);
+        let bytes = serde_json::to_vec(&identity).map_err(ApiError::config)?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
     pub fn candidates(&self) -> Result<Vec<Candidate>> {
         if let Some(connection) = &self.target.connection {
             return Ok(vec![Candidate {
@@ -237,5 +288,82 @@ impl Binding {
             .as_deref()
             .map(local_candidates)
             .unwrap_or_else(|| Ok(Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_selection_discovers_the_running_listener_until_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A.json");
+        let b = dir.path().join("B.json");
+        for (path, port) in [(&a, 11211), (&b, 11212)] {
+            std::fs::write(path, serde_json::json!({"services":[{"type":"api","listen_port":port}]}).to_string()).unwrap();
+        }
+        let mut settings = Settings {
+            config_path: b.to_string_lossy().into_owned(),
+            native_root_enabled: true,
+            clash_apis: vec![Endpoint { id: "local".into(), url: "http://localhost:9090".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let url = |target: Target| Binding {
+            dir: dir.path().into(), target, cancel: CancellationToken::new(),
+        }.candidates().unwrap().remove(0).connection.url;
+        let pending = Target::active_with(&settings, |path| {
+            assert_eq!(path, b);
+            Some(a.clone())
+        }).unwrap();
+        assert_eq!(url(pending), "http://127.0.0.1:11211");
+        assert_eq!(url(Target::active_with(&settings, |_| None).unwrap()), "http://127.0.0.1:11212");
+        settings.clash_apis[0].service_api = Some(Connection { url: "https://manual.test".into(), ..Default::default() });
+        assert_eq!(url(Target::active_with(&settings, |_| panic!()).unwrap()), "https://manual.test");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn discovery_tracks_listeners_replaced_at_the_same_runtime_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let settings = Settings {
+            config_path: "B.json".into(),
+            native_root_enabled: true,
+            clash_apis: vec![Endpoint { id: "local".into(), url: "http://localhost:9090".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let target = || Target::active_with(&settings, |_| Some(path.clone())).unwrap().listeners();
+        std::fs::write(&path, "{}").unwrap();
+        let before = target();
+        std::fs::write(&path, r#"{"services":[{"type":"api","listen_port":11212}]}"#).unwrap();
+        let after = target();
+        assert!(before != after);
+        std::fs::write(&path, r#"{"dns":{},"services":[{"type":"api","listen_port":11212}]}"#).unwrap();
+        assert!(after == target());
+        std::fs::write(&path, r#"{"dns":{},"services":[{"type":"api","listen_port":11213}]}"#).unwrap();
+        assert!(after != target());
+    }
+
+    #[test]
+    fn saving_preferences_cannot_activate_an_edited_local_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        Settings::edit(dir.path(), |settings| {
+            settings.config_path = path.to_string_lossy().into_owned();
+            settings.native_root_enabled = true;
+            settings.clash_apis = vec![Endpoint { id: "local".into(), url: "http://localhost:9090".into(), ..Default::default() }];
+            Ok(())
+        }).unwrap();
+        std::fs::write(&path, r#"{"services":[{"type":"api","listen_port":11212}]}"#).unwrap();
+        let binding = Binding::active(dir.path()).unwrap();
+        std::fs::write(&path, r#"{"services":[{"type":"api","listen_port":11213}]}"#).unwrap();
+        Settings::set_glass_tint(dir.path(), 0.5).unwrap();
+        assert!(!binding.cancel.is_cancelled());
+        Settings::edit(dir.path(), |settings| {
+            settings.config_path = "other.json".into();
+            Ok(())
+        }).unwrap();
+        assert!(binding.cancel.is_cancelled());
     }
 }

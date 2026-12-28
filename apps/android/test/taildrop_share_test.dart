@@ -89,6 +89,9 @@ void main() {
     await tester.pump();
     expect(find.text('无标识'), findsNothing);
     expect(find.textContaining('100.64.0.2'), findsOneWidget);
+    expect(find.text('请选择接收设备'), findsOneWidget);
+    await tester.tap(find.text('host-second').last);
+    await tester.pump();
     final send = find.text('发送到 host-second');
     await tester.tap(send);
     await tester.tap(send);
@@ -125,6 +128,8 @@ void main() {
 
   testWidgets('打开上传途中关闭面板会先关闭迟到的句柄再清理文件', (tester) async {
     await showSheet(tester);
+    await tester.tap(find.text('host-first').last);
+    await tester.pump();
     await tester.tap(find.text('发送到 host-first'));
     await tester.pumpWidget(const SizedBox());
     expect(cleared, isEmpty);
@@ -144,6 +149,8 @@ void main() {
       ],
     });
     await showSheet(tester);
+    await tester.tap(find.text('host-first').last);
+    await tester.pump();
     await tester.tap(find.text('发送到 host-first'));
     await tester.pump();
     expect(find.textContaining('连接中断'), findsOneWidget);

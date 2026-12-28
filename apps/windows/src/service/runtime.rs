@@ -120,13 +120,10 @@ fn install_core(
     require_regular_source(&current.source_core)?;
     let plan = SnapshotPlan::for_update(&current, files)?;
     let daemon_live = install::daemon_status(service);
-    let was_running = match &daemon_live {
-        Some(live) => matches!(
-            live.core_state,
-            CoreLifecycleState::Running | CoreLifecycleState::Starting
-        ),
-        None => matches!(status.state.as_str(), "running" | "starting"),
-    };
+    let image = helper::service_image_path(service);
+    let was_running = install::previous_core(
+        service, &status, daemon_live.as_ref().map(|s| s.core_state), image.as_deref(),
+    )?.was_running();
     let start = was_running && !stop_core;
     progress("check");
     let check = plan.check_config()?;
@@ -144,24 +141,15 @@ fn install_core(
         .then(|| std::fs::read(&current.core).ok())
         .flatten();
     progress("replace");
-    let daemon_ready =
-        daemon_live.is_some() && helper::sync_needed(service)? == helper::SyncNeed::UpToDate;
+    let daemon_ready = daemon_live.as_ref().is_some_and(|live| {
+        live.helper_version == singboard_service::HELPER_VERSION
+    }) && helper::sync_needed(service)? == helper::SyncNeed::UpToDate;
     let previous = if daemon_ready {
         install::stop_core(service)?;
         current
     } else {
-        let baseline_plan = current.plan_refresh_config()?;
-        if matches!(status.state.as_str(), "running" | "starting" | "stopping") {
-            scm::stop_service(service)?;
-        }
-        if let Err(error) =
-            super::managed::configure(service, &baseline_plan, user_sid, false, None)
-        {
-            if was_running {
-                let _ = install::start_core_via_daemon(service);
-            }
-            return Err(error);
-        }
+        let baseline_plan = current.plan_rollback()?;
+        install::configure_for_update(service, &baseline_plan, user_sid)?;
         Snapshot::read(service)?
     };
     let mut steps = ServiceUpdate {
@@ -238,16 +226,24 @@ struct ServiceUpdate<'a> {
     applied: Option<AppliedSnapshot>,
 }
 
+pub(super) fn restore_runtime(
+    transaction: Option<AppliedSnapshot>,
+    resume: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(transaction) = transaction {
+        transaction.rollback()?;
+    }
+    resume()
+}
+
 impl UpdateSteps for ServiceUpdate<'_> {
     fn replace_runtime(&mut self) -> Result<(), String> {
-        let applied = self.plan.apply(Some(&self.previous))?;
-        applied.snapshot().publish(self.service)?;
-        self.applied = Some(applied);
-        Ok(())
+        let snapshot = self.plan.apply(Some(&self.previous), &mut self.applied)?;
+        snapshot.publish(self.service)
     }
 
     fn start_core(&mut self) -> Result<(), String> {
-        install::start_core_via_daemon(self.service)?;
+        install::start_snapshot(self.service)?;
         std::thread::sleep(std::time::Duration::from_secs(2));
         let live = install::daemon_status(self.service)
             .ok_or_else(|| "更新后的守护服务未保持运行".to_string())?;
@@ -262,27 +258,13 @@ impl UpdateSteps for ServiceUpdate<'_> {
     }
 
     fn restore_previous(&mut self) -> Result<(), String> {
-        let mut errors = Vec::new();
-        if let Some(applied) = self.applied.take()
-            && let Err(error) = applied.rollback()
-        {
-            errors.push(error);
-        }
-        let restarted = self.previous.publish(self.service).and_then(|_| {
+        restore_runtime(self.applied.take(), || {
+            self.previous.publish(self.service)?;
             if self.was_running {
-                install::start_core_via_daemon(self.service)
-            } else {
-                Ok(())
+                install::start_snapshot(self.service)?;
             }
-        });
-        if let Err(error) = restarted {
-            errors.push(error);
-        }
-        if errors.is_empty() {
             Ok(())
-        } else {
-            Err(errors.join("; "))
-        }
+        })
     }
 
     fn keep_runtime(&mut self) {

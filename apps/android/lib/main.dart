@@ -295,15 +295,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   int _rootGeneration = 0, _trafficFailures = 0, _connectionFailures = 0;
   bool _samplingRoot = false, _rootComponentSynced = false;
   bool get rootRunning => rootService['state'] == 'running';
-  bool get _isLocalEndpoint {
-    final uri = Uri.tryParse(endpoint);
-    if (uri == null || uri.host.isEmpty) return false;
-    if (uri.host.toLowerCase() == 'localhost') return true;
-    final ip = InternetAddress.tryParse(
-      uri.host.replaceAll(RegExp(r'^\[|\]$'), ''),
-    );
-    return ip?.isLoopback ?? false;
-  }
+  bool get _isLocalEndpoint => isLocalEndpoint(endpoint);
+  bool get _localRoot => usesLocalRoot(endpoint, preferences);
 
   void _syncTailscaleCoreState({bool? forceStopped}) {
     final nativeRoot = preferences['nativeRootEnabled'] == true;
@@ -315,10 +308,11 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       localBackend: _isLocalEndpoint,
       coreRunning: !nativeRoot || rootRunning,
       knownStopped: knownStopped,
+      corePid: rootService['pid'] as int?,
     );
   }
 
-  bool get _coreAvailable => preferences['nativeRootEnabled'] != true || rootRunning;
+  bool get _coreAvailable => !_localRoot || rootRunning;
   bool get overviewLive =>
       _coreAvailable && trafficStatus == '已连接' && connectionStatus == '已连接';
   bool get overviewConnecting =>
@@ -362,7 +356,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   Timer? proxyDebounce;
   DateTime? proxyDueAt;
   int domesticGeneration = 0, abroadGeneration = 0, sitesGeneration = 0;
-  bool get _networkRunning => preferences['nativeRootEnabled'] == true
+  bool get _networkRunning => _localRoot
       ? (rootRunning && summary.isNotEmpty)
       : (trafficStatus == '已连接' || connectionStatus == '已连接' || summary.isNotEmpty);
   String summaryError = '';
@@ -565,7 +559,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   }
 
   bool _invalidateIfCoreRestarted() {
-    final started = _coreStartedAt;
+    final started = _localRoot ? _coreStartedAt : null;
     if (started == null) return false;
     final stale = [domesticUpdatedAt, abroadUpdatedAt, sitesUpdatedAt]
         .whereType<int>()
@@ -588,7 +582,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         'network_cache_load',
         {
           'endpoint': ep,
-          if (_coreStartedAt != null) 'core_started_at': _coreStartedAt,
+          if (_localRoot && _coreStartedAt != null) 'core_started_at': _coreStartedAt,
         },
       );
       if (!mounted || rev != endpointRevision || ep != endpoint) return;
@@ -895,7 +889,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         final shouldRetry =
             timer != null &&
             !_isAuthError(err) &&
-            ((preferences['nativeRootEnabled'] == true && rootRunning) ||
+            ((_localRoot && rootRunning) ||
                 connectionStatus == '已连接' ||
                 trafficStatus == '已连接' ||
                 logStatus == '已连接');
@@ -945,6 +939,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         final hadError = _coreError != null;
         void applyStatus() {
           rootService = status;
+          if (!_localRoot) return;
           if (nowRunning) {
             _coreError = null;
           }
@@ -976,6 +971,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           setState(applyStatus);
         }
         _syncTailscaleCoreState();
+        if (!_localRoot) return;
         if (hadState && !wasRunning && nowRunning && _rootAction == null) {
           setState(() {
             summary = {};
@@ -1115,6 +1111,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           await configRequest(dir, 'preferences') as Map<String, dynamic>;
       if (!mounted) return;
       final previousEndpoint = endpoint, previousSecret = secret;
+      final changedService = initial || serviceTarget(preferences) != serviceTarget(prefs);
       if (preferences['nativeRootEnabled'] != prefs['nativeRootEnabled']) {
         _rootGeneration++;
         rootService = {};
@@ -1135,7 +1132,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         secret = '';
       }
       _syncTailscaleCoreState();
-      unawaited(_tailscale.sync());
+      if (changedService) unawaited(_tailscale.sync());
       _theme.value = switch (prefs['theme']) {
         'light' => ThemeMode.light,
         'dark' => ThemeMode.dark,
@@ -1594,7 +1591,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       if (action == 'root_start' || action == 'root_restart' || action == 'root_stop') {
         _coreError = null;
       }
-      if (action == 'root_stop' || action == 'root_restart') {
+      if (_localRoot && (action == 'root_stop' || action == 'root_restart')) {
         summary = {};
         summaryError = '';
         _summaryRetryTimer?.cancel();
@@ -1615,7 +1612,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       if (mounted) {
         setState(() => rootStatus = reply['text']);
         await _sampleRoot(force: true);
-        if (mounted) {
+        if (mounted && _localRoot) {
           if (action == 'root_stop') {
             setState(() {
               summary = {};
@@ -1674,6 +1671,16 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
         unawaited(_sampleRoot(force: true));
       }
     } finally {
+      final before = preferences;
+      try {
+        final current = await registrationPreferences(action, before, () async {
+          return await configRequest(await configDirectory(), 'preferences')
+              as Map<String, dynamic>;
+        });
+        if (mounted && identical(before, preferences)) preferences = current;
+      } catch (e) {
+        if (mounted) showGlassToast(context, '刷新登记状态失败：$e', error: true);
+      }
       if (mounted) {
         setState(() {
           probing = false;
@@ -1822,7 +1829,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final connectionCount =
         (metrics['connectionCount'] as int?) ?? active.length;
     final live = overviewLive;
-    final rootEnabled = preferences['nativeRootEnabled'] == true;
+    final rootEnabled = _localRoot;
     final rootStarting = rootEnabled &&
         (_rootAction == 'root_start' || rootService['state'] == 'starting');
     final rootRestarting = rootEnabled && _rootAction == 'root_restart';
@@ -1843,7 +1850,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final totalLabel = !connectionsLive && totals != null ? '上次总计' : '总计';
     final showNotice = serviceTransition || (!live && !connecting);
     final failures = math.max(_trafficFailures, _connectionFailures);
-    final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
+    final uptime = rootEnabled && rootRunning ? rootService['uptimeSeconds'] as int? : null;
     final stateLabel = rootRestarting
         ? '正在重启 sing-box…'
         : rootStarting
@@ -2034,8 +2041,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       );
     }
 
-    final cpu = rootRunning ? rootService['cpuPercent'] as num? : null;
-    final resident = rootRunning ? rootService['memoryBytes'] as num? : null;
+    final cpu = rootEnabled && rootRunning ? rootService['cpuPercent'] as num? : null;
+    final resident = rootEnabled && rootRunning ? rootService['memoryBytes'] as num? : null;
     final memoryDetail = rootEnabled
         ? (resident == null ? '' : '进程常驻\n${formatBytes(resident)}')
         : '运行时占用';
@@ -3968,16 +3975,16 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   }
 
   ({bool connected, bool busy, String statusText, VoidCallback? onStatusTap}) _headerStatus() {
-    final rootEnabled = preferences['nativeRootEnabled'] == true;
+    final rootEnabled = _localRoot;
     final running = rootEnabled ? rootRunning : _apiLabel == 'API 已连接';
     final state = rootService['state'];
     final busy = rootEnabled && (probing || state == 'starting' || state == 'stopping');
-    final uptime = rootRunning ? rootService['uptimeSeconds'] as int? : null;
-    final statusText = _rootAction == 'root_restart'
+    final uptime = rootEnabled && rootRunning ? rootService['uptimeSeconds'] as int? : null;
+    final statusText = rootEnabled && _rootAction == 'root_restart'
         ? '重启中'
-        : _rootAction == 'root_start' || state == 'starting'
+        : rootEnabled && (_rootAction == 'root_start' || state == 'starting')
             ? '启动中'
-            : _rootAction == 'root_stop' || state == 'stopping'
+            : rootEnabled && (_rootAction == 'root_stop' || state == 'stopping')
                 ? '停止中'
                 : uptime != null
                     ? _uptime(uptime)
@@ -4082,7 +4089,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
 
   (String, String, bool)? _gate(int page) {
     if (page < 1 || page > 4) return null;
-    final root = preferences['nativeRootEnabled'] == true;
+    final root = _localRoot;
     if (root && _rootAction == 'root_restart') {
       return ('正在重启 sing-box…', '核心重启后会自动重新连接…', true);
     }

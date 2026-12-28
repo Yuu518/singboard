@@ -1,11 +1,12 @@
 import 'dart:async';
-import 'dart:io' show InternetAddress, InternetAddressType;
+import 'dart:io' show InternetAddress;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'glass_ui.dart';
 import 'native_stream.dart';
+import 'rule_lookup.dart';
 import 'config_page.dart' show configDirectory;
 
 typedef Item = Map<String, dynamic>;
@@ -90,6 +91,42 @@ List<(String, String)> changedGroupSelections(List<Item> prev, List<Item> next) 
     }
   }
   return changed;
+}
+
+class CatalogReads {
+  int _generation = 0;
+  bool _inflight = false;
+  bool _pending = false;
+
+  int beginLoad() {
+    _inflight = true;
+    _pending = false;
+    return ++_generation;
+  }
+
+  int? beginPoll() {
+    if (_inflight) {
+      _pending = true;
+      return null;
+    }
+    return beginLoad();
+  }
+
+  bool current(int revision) => revision == _generation;
+
+  bool finish(int revision) {
+    if (!current(revision)) return false;
+    _inflight = false;
+    final pending = _pending;
+    _pending = false;
+    return pending;
+  }
+
+  void reset() {
+    _generation++;
+    _inflight = false;
+    _pending = false;
+  }
 }
 
 bool catalogItemsEqual(dynamic a, dynamic b) {
@@ -497,14 +534,17 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   Timer? ageTimer;
   Timer? pollTimer;
   bool _appPaused = false;
-  bool _silentInflight = false;
-  bool _silentPending = false;
+  final _reads = CatalogReads();
   int matchRevision = 0;
-  Set<String> matched = {};
+  final _ruleRevision = ValueNotifier(0);
+  Map<String, bool> matched = {};
+  Map<Item, Map<String, bool>> relations = {};
+  Map<Item, bool?> decisions = {};
+  Map<Item, List<String>> references = {};
   final togglingRules = <String>{};
   String matchError = '';
   bool matching = false;
-  bool get readable => widget.preferences['nativeRootEnabled'] == true;
+  bool get readable => usesLocalRoot(widget.endpoint, widget.preferences);
 
   bool providers = false, busy = false, sortByLatency = false;
   final updatingProviders = <String>{};
@@ -513,7 +553,6 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   bool _providerRefreshInflight = false;
   bool _providerRefreshPending = false;
   bool preExpanded = false;
-  int generation = 0;
   String query = '', error = '';
 
   void _syncTabMeta() {
@@ -641,8 +680,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         widget.endpoint != old.endpoint || widget.secret != old.secret;
     if (endpointChanged || widget.reconnectGeneration != old.reconnectGeneration) {
       _resetTesting();
-      _silentInflight = false;
-      _silentPending = false;
+      _reads.reset();
       togglingRules.clear();
       providerUpdateGeneration++;
       updatingProviders.clear();
@@ -650,12 +688,26 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
       _providerRefreshInflight = false;
       _providerRefreshPending = false;
       if (endpointChanged) {
+        ruleTimer?.cancel();
+        matchRevision++;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _ruleRevision.value++;
+        });
+        matched = {};
+        relations = {};
+        decisions = {};
+        references = {};
+        matching = false;
+        matchError = '';
         delays.clear();
         _failedDelayBaselines.clear();
         v6Nodes.clear();
       }
     }
-    if (widget.enabled && !old.enabled) {
+    if (readable != usesLocalRoot(old.endpoint, old.preferences)) {
+      scheduleMatch();
+    }
+    if (widget.enabled && (!old.enabled || endpointChanged)) {
       load();
     } else if (widget.enabled &&
         widget.reconnectGeneration != old.reconnectGeneration) {
@@ -685,6 +737,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     ruleTimer?.cancel();
     ageTimer?.cancel();
     pollTimer?.cancel();
+    _ruleRevision.dispose();
     _scrollCtrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
@@ -742,20 +795,15 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
 
   Future<void> _refreshItemsSilent() async {
     if (!mounted || !widget.enabled || !widget.active || providers) return;
-    if (_silentInflight) {
-      _silentPending = true;
-      return;
-    }
-    _silentInflight = true;
-    _silentPending = false;
-    final revision = generation;
+    final revision = _reads.beginPoll();
+    if (revision == null) return;
     final ep = widget.endpoint;
     final sec = widget.secret;
     try {
       final op = widget.proxies ? 'proxies' : 'rules';
       final response = await clashRequest(ep, sec, op);
       if (!mounted ||
-          revision != generation ||
+          !_reads.current(revision) ||
           ep != widget.endpoint ||
           sec != widget.secret) {
         return;
@@ -784,28 +832,16 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
           error = '';
         });
         _syncTabMeta();
-        if (query.isNotEmpty) scheduleMatch();
+        _rulesChanged();
       }
     } catch (_) {
     } finally {
-      _silentInflight = false;
-      if (_silentPending &&
-          mounted &&
-          revision == generation &&
-          ep == widget.endpoint &&
-          sec == widget.secret &&
-          widget.enabled &&
-          widget.active &&
-          !providers) {
-        _silentPending = false;
-        unawaited(_refreshItemsSilent());
-      }
+      if (_reads.finish(revision)) unawaited(_refreshItemsSilent());
     }
   }
 
   Future<void> load({bool silent = false}) async {
-    final revision = ++generation;
-    _silentPending = false;
+    final revision = _reads.beginLoad();
     if (!silent) {
       setState(() {
         busy = true;
@@ -815,7 +851,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     try {
       final op = widget.proxies ? 'proxies' : 'rules';
       final response = await clashRequest(widget.endpoint, widget.secret, op);
-      if (!mounted || revision != generation) return;
+      if (!mounted || !_reads.current(revision)) return;
       final next = ((widget.proxies ? response : response['rules']) as List)
           .cast<Item>();
       _prepareLoadedItems(next);
@@ -839,7 +875,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
           providerApiReady = false;
         }
       }
-      if (!mounted || revision != generation) return;
+      if (!mounted || !_reads.current(revision)) return;
       var selectionChanged = false;
       setState(() {
         if (widget.proxies) {
@@ -862,47 +898,73 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
       if (selectionChanged) {
         widget.onProxyChanged?.call();
       }
-      if (!widget.proxies && query.isNotEmpty) scheduleMatch();
+      if (!widget.proxies) _rulesChanged();
     } catch (e) {
-      if (mounted && revision == generation && !silent) {
+      if (mounted && _reads.current(revision) && !silent) {
         setState(() {
           items = [];
           error = e.toString();
         });
+        if (!widget.proxies) _rulesChanged();
       }
     } finally {
-      if (mounted && revision == generation && !silent) {
+      if (mounted && _reads.current(revision) && busy) {
         setState(() => busy = false);
       }
+      if (_reads.finish(revision)) unawaited(_refreshItemsSilent());
     }
+  }
+
+  void _rulesChanged() {
+    if (query.isNotEmpty) scheduleMatch();
+    _ruleRevision.value++;
   }
 
   void scheduleMatch() {
     final revision = ++matchRevision;
     ruleTimer?.cancel();
     final q = query;
-    final parts = q.split('/');
-    final addr = InternetAddress.tryParse(parts.first);
-    final prefix = parts.length == 2 ? int.tryParse(parts.last) : null;
-    final isIp = addr != null && (parts.length == 1 ||
-        (parts.length == 2 && prefix != null && prefix >= 0 && prefix <= addr.rawAddress.length * 8));
-    final isDomain = RegExp(r'^(?:[a-z0-9_-]+\.)+[a-z0-9-]{2,}\.?$', caseSensitive: false).hasMatch(q);
-    final lookup = !widget.proxies && readable && q.isNotEmpty && (providers || isIp || isDomain) && providerItems.isNotEmpty;
+    final lookup = !widget.proxies && q.isNotEmpty &&
+        ((providers && readable && providerItems.isNotEmpty) || _isLookupQuery(q));
     setState(() {
       matched = {};
+      relations = {};
+      decisions = {};
+      references = {};
       matchError = '';
       matching = lookup;
     });
     if (!lookup) return;
-    final tags = providerItems.map((p) => p['name']).whereType<String>().toList();
+    final local = readable;
+    final rules = providers ? <Item>[] : items.toList();
+    final tags = local ? providerItems.map((p) => p['name']).whereType<String>().toList() : <String>[];
     ruleTimer = Timer(const Duration(milliseconds: 400), () async {
       try {
-        final r = await configRequest(await configDirectory(), 'rule_matches', {'tags': tags, 'query': q}) as Item;
+        final r = await configRequest(await configDirectory(), 'rule_matches', {
+          'tags': tags,
+          'query': q,
+          'remote': !local,
+          'rules': rules.map((rule) => {
+            'payload': rule['payload'],
+            'condition': rule['condition'],
+            'rule_set_ip_cidr_match_source': rule['rule_set_ip_cidr_match_source'],
+          }).toList(),
+        }) as Item;
         if (!mounted || revision != matchRevision) return;
+        final next = ruleDecisions(rules, r['decisions'] as List);
+        final tagsByRule = ruleReferences(rules, r['references'] as List);
+        final nextRelations = ruleRelations(rules, r['relations'] as List);
         setState(() {
-          matched = (r['hits'] as List).cast<String>().toSet();
+          decisions = next;
+          references = tagsByRule;
+          relations = nextRelations;
+          matched = {
+            for (final tag in (r['hits'] as List).cast<String>()) tag: true,
+            for (final tag in (r['misses'] as List).cast<String>()) tag: false,
+          };
           matchError = (r['errors'] as List).join('\n');
         });
+        _ruleRevision.value++;
       } catch (e) {
         if (mounted && revision == matchRevision) setState(() => matchError = e.toString());
       } finally {
@@ -968,23 +1030,51 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
 
   void inspectRule(int index, Item rule) {
     final uuid = _ruleUuid(rule);
-    final providerCounts = <String, int>{
-      for (final p in providerItems)
-        if (p['name'] is String)
-          p['name'] as String: (p['ruleCount'] as num?)?.toInt() ?? 0,
-    };
+    if (togglingRules.contains(uuid)) return;
+    final endpoint = widget.endpoint;
+    final secret = widget.secret;
+    int? currentIndex() => mounted && endpoint == widget.endpoint && secret == widget.secret
+        ? inspectedRuleIndex(items, index, uuid)
+        : null;
+    Widget? last;
     showGlassDialog<void>(
       context: context,
-      builder: (_) => _RuleInspectDialog(
-        index: index,
-        rule: rule,
-        clauses: _parseClauses(rule),
-        action: _parseAction(rule),
-        providerCounts: providerCounts,
-        readable: readable,
-        onOpenProvider: rulesTool,
-        initialToggling: uuid.isNotEmpty && togglingRules.contains(uuid),
-        onToggleRule: uuid.isEmpty ? null : () => toggleRule(rule),
+      builder: (_) => ValueListenableBuilder<int>(
+        valueListenable: _ruleRevision,
+        builder: (context, _, _) {
+          final i = currentIndex();
+          if (i == null) {
+            final route = ModalRoute.of(context);
+            if (route?.isCurrent == true) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (context.mounted && route!.isCurrent && currentIndex() == null) {
+                  Navigator.of(context).pop();
+                }
+              });
+            }
+            return last ?? const SizedBox.shrink();
+          }
+          final current = items[i];
+          final dialog = _RuleInspectDialog(
+            index: i,
+            rule: current,
+            clauses: _parseClauses(current),
+            action: _parseAction(current),
+            providerCounts: {
+              for (final p in providerItems)
+                if (p['name'] is String)
+                  p['name'] as String: (p['ruleCount'] as num?)?.toInt() ?? 0,
+            },
+            readable: readable,
+            onOpenProvider: rulesTool,
+            onToggleRule: uuid.isEmpty ? null : () async {
+              final target = currentIndex();
+              if (target != null) await toggleRule(items[target]);
+            },
+          );
+          last = dialog;
+          return dialog;
+        },
       ),
     );
   }
@@ -1608,19 +1698,8 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     return (c.dangerSoft, c.dangerInk);
   }
 
-  List<String> _splitRawValues(String raw) {
-    if (raw.startsWith('[') && raw.endsWith(']')) {
-      return raw
-          .substring(1, raw.length - 1)
-          .split(RegExp(r'\s+'))
-          .where((s) => s.isNotEmpty)
-          .toList();
-    }
-    return [raw];
-  }
-
   _ClausePart _itemToClause(String key, String raw, bool negated) {
-    final list = _splitRawValues(raw);
+    final list = splitRuleValues(raw, key: key);
     if (key == 'rule_set') {
       return _ClausePart.sets(
         negated: negated,
@@ -1658,7 +1737,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     );
   }
 
-  List<_ClausePart> _termToClauses(String term) {
+  List<_ClausePart> _termToClauses(String term, Map<String, bool>? rowRelations) {
     var body = term.trim();
     var negated = false;
     if (body.startsWith('!(') && body.endsWith(')')) {
@@ -1667,37 +1746,35 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     } else if (body.startsWith('(') && body.endsWith(')')) {
       body = body.substring(1, body.length - 1);
     }
-    final matches =
-        RegExp(r'([a-z_]+)=(\[[^\]]*\]|\S+)').allMatches(body).toList();
-    if (matches.isEmpty) {
+    final matches = ruleConditionPattern.allMatches(body).toList();
+    if (matches.isEmpty || splitRuleTerms(body).length > 1) {
       return [_ClausePart.item(negated: negated, values: [body], mono: true)];
     }
     final out = <_ClausePart>[];
-    for (var i = 0; i < matches.length; i++) {
-      if (i > 0) out.add(const _ClausePart.op('且'));
-      out.add(
-        _itemToClause(
-          matches[i].group(1)!,
-          matches[i].group(2)!,
-          negated && i == 0,
-        ),
-      );
+    final grouped = negated && matches.length > 1;
+    if (grouped) out.add(const _ClausePart.op('非（'));
+    bool destination(RegExpMatch m) =>
+        ruleDestinations.contains(m.group(1)) ||
+        (m.group(1) == 'rule_set' && rowRelations?[m.group(2)] == true);
+    final targets = matches.where(destination).toList();
+    final others = matches.where((m) => !destination(m));
+    final wrap = targets.length > 1 && (!grouped || others.isNotEmpty);
+    if (wrap) out.add(const _ClausePart.op('（'));
+    for (final m in targets) {
+      if (m != targets.first) out.add(const _ClausePart.op('或'));
+      out.add(_itemToClause(m.group(1)!, m.group(2)!, negated && !grouped));
     }
-    return out;
-  }
-
-  List<(String?, String)> _splitPayloadTerms(String payload) {
-    final trimmed = payload.trim();
-    if (trimmed.isEmpty) return const [];
-    final parts = trimmed.split(RegExp(r'\s(&&|\|\|)\s'));
-    final ops = RegExp(r'\s(&&|\|\|)\s')
-        .allMatches(trimmed)
-        .map((m) => m.group(1) == '&&' ? '且' : '或')
-        .toList();
-    final out = <(String?, String)>[];
-    for (var i = 0; i < parts.length; i++) {
-      out.add((i == 0 ? null : ops[i - 1], parts[i]));
+    if (wrap) out.add(const _ClausePart.op('）'));
+    for (final m in others) {
+      if (targets.isNotEmpty || m != others.first) {
+        final op = targets.isNotEmpty && m.group(1) == 'rule_set'
+            ? ruleSetOperator(rowRelations, m.group(2)!)
+            : '且';
+        out.add(_ClausePart.op(op));
+      }
+      out.add(_itemToClause(m.group(1)!, m.group(2)!, negated && !grouped));
     }
+    if (grouped) out.add(const _ClausePart.op('）'));
     return out;
   }
 
@@ -1708,9 +1785,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     final payload = (rule['payload']?.toString() ?? '').trim();
     if (payload.isEmpty) return const [_ClausePart.allTraffic()];
     final out = <_ClausePart>[];
-    for (final (op, term) in _splitPayloadTerms(payload)) {
+    for (final (op, term) in splitRuleTerms(payload)) {
       if (op != null) out.add(_ClausePart.op(op));
-      out.addAll(_termToClauses(term));
+      out.addAll(_termToClauses(term, relations[rule]));
     }
     return out;
   }
@@ -1733,175 +1810,19 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     ).hasMatch(q);
   }
 
-  bool _isPrivateIp(InternetAddress addr) {
-    final b = addr.rawAddress;
-    if (addr.type == InternetAddressType.IPv4 && b.length == 4) {
-      if (b[0] == 10 || b[0] == 127 || b[0] == 0) return true;
-      if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
-      if (b[0] == 192 && b[1] == 168) return true;
-      if (b[0] == 169 && b[1] == 254) return true;
-      if (b[0] == 100 && (b[1] & 0xC0) == 64) return true;
-      if (b[0] == 255 && b[1] == 255 && b[2] == 255 && b[3] == 255) return true;
-      return false;
-    }
-    if (addr.type == InternetAddressType.IPv6 && b.length == 16) {
-      final allZero = b.every((x) => x == 0);
-      final loopback = b.sublist(0, 15).every((x) => x == 0) && b[15] == 1;
-      final ula = (b[0] & 0xFE) == 0xFC;
-      final linkLocal = b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
-      return allZero || loopback || ula || linkLocal;
-    }
-    return false;
-  }
-
-  bool _ipInCidr(InternetAddress addr, String cidr) {
-    final cut = cidr.indexOf('/');
-    if (cut < 0) {
-      final net = InternetAddress.tryParse(cidr);
-      if (net == null || net.type != addr.type) return false;
-      final a = addr.rawAddress;
-      final n = net.rawAddress;
-      for (var i = 0; i < a.length; i++) {
-        if (a[i] != n[i]) return false;
-      }
-      return true;
-    }
-    final net = InternetAddress.tryParse(cidr.substring(0, cut));
-    final prefix = int.tryParse(cidr.substring(cut + 1));
-    if (net == null || prefix == null || net.type != addr.type) return false;
-    final a = addr.rawAddress;
-    final n = net.rawAddress;
-    final maxBits = a.length * 8;
-    if (prefix < 0 || prefix > maxBits) return false;
-    final fullBytes = prefix ~/ 8;
-    for (var i = 0; i < fullBytes; i++) {
-      if (a[i] != n[i]) return false;
-    }
-    final rem = prefix % 8;
-    if (rem > 0) {
-      final mask = (0xFF << (8 - rem)) & 0xFF;
-      if ((a[fullBytes] & mask) != (n[fullBytes] & mask)) return false;
-    }
-    return true;
-  }
-
-  bool? _evalItemForLookup(String key, String raw, String q, InternetAddress? ip) {
-    final list = _splitRawValues(raw);
-    switch (key) {
-      case 'rule_set':
-        return list.any(matched.contains);
-      case 'domain':
-        if (ip != null) return false;
-        final host = q.replaceFirst(RegExp(r'\.$'), '').toLowerCase();
-        return list.any(
-          (v) => host == v.replaceFirst(RegExp(r'\.$'), '').toLowerCase(),
-        );
-      case 'domain_suffix':
-        if (ip != null) return false;
-        final host = q.replaceFirst(RegExp(r'\.$'), '').toLowerCase();
-        return list.any((v) {
-          final suffix = v
-              .replaceFirst(RegExp(r'^\.'), '')
-              .replaceFirst(RegExp(r'\.$'), '')
-              .toLowerCase();
-          return suffix.isNotEmpty &&
-              (host == suffix || host.endsWith('.$suffix'));
-        });
-      case 'domain_keyword':
-        if (ip != null) return false;
-        final host = q.toLowerCase();
-        return list.any((v) => v.isNotEmpty && host.contains(v.toLowerCase()));
-      case 'ip_cidr':
-        if (ip == null) return null;
-        return list.any((cidr) => _ipInCidr(ip, cidr));
-      case 'ip_is_private':
-        if (ip == null) return null;
-        return _isPrivateIp(ip) == (raw == 'true');
-      case 'ip_version':
-        if (ip == null) return null;
-        return (ip.type == InternetAddressType.IPv4 && raw == '4') ||
-            (ip.type == InternetAddressType.IPv6 && raw == '6');
-      default:
-        return null;
-    }
-  }
-
-  bool? _evalTermForLookup(String term, String q, InternetAddress? ip) {
-    var body = term.trim();
-    var negated = false;
-    if (body.startsWith('!(') && body.endsWith(')')) {
-      negated = true;
-      body = body.substring(2, body.length - 1);
-    } else if (body.startsWith('(') && body.endsWith(')')) {
-      body = body.substring(1, body.length - 1);
-    }
-    final matches =
-        RegExp(r'([a-z_]+)=(\[[^\]]*\]|\S+)').allMatches(body).toList();
-    if (matches.isEmpty) return null;
-    var allKnown = true;
-    for (final m in matches) {
-      final res = _evalItemForLookup(m.group(1)!, m.group(2)!, q, ip);
-      if (res == false) return negated;
-      if (res == null) allKnown = false;
-    }
-    return allKnown ? !negated : null;
-  }
-
-  bool _evalRuleForLookup(Item rule, String q) {
-    if (rule['condition']?.toString() == '最终回退') return true;
-    final payload = (rule['payload']?.toString() ?? '').trim();
-    if (payload.isEmpty) return true;
-    final host = q.contains('/') ? q.split('/').first : q;
-    final ip = InternetAddress.tryParse(host);
-    bool? acc;
-    for (final (op, term) in _splitPayloadTerms(payload)) {
-      final val = _evalTermForLookup(term, q, ip);
-      if (op == null) {
-        acc = val;
-      } else if (op == '且') {
-        if (acc == false || val == false) {
-          acc = false;
-        } else if (acc == true && val == true) {
-          acc = true;
-        } else {
-          acc = null;
-        }
-      } else {
-        if (acc == true || val == true) {
-          acc = true;
-        } else if (acc == false && val == false) {
-          acc = false;
-        } else {
-          acc = null;
-        }
-      }
-    }
-    return acc == true;
-  }
-
   _RuleTrace? _computeTrace() {
     if (widget.proxies || providers || !_isLookupQuery(query)) return null;
-    int? winner;
-    final passed = <int>{};
-    final shadowed = <int>{};
-    for (var i = 0; i < items.length; i++) {
-      final r = items[i];
-      if (_isRuleDisabled(r)) continue;
-      if (!_evalRuleForLookup(r, query)) continue;
-      final act = _parseAction(r);
-      if (act.kind == 'pass') {
-        if (winner == null) passed.add(i);
-      } else if (winner == null) {
-        winner = i;
-      } else {
-        shadowed.add(i);
-      }
-    }
+    final trace = traceRules(
+      items.length,
+      (i) => _isRuleDisabled(items[i]),
+      (i) => decisions[items[i]],
+      (i) => _parseAction(items[i]).kind == 'pass',
+    );
     return _RuleTrace(
       query: query,
-      winner: winner,
-      passed: passed,
-      shadowed: shadowed,
+      winner: trace.winner,
+      passed: trace.passed,
+      shadowed: trace.shadowed,
       pending: matching,
     );
   }
@@ -1971,15 +1892,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
 
   Map<String, List<(int, String)>> _ruleProviderUsage() {
     final usage = <String, List<(int, String)>>{};
-    final pat = RegExp(r'rule_set=(\[[^\]]*\]|[^\s\]]+)');
     for (var i = 0; i < items.length; i++) {
       final payload = items[i]['payload']?.toString() ?? '';
-      final tags = <String>{};
-      for (final m in pat.allMatches(payload)) {
-        final raw = m.group(1)!;
-        final body = raw.startsWith('[') ? raw.substring(1, raw.length - 1) : raw;
-        tags.addAll(body.split(RegExp(r'\s+')).where((s) => s.isNotEmpty));
-      }
+      final tags = (references[items[i]] ?? ruleSetTags(payload)).toSet();
       if (tags.isEmpty) continue;
       final act = _parseAction(items[i]);
       for (final tag in tags) {
@@ -2989,7 +2904,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
             );
           }
           for (final (short, full) in part.sets) {
-            final isHit = matched.contains(full);
+            final isHit = matched[full] == true;
             final provCount = providerCounts[full];
             final canOpen = readable && provCount != null;
             chips.add(
@@ -3565,15 +3480,12 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     final source = providers ? providerItems : items;
     final shown = source.where((item) {
       if (query.isEmpty) return true;
-      if (!widget.proxies && providers) return matched.contains(item['name']);
+      if (!widget.proxies && providers) {
+        return matched[item['name']] == true ||
+            (item['name']?.toString().toLowerCase().contains(query) ?? false);
+      }
       if (!widget.proxies) {
-        final clauses = _parseClauses(item);
-        if (clauses.any((p) => p.kind == 'sets' && p.sets.any((s) => matched.contains(s.$2)))) {
-          return true;
-        }
-        if (_isLookupQuery(query) && _evalRuleForLookup(item, query)) {
-          return true;
-        }
+        if (ruleVisible(decisions[item], references[item], matched)) return true;
       }
       final values = <dynamic>[
         item['name'],
@@ -3606,7 +3518,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                 hint: widget.proxies
                     ? (providers ? '搜索代理提供商' : '搜索节点或代理组')
                     : providers
-                        ? (readable ? '输入域名或 IP，查找命中的规则提供商' : '开启 root 模式后可按域名或 IP 查找')
+                        ? (readable ? '输入域名或 IP，查找命中的规则提供商' : '本机 Root 模式可按域名或 IP 查找')
                         : (readable ? '搜索规则、出站、域名或 IP' : '搜索规则或出站'),
                 value: query,
                 onChanged: (v) {
@@ -3677,7 +3589,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
               matchError,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: c.dangerInk),
+              style: TextStyle(fontSize: 12, color: c.muted),
             ),
           ),
         if (busy || matching)
@@ -3838,7 +3750,7 @@ class _RuleDetailState extends State<_RuleDetail> {
   List<Item> entries = [], shown = [];
   List<(String, int)> typeCounts = [];
   String? activeType;
-  String query = '', error = '', match = '';
+  String query = '', error = '', match = '', source = '';
   Timer? timer;
   Timer? ageTimer;
   bool loading = true;
@@ -3917,9 +3829,10 @@ class _RuleDetailState extends State<_RuleDetail> {
   Future<void> load() async {
     setState(() { loading = true; error = ''; });
     try {
-      final rows = await configRequest(await configDirectory(), 'rule_entries', {'tag': name}) as List;
+      final details = await configRequest(await configDirectory(), 'rule_entries', {'tag': name}) as Item;
       if (!mounted) return;
-      entries = _sortEntries(rows.cast<Item>());
+      source = details['source'] as String? ?? '';
+      entries = _sortEntries((details['entries'] as List).cast<Item>());
       typeCounts = _collectTypeCounts(entries);
       activeType = null;
       filter(search.text);
@@ -3956,15 +3869,21 @@ class _RuleDetailState extends State<_RuleDetail> {
     final q = input.trim().toLowerCase();
     setState(() {
       query = q;
-      match = q.isEmpty ? '' : '正在匹配…';
+      match = q.isEmpty ? source : '正在匹配…';
       shown = _computeShown(q, activeType);
     });
     if (q.isEmpty) return;
     timer = Timer(const Duration(milliseconds: 500), () async {
       try {
         final result = await configRequest(await configDirectory(), 'rule_matches', {'tags': [name], 'query': q}) as Item;
-        if (mounted && query == q) setState(() => match = (result['errors'] as List).isNotEmpty
-            ? (result['errors'] as List).first.toString() : (result['hits'] as List).isEmpty ? '未命中' : '命中');
+        if (mounted && query == q) {
+          final lines = [
+            if ((result['hits'] as List).contains(name)) '命中',
+            if ((result['misses'] as List).contains(name)) '未命中',
+            ...(result['errors'] as List).cast<String>(),
+          ];
+          setState(() => match = lines.join('\n'));
+        }
       } catch (e) {
         if (mounted && query == q) setState(() => match = e.toString());
       }
@@ -4084,7 +4003,6 @@ class _RuleInspectDialog extends StatefulWidget {
   final Map<String, int> providerCounts;
   final bool readable;
   final ValueChanged<String> onOpenProvider;
-  final bool initialToggling;
   final Future<void> Function()? onToggleRule;
 
   const _RuleInspectDialog({
@@ -4095,7 +4013,6 @@ class _RuleInspectDialog extends StatefulWidget {
     required this.providerCounts,
     required this.readable,
     required this.onOpenProvider,
-    this.initialToggling = false,
     this.onToggleRule,
   });
 
@@ -4111,7 +4028,13 @@ class _RuleInspectDialogState extends State<_RuleInspectDialog> {
   void initState() {
     super.initState();
     _disabled = widget.rule['disabled'] == true;
-    _toggling = widget.initialToggling;
+    _toggling = false;
+  }
+
+  @override
+  void didUpdateWidget(_RuleInspectDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_toggling) _disabled = widget.rule['disabled'] == true;
   }
 
   Future<void> _handleToggle() async {

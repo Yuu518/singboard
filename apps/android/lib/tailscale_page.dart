@@ -43,6 +43,10 @@ class _TailscalePageState extends State<TailscalePage> {
   final _sshUserCtrl = TextEditingController(text: 'root');
   final _sshCmdCtrl = TextEditingController();
 
+  String? _endpoint;
+  int _inboxEpoch = 0;
+  int _sshEpoch = 0;
+  bool _sshOpening = false;
   int? _inboxHandle;
   String? _inboxTag;
   Map<String, dynamic>? _inbox;
@@ -77,6 +81,7 @@ class _TailscalePageState extends State<TailscalePage> {
       (widget.preferences['tailscaleCollapsedGroups'] as List? ?? const [])
           .whereType<String>(),
     );
+    _endpoint = widget.controller.currentEndpointTag;
     widget.controller.addListener(_onControllerChanged);
     _streamTimer = Timer.periodic(
       const Duration(milliseconds: 250),
@@ -106,6 +111,24 @@ class _TailscalePageState extends State<TailscalePage> {
 
   void _onControllerChanged() {
     if (!mounted) return;
+    final tag = widget.controller.currentEndpointTag;
+    if (_endpoint != tag) {
+      _endpoint = tag;
+      _resetInbox();
+      _resetSsh(null);
+      _uploadTarget = null;
+      if (_tab == 1) unawaited(_ensureInbox());
+    } else if (_sshPeerId != null && widget.controller.currentEndpoint != null &&
+        !tailscaleAllPeers(widget.controller.currentEndpoint!).any(
+          (p) => p['stableId'] == _sshPeerId && tailscaleHasSsh(p),
+        )) {
+      _resetSsh(null);
+    }
+    final current = widget.controller.currentEndpoint;
+    if (current == null || current['canShareFiles'] != true ||
+        !taildropTargets(current).any((p) => p['stableId'] == _uploadTarget)) {
+      _uploadTarget = null;
+    }
     if (!widget.controller.connecting && !widget.controller.hasEndpoints &&
         ModalRoute.of(context)?.isCurrent == true) {
       Navigator.of(context).maybePop();
@@ -135,42 +158,73 @@ class _TailscalePageState extends State<TailscalePage> {
     showGlassToast(context, msg, error: error);
   }
 
+  void _resetInbox() {
+    _inboxEpoch++;
+    final old = _inboxHandle;
+    _inboxHandle = null;
+    _inboxTag = null;
+    _inbox = null;
+    if (old != null) unawaited(widget.controller.closeFeed(old));
+  }
+
+  void _resetSsh(String? peer) {
+    _sshEpoch++;
+    final old = _sshHandle;
+    _sshPeerId = peer;
+    _sshHandle = null;
+    _sshReady = false;
+    _sshOpening = false;
+    _sshOutput = '';
+    _sshBanner = '';
+    _sshStatus = '';
+    _sshCmdCtrl.clear();
+    if (old != null) unawaited(widget.controller.closeFeed(old));
+  }
+
   Future<void> _ensureInbox() async {
-    final tag = widget.controller.currentEndpointTag;
-    if (tag == null) return;
-    if (_inboxHandle != null && _inboxTag == tag) return;
-    if (_inboxHandle != null) {
-      await widget.controller.closeFeed(_inboxHandle!);
-      _inboxHandle = null;
-    }
+    final controller = widget.controller;
+    final tag = controller.currentEndpointTag;
+    if (tag == null || _inboxTag == tag) return;
+    final epoch = ++_inboxEpoch;
     _inboxTag = tag;
     try {
-      final ep = widget.controller.currentEndpoint;
+      final ep = controller.currentEndpoint;
       if (((ep?['unreadFileCount'] as num?)?.toInt() ?? 0) > 0) {
-        await widget.controller.markInboxRead();
+        await controller.markInboxRead();
       }
-      final h = await widget.controller.openFeed({'feed': 'inbox', 'tag': tag});
-      if (mounted) setState(() => _inboxHandle = h);
-    } catch (_) {}
+      if (!mounted || epoch != _inboxEpoch) return;
+      final h = await controller.openFeed({'feed': 'inbox', 'tag': tag});
+      if (!mounted || epoch != _inboxEpoch) {
+        await controller.closeFeed(h);
+        return;
+      }
+      setState(() => _inboxHandle = h);
+    } catch (_) {
+      if (mounted && epoch == _inboxEpoch) _resetInbox();
+    }
   }
 
   Future<void> _drainActiveStreams() async {
     if (!mounted) return;
     if (_inboxHandle != null) {
       try {
-        final raw = await widget.controller.drain(_inboxHandle!);
+        final handle = _inboxHandle!;
+        final raw = await widget.controller.drain(handle);
+        if (!mounted || handle != _inboxHandle) return;
         final events = (raw['events'] as List?) ?? const [];
         for (final ev in events) {
           if (ev is Map && ev['data'] is Map && mounted) {
             setState(() => _inbox = Map<String, dynamic>.from(ev['data'] as Map));
           }
         }
-        if (raw['finished'] == true) _inboxHandle = null;
+        if (raw['finished'] == true) setState(_resetInbox);
       } catch (_) {}
     }
     if (_downloadHandle != null) {
       try {
-        final raw = await widget.controller.drain(_downloadHandle!);
+        final handle = _downloadHandle!;
+        final raw = await widget.controller.drain(handle);
+        if (!mounted || handle != _downloadHandle) return;
         final events = (raw['events'] as List?) ?? const [];
         String? err;
         var done = false;
@@ -186,6 +240,9 @@ class _TailscalePageState extends State<TailscalePage> {
               err = (ev['error'] as Map)['message']?.toString();
             }
           }
+        }
+        if (err != null || done || raw['finished'] == true) {
+          unawaited(widget.controller.closeFeed(handle));
         }
         if (err != null) {
           _downloadHandle = null;
@@ -205,7 +262,9 @@ class _TailscalePageState extends State<TailscalePage> {
     }
     if (_sshHandle != null) {
       try {
-        final raw = await widget.controller.drain(_sshHandle!);
+        final handle = _sshHandle!;
+        final raw = await widget.controller.drain(handle);
+        if (!mounted || handle != _sshHandle) return;
         final events = (raw['events'] as List?) ?? const [];
         var changed = false;
         for (final ev in events) {
@@ -265,13 +324,14 @@ class _TailscalePageState extends State<TailscalePage> {
   Future<void> _pickAndUpload(Map<String, dynamic> ep) async {
     if (_pickingUpload || _upload != null) return;
     final peers = taildropTargets(ep);
-    final peer = peers.where((p) => p['stableId'] == _uploadTarget).firstOrNull ?? peers.firstOrNull;
+    final peer = peers.where((p) => p['stableId'] == _uploadTarget).firstOrNull;
     if (peer == null) {
       _toast('没有可接收文件的设备', error: true);
       return;
     }
     final controller = widget.controller;
     final service = controller.selectedServiceTag;
+    final epoch = controller.generation;
     final tag = ep['endpointTag'] as String;
     String? dir;
     setState(() => _pickingUpload = true);
@@ -280,8 +340,13 @@ class _TailscalePageState extends State<TailscalePage> {
       if (picked == null) return;
       dir = picked['batchDir'] as String;
       if (!mounted) return;
-      if (controller.connecting || controller.selectedServiceTag != service) {
-        throw StateError('Service API 已切换，请重新选择文件');
+      final current = controller.currentEndpoint;
+      if (controller.connecting || controller.generation != epoch ||
+          controller.selectedServiceTag != service || current == null ||
+          current['endpointTag'] != tag || current['canShareFiles'] != true ||
+          peer['stableId'] != _uploadTarget ||
+          !taildropTargets(current).any((p) => p['stableId'] == _uploadTarget)) {
+        throw StateError('接收目标已变化，请重新选择设备和文件');
       }
       final files = (picked['files'] as List).whereType<Map>().toList();
       if (files.isEmpty) return;
@@ -317,13 +382,15 @@ class _TailscalePageState extends State<TailscalePage> {
     }
   }
 
-  Future<void> _startDownload(String name, int size) async {
+  Future<void> _startDownload(int epoch, String name, int size) async {
+    final controller = widget.controller;
+    if (epoch != _inboxEpoch) return;
     try {
       final tempPath = await _platformChannel.invokeMethod<String>(
         'taildropDownloadTemp',
         {'name': name},
       );
-      if (tempPath == null || !mounted) return;
+      if (tempPath == null || !mounted || epoch != _inboxEpoch) return;
       final h = await widget.controller.openFeed({
         'feed': 'download',
         if (widget.controller.currentEndpointTag != null)
@@ -331,7 +398,10 @@ class _TailscalePageState extends State<TailscalePage> {
         'name': name,
         'destination': tempPath,
       });
-      if (!mounted) return;
+      if (!mounted || epoch != _inboxEpoch || _downloadHandle != null) {
+        await controller.closeFeed(h);
+        return;
+      }
       setState(() {
         _downloadHandle = h;
         _downloadTempPath = tempPath;
@@ -345,17 +415,15 @@ class _TailscalePageState extends State<TailscalePage> {
   }
 
   Future<void> _toggleSsh(Map<String, dynamic> ep) async {
-    if (_sshHandle != null) {
-      await widget.controller.closeFeed(_sshHandle!);
-      if (mounted) {
-        setState(() {
-          _sshHandle = null;
-          _sshReady = false;
-          _sshStatus = '已断开';
-        });
-      }
+    if (_sshHandle != null || _sshOpening) {
+      setState(() {
+        _resetSsh(_sshPeerId);
+        _sshStatus = '已断开';
+      });
       return;
     }
+    final controller = widget.controller;
+    final epoch = ++_sshEpoch;
     final peers = tailscaleAllPeers(ep).where(tailscaleHasSsh).toList();
     final peerId = _sshPeerId ?? peers.firstOrNull?['stableId']?.toString();
     if (peerId == null || peerId.isEmpty) {
@@ -364,6 +432,8 @@ class _TailscalePageState extends State<TailscalePage> {
     }
     final user = _sshUserCtrl.text.trim().isEmpty ? 'root' : _sshUserCtrl.text.trim();
     setState(() {
+      _sshOpening = true;
+      _sshPeerId = peerId;
       _sshBanner = '';
       _sshOutput = '';
       _sshReady = false;
@@ -379,9 +449,20 @@ class _TailscalePageState extends State<TailscalePage> {
         'columns': 64,
         'rows': 22,
       });
-      if (mounted) setState(() => _sshHandle = h);
+      if (!mounted || epoch != _sshEpoch) {
+        await controller.closeFeed(h);
+        return;
+      }
+      setState(() {
+        _sshHandle = h;
+        _sshOpening = false;
+      });
     } catch (e) {
-      if (mounted) setState(() => _sshStatus = '连接失败：$e');
+      if (!mounted || epoch != _sshEpoch) return;
+      setState(() {
+        _sshOpening = false;
+        _sshStatus = '连接失败：$e';
+      });
       _toast('SSH 连接失败：$e', error: true);
     }
   }
@@ -622,7 +703,7 @@ class _TailscalePageState extends State<TailscalePage> {
         },
         onOpenSsh: (id) {
           setState(() {
-            _sshPeerId = id;
+            if (_sshPeerId != id) _resetSsh(id);
             _tab = 2;
           });
         },
@@ -818,9 +899,6 @@ class _TailscalePageState extends State<TailscalePage> {
                                     widget.controller.selectEndpoint(
                                       item['endpointTag'].toString(),
                                     );
-                                    _inboxTag = null;
-                                    _inbox = null;
-                                    if (_tab == 1) unawaited(_ensureInbox());
                                   },
                                   child: GlassControl(
                                     radius: 999,
@@ -1565,7 +1643,8 @@ class _TailscalePageState extends State<TailscalePage> {
     bool canShare,
   ) {
     final targets = taildropTargets(ep);
-    final selectedTarget = (targets.where((p) => p['stableId'] == _uploadTarget).firstOrNull ?? targets.firstOrNull)?['stableId'];
+    final selectedTarget = targets.where((p) => p['stableId'] == _uploadTarget).firstOrNull?['stableId'];
+    final inboxEpoch = _inboxEpoch;
     final receiving = (_inbox?['receiving'] as List? ?? const [])
         .whereType<Map>()
         .map((e) => Map<String, dynamic>.from(e))
@@ -1687,7 +1766,7 @@ class _TailscalePageState extends State<TailscalePage> {
                   builder: (context) {
                     final scope = GlassScope.of(context);
                     final busy = _pickingUpload || _upload != null;
-                    final disabled = targets.isEmpty || busy;
+                    final disabled = selectedTarget == null || busy;
                     final targetPeer = targets
                         .where((p) => p['stableId'] == selectedTarget)
                         .firstOrNull;
@@ -1735,6 +1814,8 @@ class _TailscalePageState extends State<TailscalePage> {
                                       ? '正在发送文件…'
                                       : (targets.isEmpty
                                           ? '暂无可接收设备'
+                                          : selectedTarget == null
+                                          ? '请选择接收设备'
                                           : '拖拽文件到此处，或点击选择'),
                                   textAlign: TextAlign.center,
                                   style: TextStyle(
@@ -1820,7 +1901,7 @@ class _TailscalePageState extends State<TailscalePage> {
                             ),
                           ),
                           TextButton(
-                            onPressed: () => widget.controller.cancelReceiving(
+                            onPressed: () => inboxEpoch != _inboxEpoch ? null : widget.controller.cancelReceiving(
                               item['senderId']?.toString() ?? '',
                               item['name']?.toString() ?? '',
                             ),
@@ -1891,6 +1972,7 @@ class _TailscalePageState extends State<TailscalePage> {
                         onPressed: _downloadHandle != null
                             ? null
                             : () => _startDownload(
+                                  inboxEpoch,
                                   f['name']?.toString() ?? '',
                                   (f['size'] as num?)?.toInt() ?? 0,
                                 ),
@@ -1906,6 +1988,7 @@ class _TailscalePageState extends State<TailscalePage> {
                       TextButton(
                         onPressed: () async {
                           try {
+                            if (inboxEpoch != _inboxEpoch) return;
                             await widget.controller.deleteFile(f['name']?.toString() ?? '');
                             _toast('已从 Taildrop 接收目录删除文件');
                           } catch (e) {
@@ -1965,7 +2048,10 @@ class _TailscalePageState extends State<TailscalePage> {
                               final online = p['online'] == true;
                               return GestureDetector(
                                 onTap: () => setState(
-                                  () => _sshPeerId = p['stableId']?.toString(),
+                                  () {
+                                    final id = p['stableId']?.toString();
+                                    if (_sshPeerId != id) _resetSsh(id);
+                                  },
                                 ),
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
@@ -2050,7 +2136,7 @@ class _TailscalePageState extends State<TailscalePage> {
                       foregroundColor: Colors.white,
                       shape: const StadiumBorder(),
                     ),
-                    child: Text(_sshHandle != null ? '断开' : '连接 SSH'),
+                    child: Text(_sshOpening ? '取消连接' : _sshHandle != null ? '断开' : '连接 SSH'),
                   ),
                 ],
               ),
@@ -2251,18 +2337,24 @@ class _PeerDetailSheetState extends State<_PeerDetailSheet> {
     if (ip.isEmpty) return;
     _samples.clear();
     try {
-      final h = await widget.controller.openFeed({
+      final controller = widget.controller;
+      final h = await controller.openFeed({
         'feed': 'ping',
         if (widget.controller.currentEndpointTag != null)
           'tag': widget.controller.currentEndpointTag,
         'peerIp': ip,
       });
-      if (!mounted) return;
+      if (!mounted || _pingHandle != null) {
+        await controller.closeFeed(h);
+        return;
+      }
       setState(() => _pingHandle = h);
       _timer = Timer.periodic(const Duration(milliseconds: 250), (_) async {
         if (_pingHandle == null || !mounted) return;
         try {
-          final raw = await widget.controller.drain(_pingHandle!);
+          final handle = _pingHandle!;
+          final raw = await widget.controller.drain(handle);
+          if (!mounted || handle != _pingHandle) return;
           final events = (raw['events'] as List?) ?? const [];
           for (final ev in events) {
             if (ev is Map && ev['data'] is Map) {
@@ -2598,6 +2690,8 @@ class TaildropQuickShareSheet extends StatefulWidget {
 class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
   late final List<Map<String, dynamic>> _files = List.of(widget.files);
   String? _selectedPeerId;
+  String? _selectedService;
+  int? _selectedGeneration;
   String? _endpointTag;
   String _targetName = '';
   TaildropUpload? _upload;
@@ -2615,10 +2709,27 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
   void initState() {
     super.initState();
     widget.controller.addListener(_refresh);
+    final current = widget.controller.currentEndpoint;
+    if (current != null) _chooseEndpoint(current);
+  }
+
+  void _chooseEndpoint(Map<String, dynamic> endpoint) {
+    _selectedService = widget.controller.selectedServiceTag;
+    _selectedGeneration = widget.controller.generation;
+    _endpointTag = endpoint['endpointTag'] as String?;
+    _selectedPeerId = null;
   }
 
   void _refresh() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final controller = widget.controller;
+    final endpoint = controller.endpoints.where((e) => e['endpointTag'] == _endpointTag).firstOrNull;
+    if (controller.connecting || controller.generation != _selectedGeneration ||
+        controller.selectedServiceTag != _selectedService ||
+        endpoint == null || !taildropTargets(endpoint).any((p) => p['stableId'] == _selectedPeerId)) {
+      _selectedPeerId = null;
+    }
+    setState(() {});
   }
 
   @override
@@ -2632,7 +2743,18 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
 
   Future<void> _send(String tag, Map<String, dynamic> peer) async {
     if (_upload != null || _done || _files.isEmpty || widget.controller.connecting) return;
-    final upload = TaildropUpload(widget.controller);
+    final controller = widget.controller;
+    final endpoint = controller.endpoints.where((e) => e['endpointTag'] == tag).firstOrNull;
+    if (_selectedGeneration != controller.generation || _selectedService != controller.selectedServiceTag ||
+        _endpointTag != tag || _selectedPeerId != peer['stableId'] || endpoint == null ||
+        !taildropTargets(endpoint).any((p) => p['stableId'] == _selectedPeerId)) {
+      setState(() {
+        _selectedPeerId = null;
+        _error = '接收目标已变化，请重新选择';
+      });
+      return;
+    }
+    final upload = TaildropUpload(controller);
     setState(() {
       _upload = upload;
       _targetName = tailscalePeerDisplayName(peer);
@@ -2671,7 +2793,9 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
     final ep = endpoints.where((item) => item['endpointTag'] == tag).firstOrNull ?? endpoints.firstOrNull;
     final targets = ep == null ? <Map<String, dynamic>>[] : (taildropTargets(ep)
         ..sort((a, b) => (b['online'] == true ? 1 : 0) - (a['online'] == true ? 1 : 0)));
-    final peer = targets.where((p) => p['stableId'] == _selectedPeerId).firstOrNull ?? targets.firstOrNull;
+    final peer = _selectedService == controller.selectedServiceTag && _endpointTag == ep?['endpointTag']
+        ? targets.where((p) => p['stableId'] == _selectedPeerId).firstOrNull
+        : null;
     final pickedId = peer?['stableId'];
     final pickedName = _upload != null || _done
         ? _targetName
@@ -2914,10 +3038,7 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
                             glassChoicePill(
                               label: endpoint['endpointTag'] as String,
                               selected: endpoint['endpointTag'] == ep?['endpointTag'],
-                              onTap: () => setState(() {
-                                _endpointTag = endpoint['endpointTag'] as String;
-                                _selectedPeerId = null;
-                              }),
+                              onTap: () => setState(() => _chooseEndpoint(endpoint)),
                             ),
                         ],
                       ),
@@ -2974,7 +3095,12 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
                             final online = t['online'] == true;
                             return GestureDetector(
                               onTap: () => setState(
-                                () => _selectedPeerId = t['stableId']?.toString(),
+                                () {
+                                  _selectedService = controller.selectedServiceTag;
+                                  _selectedGeneration = controller.generation;
+                                  _endpointTag = ep?['endpointTag'] as String?;
+                                  _selectedPeerId = t['stableId']?.toString();
+                                },
                               ),
                               child: Container(
                                 margin: const EdgeInsets.only(bottom: 6),
@@ -3072,7 +3198,7 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
             ] else if (targets.isNotEmpty) ...[
               const SizedBox(height: 10),
               glassActionButton(
-                label: '发送到 $pickedName',
+                label: peer == null ? '请选择接收设备' : '发送到 $pickedName',
                 onTap: peer == null || ep == null
                     ? null
                     : () => _send(ep['endpointTag'] as String, peer),

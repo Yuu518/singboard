@@ -24,6 +24,7 @@ object TaildropNative {
 }
 
 data class TaildropServiceCandidate(
+    val bindingId: String,
     val serviceTag: String,
     val url: String,
 )
@@ -79,12 +80,13 @@ class TaildropClient(dir: String) : AutoCloseable {
     }
 
     fun discover(): List<TaildropServiceCandidate> {
-        val list = requestRaw(JSONObject().put("op", "discover")) as? JSONArray ?: return emptyList()
+        val list = requestRaw(JSONObject().put("op", "discoverShare")) as? JSONArray ?: return emptyList()
         val out = ArrayList<TaildropServiceCandidate>(list.length())
         for (i in 0 until list.length()) {
             val item = list.optJSONObject(i) ?: continue
             out.add(
                 TaildropServiceCandidate(
+                    bindingId = item.getString("bindingId"),
                     serviceTag = item.optString("serviceTag", ""),
                     url = item.optString("url", ""),
                 ),
@@ -93,12 +95,13 @@ class TaildropClient(dir: String) : AutoCloseable {
         return out
     }
 
-    fun connect(serviceTag: String?) {
-        val payload = JSONObject().put("op", "connect")
-        if (!serviceTag.isNullOrEmpty()) {
-            payload.put("serviceTag", serviceTag)
-        }
-        requestRaw(payload)
+    fun connect(serviceTag: String?, expectedBinding: String? = null): String {
+        val payload = JSONObject().put("op", "connectShare")
+        if (serviceTag != null) payload.put("serviceTag", serviceTag)
+        if (expectedBinding != null) payload.put("expectedBinding", expectedBinding)
+        val response = requestRaw(payload) as? JSONObject
+        return response?.optString("bindingId")?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalStateException("无法确认分享后端，请重新选择")
     }
 
     fun disconnect() {

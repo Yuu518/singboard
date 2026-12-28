@@ -192,7 +192,7 @@ impl Workspace {
             }
             let config = active_config_file(&prefs)?;
             let working_dir = if prefs.working_dir.trim().is_empty() {
-                core.parent().unwrap_or(Path::new(".")).to_path_buf()
+                config.parent().unwrap_or(Path::new(".")).to_path_buf()
             } else {
                 PathBuf::from(prefs.working_dir.trim())
             };
@@ -2426,7 +2426,11 @@ impl Workspace {
             ("token".into(), prefs.github_token.clone()),
             (
                 "installed".into(),
-                self.summary["version"].as_str().unwrap_or("").to_owned(),
+                if self.local_endpoint() {
+                    self.summary["version"].as_str().unwrap_or("").to_owned()
+                } else {
+                    String::new()
+                },
             ),
         ]);
         let core_busy = self.settings_layout.pending.contains("core-update");

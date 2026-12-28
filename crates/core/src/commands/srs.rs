@@ -4,6 +4,18 @@ use std::collections::HashSet;
 use std::io::{self, Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PROVIDER_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn provider_revision() -> u64 {
+    PROVIDER_REVISION.load(Ordering::Acquire)
+}
+
+pub(crate) fn provider_updated() {
+    crate::root::fs::invalidate_shared();
+    PROVIDER_REVISION.fetch_add(1, Ordering::Release);
+}
 
 const MAX_SRS_DECOMPRESSED: u64 = 128 * 1024 * 1024;
 const MAX_SRS_LIST_LEN: usize = 2_000_000;
@@ -617,17 +629,141 @@ pub(crate) fn parse_query(q: &str) -> Query {
     Query::Domain(q.to_lowercase())
 }
 
+pub fn domain_regex_matches(pattern: &str, domain: &str) -> Result<bool, String> {
+    let mut translated = String::new();
+    let pattern = if pattern.contains(r"\Q") {
+        let mut chars = pattern.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                translated.push(ch);
+            } else if chars.next_if_eq(&'Q').is_some() {
+                let mut literal = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\\' && chars.next_if_eq(&'E').is_some() {
+                        break;
+                    }
+                    literal.push(c);
+                }
+                translated.push_str(&regex::escape(&literal));
+            } else {
+                translated.push(ch);
+                translated.extend(chars.next());
+            }
+        }
+        &translated
+    } else {
+        pattern
+    };
+    regex::Regex::new(pattern)
+        .map(|regex| regex.is_match(domain))
+        .map_err(|error| format!("域名正则无效：{error}"))
+}
+
+pub(super) fn match_patterns(patterns: &[String], domain: &str) -> Result<bool, String> {
+    let mut result = Ok(false);
+    for pattern in patterns {
+        match domain_regex_matches(pattern, domain) {
+            Ok(true) => return Ok(true),
+            Err(error) => result = Err(error),
+            Ok(false) => {}
+        }
+    }
+    result
+}
+
 // ---- rule matching ----
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProviderMatch {
+    pub matched: bool,
+    pub mergeable: bool,
+    pub depends_on_cidr: bool,
+}
+
+pub(super) struct RuleMatch {
+    pub(super) matched: Result<Option<bool>, String>,
+    pub(super) depends_on_cidr: bool,
+    pub(super) mergeable: bool,
+}
+
+impl RuleMatch {
+    pub(super) fn provider(self) -> Result<ProviderMatch, String> {
+        Ok(ProviderMatch {
+            matched: self.matched? == Some(true),
+            depends_on_cidr: self.depends_on_cidr,
+            mergeable: self.mergeable,
+        })
+    }
+}
+
+pub(super) struct RuleGroup {
+    all: bool,
+    applicable: bool,
+    matched: bool,
+    decisive: bool,
+    error: Option<String>,
+    depends_on_cidr: bool,
+    independent_match: bool,
+}
+
+impl RuleGroup {
+    pub(super) fn new(all: bool) -> Self {
+        Self {
+            all, applicable: false, matched: all, decisive: false, error: None,
+            depends_on_cidr: false, independent_match: false,
+        }
+    }
+
+    pub(super) fn include(&mut self, rule: RuleMatch) -> bool {
+        self.depends_on_cidr |= rule.depends_on_cidr;
+        match rule.matched {
+            Ok(child) => {
+                self.applicable |= child.is_some();
+                self.decisive |= child == Some(!self.all);
+                if self.all {
+                    self.matched &= child == Some(true);
+                } else if child == Some(true) {
+                    self.matched = true;
+                    self.independent_match |= !rule.depends_on_cidr;
+                }
+            }
+            Err(error) => {
+                self.applicable = true;
+                self.error.get_or_insert(error);
+            }
+        }
+        self.independent_match
+    }
+
+    pub(super) fn finish(self, invert: bool) -> RuleMatch {
+        let matched = match self.error {
+            Some(error) if !self.decisive => Err(error),
+            _ => Ok(self.applicable.then_some(self.matched ^ invert)),
+        };
+        RuleMatch {
+            matched,
+            depends_on_cidr: self.depends_on_cidr && !self.independent_match,
+            mergeable: false,
+        }
+    }
+
+    pub(super) fn finish_provider(self, mergeable: bool) -> RuleMatch {
+        RuleMatch { mergeable, ..self.finish(false) }
+    }
+}
 
 /// Match a DefaultHeadlessRule.
 /// Conditions of the same type are ANDed. Conditions of a non-matching type are ignored.
-fn match_default_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
+fn match_default_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<RuleMatch> {
+    let mut destination_only = true;
     let mut domain_seen = false;
     let mut domain_matched = false;
+    let mut domain_error = None;
     let mut ip_seen = false;
     let mut ip_matched = false;
     loop {
         let item_type = read_u8(r)?;
+        destination_only &= matches!(item_type, ITEM_FINAL | ITEM_DOMAIN | ITEM_DOMAIN_KEYWORD | ITEM_DOMAIN_REGEX | ITEM_IP_CIDR | ITEM_ADGUARD_DOMAIN);
         match item_type {
             ITEM_FINAL => {
                 let invert = read_u8(r)? != 0;
@@ -635,12 +771,13 @@ fn match_default_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
                     Query::Domain(_) => (domain_seen, domain_seen && domain_matched),
                     Query::Ip(_) | Query::IpRange(..) => (ip_seen, ip_seen && ip_matched),
                 };
-                return Ok(if !applicable {
-                    false
-                } else if invert {
-                    !result
-                } else {
-                    result
+                return Ok(RuleMatch {
+                    matched: match domain_error {
+                        Some(error) if !result => Err(error),
+                        _ => Ok(applicable.then_some(result ^ invert)),
+                    },
+                    depends_on_cidr: ip_seen,
+                    mergeable: destination_only && !invert && (domain_seen || ip_seen),
                 });
             }
             ITEM_DOMAIN => {
@@ -664,9 +801,13 @@ fn match_default_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
                 domain_matched = domain_matched || m;
             }
             ITEM_DOMAIN_REGEX => {
-                skip_string_list(r)?;
-                if matches!(query, Query::Domain(_)) {
-                    domain_seen = true;
+                let patterns = read_string_list(r)?;
+                domain_seen |= !patterns.is_empty();
+                if !domain_matched && let Query::Domain(domain) = query {
+                    match match_patterns(&patterns, domain) {
+                        Ok(hit) => domain_matched = hit,
+                        Err(error) => domain_error = Some(error),
+                    }
                 }
             }
             ITEM_IP_CIDR => {
@@ -744,7 +885,7 @@ fn match_default_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
     }
 }
 
-fn match_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
+fn match_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<RuleMatch> {
     match read_u8(r)? {
         0 => match_default_rule(r, query),
         1 => match_logical_rule(r, query),
@@ -755,20 +896,14 @@ fn match_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
     }
 }
 
-fn match_logical_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<bool> {
+fn match_logical_rule<R: Read>(r: &mut R, query: &Query) -> io::Result<RuleMatch> {
     let mode = read_u8(r)?; // 0 = AND, 1 = OR
-    let count = read_uvarint(r)? as usize;
-    let mut results = Vec::with_capacity(count);
+    let count = checked_len(read_uvarint(r)?, MAX_SRS_LIST_LEN)?;
+    let mut group = RuleGroup::new(mode == 0);
     for _ in 0..count {
-        results.push(match_rule(r, query)?);
+        group.include(match_rule(r, query)?);
     }
-    let invert = read_u8(r)? != 0;
-    let result = if mode == 0 {
-        results.iter().all(|&x| x)
-    } else {
-        results.iter().any(|&x| x)
-    };
-    Ok(if invert { !result } else { result })
+    Ok(group.finish(read_u8(r)? != 0))
 }
 
 // ---- SRS matching core ----
@@ -799,20 +934,30 @@ fn decompress_srs(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn srs_match_bytes(data: &[u8], query: &Query) -> Result<bool, String> {
+    Ok(binary_lookup(data, query)?.matched)
+}
+
+pub(crate) fn binary_lookup(data: &[u8], query: &Query) -> Result<ProviderMatch, String> {
+    evaluate_binary(data, query)?.provider()
+}
+
+pub(super) fn evaluate_binary(data: &[u8], query: &Query) -> Result<RuleMatch, String> {
     validate_srs_header(data)?;
     let decompressed = decompress_srs(data)?;
     let mut cur = Cursor::new(&decompressed);
     let rule_count =
         checked_len(read_uvarint(&mut cur).map_err(|e| format!("read rule count: {}", e))?, MAX_SRS_LIST_LEN)
             .map_err(|e| format!("read rule count: {}", e))?;
+    let mut group = RuleGroup::new(false);
+    let mut mergeable = false;
     for i in 0..rule_count {
-        match match_rule(&mut cur, query) {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(e) => return Err(format!("rule[{}]: {}", i, e)),
+        let rule = match_rule(&mut cur, query).map_err(|e| format!("rule[{i}]: {e}"))?;
+        mergeable = rule_count == 1 && rule.mergeable;
+        if group.include(rule) {
+            break;
         }
     }
-    Ok(false)
+    Ok(group.finish_provider(mergeable))
 }
 
 // ---- BoltDB minimal reader ----
@@ -1633,13 +1778,20 @@ pub fn srs_match(path: String, query: String) -> Result<bool, String> {
     srs_match_bytes(&data, &q)
 }
 
+#[derive(Serialize)]
+pub struct ProviderDetails {
+    pub entries: Vec<RuleEntry>,
+    pub source: Option<String>,
+}
+
 pub fn srs_list_provider(
     working_dir: String,
     config_path: String,
     singbox_path: String,
     tag: String,
-) -> Result<Vec<RuleEntry>, String> {
-    super::ruleset::resolve(&working_dir, &config_path, &singbox_path, &tag)?.list()
+) -> Result<ProviderDetails, String> {
+    let located = super::ruleset::resolve(&working_dir, &config_path, &singbox_path, &tag)?;
+    Ok(ProviderDetails { entries: located.set.list()?, source: located.source.clone() })
 }
 
 pub fn srs_match_provider(
@@ -1649,7 +1801,11 @@ pub fn srs_match_provider(
     tag: String,
     query: String,
 ) -> Result<bool, String> {
-    super::ruleset::resolve(&working_dir, &config_path, &singbox_path, &tag)?.matches(&parse_query(&query))
+    Ok(lookup_provider(&working_dir, &config_path, &singbox_path, &tag, &query)?.matched)
+}
+
+pub fn lookup_provider(dir: &str, config: &str, core: &str, tag: &str, query: &str) -> Result<ProviderMatch, String> {
+    super::ruleset::resolve(dir, config, core, tag)?.set.lookup(&parse_query(query))
 }
 
 #[cfg(test)]
@@ -1865,6 +2021,19 @@ mod tests {
     }
 
     #[test]
+    fn domain_regex_matches_binary_and_inversion() {
+        for invert in [false, true] {
+            let pattern = br"^api[0-9]+\.example\.com$";
+            let mut payload = vec![1, 0, ITEM_DOMAIN_REGEX, 1, pattern.len() as u8];
+            payload.extend_from_slice(pattern);
+            payload.extend_from_slice(&[ITEM_FINAL, u8::from(invert)]);
+            let data = srs_fixture(3, &payload);
+            assert_eq!(srs_match_bytes(&data, &parse_query("api2.example.com")).unwrap(), !invert);
+            assert_eq!(srs_match_bytes(&data, &parse_query("example.com")).unwrap(), invert);
+        }
+    }
+
+    #[test]
     fn srs_v5_lists_package_name_regex() {
         let pattern = b"^com\\.example\\.";
         let mut payload = vec![1, 0, 0x17, 1, pattern.len() as u8];
@@ -2024,5 +2193,118 @@ mod tests {
         // An IPv6 query must never be answered from the IPv4 ranges.
         assert!(!set.matches(&parse_query("2001:250::")));
         assert!(!set.matches(&parse_query("example.com")));
+    }
+
+    #[test]
+    fn refresh_reloads_same_database_before_shared_cache_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let db = dir.path().join("cache.db");
+        std::fs::write(&config, r#"{"experimental":{"cache_file":{"enabled":true}},"route":{"rule_set":[{"type":"remote","tag":"remote","format":"binary"}]}}"#).unwrap();
+        let store = |pattern: &[u8]| {
+            let mut payload = vec![1, 0, ITEM_DOMAIN_REGEX, 1, pattern.len() as u8];
+            payload.extend_from_slice(pattern);
+            payload.extend_from_slice(&[ITEM_FINAL, 0]);
+            let value = saved_binary_fixture(2, &srs_fixture(3, &payload));
+            let entries = vec![(key(b"remote"), Node::Value(value))];
+            std::fs::write(&db, bolt_fixture(vec![(key(b"rule_set"), Node::Inline(entries))], vec![])).unwrap();
+        };
+        let matches = |q: &str| srs_match_provider(
+            dir.path().display().to_string(), config.display().to_string(), String::new(), "remote".into(), q.into(),
+        ).unwrap();
+        store(b"old");
+        assert!(matches("old.test"));
+        store(b"new");
+        std::fs::write(dir.path().join("remote.srs"), srs_fixture(3,
+            &[1, 0, ITEM_DOMAIN_REGEX, 1, 3, b'o', b'l', b'd', ITEM_FINAL, 0])).unwrap();
+        provider_updated();
+        assert!(matches("new.test"));
+        assert!(!matches("old.test"));
+    }
+
+    #[test]
+    fn inverted_logical_rule_requires_an_applicable_child() {
+        let data = srs_fixture(3, &[1, 1, 1, 1, 0, ITEM_DOMAIN_REGEX, 1, 1, b'x', ITEM_FINAL, 0, 1]);
+        assert!(!srs_match_bytes(&data, &parse_query("192.0.2.1")).unwrap());
+        assert!(srs_match_bytes(&data, &parse_query("abc.test")).unwrap());
+        assert!(!srs_match_bytes(&data, &parse_query("xyz.test")).unwrap());
+    }
+
+    #[test]
+    fn binary_lookup_only_merges_a_single_non_inverted_destination() {
+        let q = parse_query("abc.test");
+        let rule = [0, ITEM_DOMAIN_REGEX, 1, 1, b'x', ITEM_FINAL, 0];
+        let mut data = vec![1];
+        data.extend(rule);
+        let lookup = |data: &[u8]| binary_lookup(&srs_fixture(3, data), &q).unwrap();
+        let hit = lookup(&data);
+        assert!(hit.mergeable && !hit.matched);
+        *data.last_mut().unwrap() = 1;
+        let inverted = lookup(&data);
+        assert!(!inverted.mergeable && inverted.matched);
+        *data.last_mut().unwrap() = 0;
+        data[0] = 2;
+        data.extend(rule);
+        assert!(!lookup(&data).mergeable);
+    }
+
+    #[test]
+    fn binary_source_set_matches_independent_domains_in_either_order() {
+        let ip = [0, ITEM_IP_CIDR, 1, 0, 0, 0, 0, 0, 0, 0, 1, 4, 10, 0, 0, 0, 4, 10, 255, 255, 255, ITEM_FINAL, 0];
+        let name = [0, ITEM_DOMAIN_KEYWORD, 1, 3, b'f', b'o', b'o', ITEM_FINAL, 0];
+        for (first, last) in [(&ip[..], &name[..]), (&name[..], &ip[..])] {
+            let data = srs_fixture(3, &[&[2], first, last].concat());
+            let hit = binary_lookup(&data, &parse_query("foo.test")).unwrap();
+            assert!(hit.matched && !hit.depends_on_cidr);
+            let miss = binary_lookup(&data, &parse_query("bar.test")).unwrap();
+            assert!(!miss.matched && miss.depends_on_cidr);
+        }
+    }
+
+    #[test]
+    fn provider_details_expose_the_fallback_file_before_searching() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fallback.json");
+        std::fs::write(&file, r#"{"version":3,"rules":[{"domain":"foo.test"}]}"#).unwrap();
+        let details = srs_list_provider(dir.path().to_string_lossy().into_owned(),
+            String::new(), String::new(), "fallback".into()).unwrap();
+        let value = serde_json::to_value(details).unwrap();
+        assert_eq!(value["entries"][0]["value"], "foo.test");
+        assert!(value["source"].as_str().unwrap().contains("fallback.json"));
+    }
+
+    #[test]
+    fn binary_regex_does_not_hide_an_independent_match() {
+        let q = parse_query("ok.test");
+        let mut keyword = vec![ITEM_DOMAIN_KEYWORD, 1, 7];
+        keyword.extend_from_slice(b"ok.test");
+        let rule = |items: &[u8]| [&[0][..], items, &[ITEM_FINAL, 0]].concat();
+        for pattern in [r"^\Qother.test\E$", r"^\157ther\.test$"] {
+            let mut regex = vec![ITEM_DOMAIN_REGEX, 1, pattern.len() as u8];
+            regex.extend_from_slice(pattern.as_bytes());
+            for bytes in [
+                [vec![2], rule(&regex), rule(&keyword)].concat(),
+                [vec![2], rule(&keyword), rule(&regex)].concat(),
+                [vec![1], rule(&[regex.clone(), keyword.clone()].concat())].concat(),
+                [vec![1], rule(&[keyword.clone(), regex.clone()].concat())].concat(),
+                [vec![1, 1, 1, 2], rule(&regex), rule(&keyword), vec![0]].concat(),
+            ] {
+                assert!(binary_lookup(&srs_fixture(3, &bytes), &q).unwrap().matched);
+            }
+            let inverted = [vec![1, 1, 1, 2], rule(&regex), rule(&keyword), vec![1]].concat();
+            assert!(!binary_lookup(&srs_fixture(3, &inverted), &q).unwrap().matched);
+            if pattern.contains(r"\157") {
+                let network = rule(&[ITEM_NETWORK, 1, 3, b't', b'c', b'p']);
+                let unknown = [vec![1, 1, 0, 2], rule(&regex), network, vec![1]].concat();
+                assert!(binary_lookup(&srs_fixture(3, &unknown), &q).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn go_quoted_patterns_preserve_literal_punctuation() {
+        assert!(domain_regex_matches(r"^\Qother.test\E$", "other.test").unwrap());
+        assert!(!domain_regex_matches(r"^\Qother.test\E$", "otherxtest").unwrap());
+        assert!(domain_regex_matches(r"^\\Qtest$", r"\Qtest").unwrap());
     }
 }

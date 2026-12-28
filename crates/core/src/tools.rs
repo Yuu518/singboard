@@ -285,7 +285,32 @@ pub async fn run(
             } else {
                 None
             };
-            Settings::edit(dir, |p| {
+            #[cfg(target_os = "android")]
+            let session = if action == "setup" && !get("workdir").trim().is_empty() {
+                if !crate::root::probe() {
+                    return Err("无法取得 Root 权限".into());
+                }
+                Some(crate::root::SetupSession::begin())
+            } else {
+                None
+            };
+            #[cfg(target_os = "android")]
+            let runtime = if session.is_some() {
+                Some(crate::android_config::detect_runtime(get("workdir").trim()).await?)
+            } else {
+                None
+            };
+            #[cfg(target_os = "android")]
+            let pending = runtime.as_ref().is_some_and(|(files, _)| !files.found);
+            let save = || Settings::edit(dir, |p| {
+                #[cfg(target_os = "android")]
+                if action == "setup" {
+                    p.native_root_enabled = runtime.is_some();
+                    if let Some((files, _)) = &runtime {
+                        files.save_selection(p)?;
+                    }
+                }
+                #[cfg(windows)]
                 if action == "setup" && !get("workdir").trim().is_empty() {
                     p.working_dir = get("workdir").trim().into();
                 }
@@ -342,7 +367,19 @@ pub async fn run(
                 p.active_clash_api_id = id;
                 p.setup_completed = true;
                 Ok(())
-            })?;
+            });
+            #[cfg(target_os = "android")]
+            crate::commands::service::save_detected(
+                pending, runtime.as_ref().and_then(|(_, registration)| registration.as_ref()), save,
+            ).await?;
+            #[cfg(not(target_os = "android"))]
+            save()?;
+            #[cfg(target_os = "android")]
+            if let Some(session) = session {
+                session.commit();
+            } else if action == "setup" {
+                crate::root::set_enabled(false);
+            }
             Ok(Reply::saved("后端已保存"))
         }
         #[cfg(windows)]

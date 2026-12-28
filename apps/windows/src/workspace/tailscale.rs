@@ -4,7 +4,7 @@ use crate::glass::{
 };
 use crate::theme::Palette;
 use gpui_component::input::{InputEvent, InputState};
-use singboard_core::service_api::{Command as ApiCommand, Feed as ApiFeed, ServiceApi};
+use singboard_core::service_api::{Command as ApiCommand, Feed as ApiFeed, Listeners, ServiceApi, Target};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,6 +95,8 @@ pub(super) struct TailscaleState {
     api_epoch: Arc<AtomicU64>,
     generation: u64,
     settings_rev: u64,
+    service_target: Option<Target>,
+    listeners: Option<Listeners>,
     last_retry: Option<std::time::Instant>,
     target_url: Option<String>,
     pub(super) status: ServiceApiStatus,
@@ -108,9 +110,11 @@ pub(super) struct TailscaleState {
     pub(super) selected_peer: Option<String>,
     pub(super) collapsed_groups: HashSet<String>,
     status_handle: Option<u64>,
+    inbox_epoch: u64,
     inbox_handle: Option<u64>,
     inbox_tag: Option<String>,
     pub(super) inbox: Option<Value>,
+    ping_epoch: u64,
     ping_handle: Option<u64>,
     ping_peer_ip: Option<String>,
     pub(super) ping_samples: Vec<PingSample>,
@@ -118,11 +122,13 @@ pub(super) struct TailscaleState {
     upload_opening: bool,
     upload_handle: Option<u64>,
     pub(super) upload_progress: Option<UploadProgress>,
+    download_opening: bool,
     download_handle: Option<u64>,
     pub(super) download_progress: Option<DownloadProgress>,
     pub(super) ssh_peer: Option<String>,
     pub(super) ssh_user_input: Option<Entity<InputState>>,
     pub(super) ssh_cmd_input: Option<Entity<InputState>>,
+    ssh_epoch: u64,
     ssh_handle: Option<u64>,
     pub(super) ssh_ready: bool,
     pub(super) ssh_banner: String,
@@ -139,6 +145,8 @@ impl Default for TailscaleState {
             api_epoch: Arc::new(AtomicU64::new(0)),
             generation: 0,
             settings_rev: u64::MAX,
+            service_target: None,
+            listeners: None,
             last_retry: None,
             target_url: None,
             status: ServiceApiStatus::NotConfigured,
@@ -152,9 +160,11 @@ impl Default for TailscaleState {
             selected_peer: None,
             collapsed_groups: HashSet::new(),
             status_handle: None,
+            inbox_epoch: 0,
             inbox_handle: None,
             inbox_tag: None,
             inbox: None,
+            ping_epoch: 0,
             ping_handle: None,
             ping_peer_ip: None,
             ping_samples: Vec::new(),
@@ -162,11 +172,13 @@ impl Default for TailscaleState {
             upload_opening: false,
             upload_handle: None,
             upload_progress: None,
+            download_opening: false,
             download_handle: None,
             download_progress: None,
             ssh_peer: None,
             ssh_user_input: None,
             ssh_cmd_input: None,
+            ssh_epoch: 0,
             ssh_handle: None,
             ssh_ready: false,
             ssh_banner: String::new(),
@@ -234,6 +246,27 @@ impl TailscaleState {
         self.endpoints.first()
     }
 
+    fn resolve_upload_target(&self) -> Option<(String, String)> {
+        let ep = self.current_endpoint()?;
+        if ep["canShareFiles"] != true {
+            return None;
+        }
+        let target_id = self.upload_target.clone()?;
+        let target_name = all_peers(ep)
+            .into_iter()
+            .find(|p| p["stableId"].as_str() == Some(target_id.as_str()) && can_receive_taildrop(p))
+            .map(peer_display_name)?;
+        Some((target_id, target_name))
+    }
+
+    fn upload_target_valid(&self, tag: &Option<String>, id: &str) -> bool {
+        self.current_endpoint_tag() == *tag && self.current_endpoint().is_some_and(|ep| {
+            ep["canShareFiles"] == true && all_peers(ep).iter().any(|peer| {
+                peer["stableId"].as_str() == Some(id) && can_receive_taildrop(peer)
+            })
+        })
+    }
+
     fn current_endpoint_tag(&self) -> Option<String> {
         self.current_endpoint()
             .and_then(|ep| ep["endpointTag"].as_str())
@@ -241,6 +274,11 @@ impl TailscaleState {
     }
 
     fn clear_streams(&mut self) {
+        self.inbox_epoch += 1;
+        self.ssh_epoch += 1;
+        self.ping_epoch += 1;
+        self.ssh_output.clear();
+        self.ssh_cmd_input = None;
         self.status_handle = None;
         self.inbox_handle = None;
         self.inbox_tag = None;
@@ -248,15 +286,27 @@ impl TailscaleState {
         self.ping_handle = None;
         self.ping_peer_ip = None;
         self.ping_samples.clear();
+        self.upload_target = None;
         self.upload_opening = false;
         self.upload_handle = None;
         self.upload_progress = None;
+        self.download_opening = false;
         self.download_handle = None;
         self.download_progress = None;
         self.ssh_handle = None;
         self.ssh_ready = false;
         self.ssh_banner.clear();
         self.ssh_status.clear();
+    }
+}
+
+fn choose_service<'a>(
+    candidates: &'a [(String, String)],
+    selected: Option<&str>,
+) -> Option<&'a (String, String)> {
+    match candidates {
+        [only] => Some(only),
+        _ => candidates.iter().find(|(tag, _)| Some(tag.as_str()) == selected),
     }
 }
 
@@ -608,7 +658,17 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn refresh_tailscale_target(&mut self, cx: &mut Context<Self>) {
+        if self.local_tailscale_target() {
+            self.check_tailscale_target(false, true, cx);
+        }
+    }
+
     pub(super) fn sync_tailscale(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.check_tailscale_target(force, false, cx);
+    }
+
+    fn check_tailscale_target(&mut self, force: bool, refresh: bool, cx: &mut Context<Self>) {
         if !force
             && self.local_tailscale_stopped()
             && matches!(
@@ -626,10 +686,22 @@ impl Workspace {
                 .tailscale
                 .last_retry
                 .is_none_or(|t| t.elapsed().as_secs() >= 8);
-        if !force && self.tailscale.settings_rev == rev && !retry_due {
+        if !force && !refresh && self.tailscale.settings_rev == rev && !retry_due {
             return;
         }
+        let Ok(prefs) = crate::maintenance::preferences() else { return };
+        let target = Target::active(&prefs);
+        let unchanged = self.tailscale.settings_rev != u64::MAX && self.tailscale.service_target == target;
         self.tailscale.settings_rev = rev;
+        if unchanged && !force && !retry_due && !refresh {
+            return;
+        }
+        let listeners = target.as_ref().and_then(Target::listeners);
+        if unchanged && !force && !retry_due && self.tailscale.listeners == listeners {
+            return;
+        }
+        self.tailscale.listeners = listeners;
+        self.tailscale.service_target = target;
         self.tailscale.last_retry = Some(std::time::Instant::now());
         self.connect_tailscale(self.tailscale.selected_service_tag.clone(), cx);
     }
@@ -670,32 +742,12 @@ impl Workspace {
                     ))
                 })
                 .collect();
-            if list.is_empty() {
-                return Ok::<_, (&'static str, String, Option<String>)>((
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                ));
-            }
-            if service_tag.is_none() && list.len() > 1 {
-                return Ok((None, list, None, None));
-            }
-            let chosen = if let Some(tag) = &service_tag {
-                list.iter()
-                    .find(|(t, _)| t == tag)
-                    .or_else(|| list.first())
-                    .cloned()
-            } else {
-                list.first().cloned()
+            let Some((tag, url)) = choose_service(&list, service_tag.as_deref()).cloned() else {
+                return Ok::<_, (&'static str, String, Option<String>)>((None, list, None, None));
             };
-            let Some((tag, url)) = chosen else {
-                return Ok((None, Vec::new(), None, None));
-            };
-            let auto_discovered = !tag.is_empty();
             let _ = guard
                 .execute(ApiCommand::Connect {
-                    service_tag: if tag.is_empty() { None } else { Some(tag) },
+                    service_tag: (!tag.is_empty()).then(|| tag.clone()),
                 })
                 .await
                 .map_err(|e| (e.code, e.message, Some(url.clone())))?;
@@ -712,7 +764,7 @@ impl Workspace {
                 .as_u64()
                 .ok_or_else(|| ("internal", "无法创建状态订阅".to_owned(), Some(url.clone())))?;
             Ok((
-                Some((url, auto_discovered)),
+                Some((url, tag)),
                 list,
                 Some(initial_status),
                 Some(handle),
@@ -728,7 +780,8 @@ impl Workspace {
                     return;
                 }
                 match res {
-                    Ok((Some((url, auto_discovered)), _, initial, handle)) => {
+                    Ok((Some((url, tag)), _, initial, handle)) => {
+                        this.tailscale.selected_service_tag = Some(tag.clone());
                         this.tailscale.target_url = Some(url.clone());
                         if this.local_tailscale_stopped() {
                             this.disconnect_tailscale(cx);
@@ -736,7 +789,7 @@ impl Workspace {
                         }
                         this.tailscale.status = ServiceApiStatus::Connected {
                             url,
-                            auto_discovered,
+                            auto_discovered: !tag.is_empty(),
                         };
                         this.tailscale.status_handle = handle;
                         if let Some(snap) = initial {
@@ -744,11 +797,13 @@ impl Workspace {
                         }
                     }
                     Ok((None, list, _, _)) if list.len() > 1 => {
+                        this.tailscale.selected_service_tag = None;
                         this.tailscale.target_url = None;
                         this.tailscale.status = ServiceApiStatus::SelectService(list);
                         this.tailscale.endpoints.clear();
                     }
                     Ok((None, _, _, _)) => {
+                        this.tailscale.selected_service_tag = None;
                         this.tailscale.target_url = None;
                         this.tailscale.status = ServiceApiStatus::NotConfigured;
                         this.tailscale.endpoints.clear();
@@ -781,10 +836,50 @@ impl Workspace {
         self.refresh_tailscale_selection();
     }
 
+    fn select_ssh_peer(&mut self, peer: Option<String>) {
+        if self.tailscale.ssh_peer != peer {
+            self.reset_ssh();
+            self.tailscale.ssh_peer = peer;
+        }
+    }
+
+    fn reset_ssh(&mut self) {
+        self.tailscale.ssh_epoch += 1;
+        if let Some(old) = self.tailscale.ssh_handle.take() {
+            self.close_stream(old);
+        }
+        self.tailscale.ssh_ready = false;
+        self.tailscale.ssh_banner.clear();
+        self.tailscale.ssh_status.clear();
+        self.tailscale.ssh_output.clear();
+        self.tailscale.ssh_cmd_input = None;
+    }
+
+    fn select_tailscale_endpoint(&mut self, tag: Option<String>) {
+        if self.tailscale.selected_endpoint == tag {
+            return;
+        }
+        self.tailscale.selected_endpoint = tag;
+        self.tailscale.upload_target = None;
+        self.tailscale.inbox_epoch += 1;
+        self.tailscale.inbox_tag = None;
+        self.tailscale.inbox = None;
+        if let Some(old) = self.tailscale.inbox_handle.take() {
+            self.close_stream(old);
+        }
+        self.tailscale.ping_epoch += 1;
+        if let Some(old) = self.tailscale.ping_handle.take() {
+            self.close_stream(old);
+        }
+        self.tailscale.ping_samples.clear();
+        self.tailscale.ping_peer_ip = None;
+        self.select_ssh_peer(None);
+    }
+
     fn refresh_tailscale_selection(&mut self) {
         if let Some(ep) = self.tailscale.current_endpoint().cloned() {
             let tag = ep["endpointTag"].as_str().unwrap_or_default().to_owned();
-            self.tailscale.selected_endpoint = Some(tag);
+            self.select_tailscale_endpoint(Some(tag));
             let peers = all_peers(&ep);
             let valid_sel = self.tailscale.selected_peer.as_deref().is_some_and(|id| {
                 peers.iter().any(|p| p["stableId"].as_str() == Some(id))
@@ -795,17 +890,8 @@ impl Workspace {
                     .and_then(|p| p["stableId"].as_str())
                     .map(str::to_owned);
             }
-            let valid_upload = self.tailscale.upload_target.as_deref().is_some_and(|id| {
-                peers
-                    .iter()
-                    .any(|p| p["stableId"].as_str() == Some(id) && can_receive_taildrop(p))
-            });
-            if !valid_upload {
-                self.tailscale.upload_target = peers
-                    .iter()
-                    .find(|p| can_receive_taildrop(p))
-                    .and_then(|p| p["stableId"].as_str())
-                    .map(str::to_owned);
+            if self.tailscale.resolve_upload_target().is_none() {
+                self.tailscale.upload_target = None;
             }
             let valid_ssh = self.tailscale.ssh_peer.as_deref().is_some_and(|id| {
                 peers
@@ -813,15 +899,16 @@ impl Workspace {
                     .any(|p| p["stableId"].as_str() == Some(id) && peer_has_ssh(p))
             });
             if !valid_ssh {
-                self.tailscale.ssh_peer = peers
+                let next = peers
                     .iter()
                     .find(|p| peer_has_ssh(p) && p["online"] == true)
                     .or_else(|| peers.iter().find(|p| peer_has_ssh(p)))
                     .and_then(|p| p["stableId"].as_str())
                     .map(str::to_owned);
+                self.select_ssh_peer(next);
             }
         } else {
-            self.tailscale.selected_endpoint = None;
+            self.select_tailscale_endpoint(None);
             self.tailscale.selected_peer = None;
             if self.page == Page::Tailscale {
                 self.page = Page::Overview;
@@ -910,6 +997,7 @@ impl Workspace {
                             }
                             if finished {
                                 this.tailscale.inbox_handle = None;
+                                this.tailscale.inbox_tag = None;
                             }
                         }
                         "ping" if this.tailscale.ping_handle == Some(handle) => {
@@ -1008,6 +1096,9 @@ impl Workspace {
                                     err_msg = Some(err.to_owned());
                                 }
                             }
+                            if !finished && (err_msg.is_some() || completed) {
+                                this.close_stream(handle);
+                            }
                             if let Some(err) = err_msg {
                                 this.tailscale.download_handle = None;
                                 this.tailscale.download_progress = None;
@@ -1086,9 +1177,7 @@ impl Workspace {
         let Some(tag) = self.tailscale.current_endpoint_tag() else {
             return;
         };
-        if self.tailscale.inbox_handle.is_some()
-            && self.tailscale.inbox_tag.as_deref() == Some(tag.as_str())
-        {
+        if self.tailscale.inbox_tag.as_deref() == Some(tag.as_str()) {
             return;
         }
         if let Some(old) = self.tailscale.inbox_handle.take() {
@@ -1098,7 +1187,9 @@ impl Workspace {
             return;
         };
         self.tailscale.inbox_tag = Some(tag.clone());
+        let inbox_epoch = self.tailscale.inbox_epoch;
         let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         let mark_read = self
             .tailscale
             .current_endpoint()
@@ -1107,6 +1198,9 @@ impl Workspace {
             > 0;
         let task = singboard_core::runtime().spawn(async move {
             let mut guard = api.lock().await;
+            if api_epoch.load(Ordering::SeqCst) != epoch {
+                return None;
+            }
             if mark_read {
                 let _ = guard
                     .execute(ApiCommand::MarkInboxRead {
@@ -1126,6 +1220,16 @@ impl Workspace {
             let handle = task.await.ok().flatten();
             let _ = weak.update(cx, |this, cx| {
                 if this.tailscale.generation == epoch {
+                    if this.tailscale.inbox_epoch != inbox_epoch {
+                        if let Some(handle) = handle {
+                            this.close_stream(handle);
+                        }
+                        return;
+                    }
+                    if handle.is_none() {
+                        this.tailscale.inbox_tag = None;
+                        return;
+                    }
                     this.tailscale.inbox_handle = handle;
                     cx.notify();
                 }
@@ -1169,6 +1273,8 @@ impl Workspace {
     }
 
     fn start_or_stop_ping(&mut self, peer_ip: String, cx: &mut Context<Self>) {
+        self.tailscale.ping_epoch += 1;
+        let ping_epoch = self.tailscale.ping_epoch;
         if let Some(old) = self.tailscale.ping_handle.take() {
             self.close_stream(old);
             if self.tailscale.ping_peer_ip.as_deref() == Some(peer_ip.as_str()) {
@@ -1186,10 +1292,14 @@ impl Workspace {
         };
         let tag = self.tailscale.current_endpoint_tag();
         let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         self.tailscale.ping_samples.clear();
         self.tailscale.ping_peer_ip = Some(peer_ip);
         let task = singboard_core::runtime().spawn(async move {
             let mut guard = api.lock().await;
+            if api_epoch.load(Ordering::SeqCst) != epoch {
+                return Err("Service API 已切换".into());
+            }
             guard
                 .execute(ApiCommand::Open {
                     feed: ApiFeed::Ping {
@@ -1206,6 +1316,12 @@ impl Workspace {
                 if this.tailscale.generation != epoch {
                     return;
                 }
+                if this.tailscale.ping_epoch != ping_epoch {
+                    if let Ok(value) = res && let Some(handle) = value.as_u64() {
+                        this.close_stream(handle);
+                    }
+                    return;
+                }
                 match res {
                     Ok(v) => this.tailscale.ping_handle = v.as_u64(),
                     Err(e) => {
@@ -1217,25 +1333,6 @@ impl Workspace {
             });
         })
         .detach();
-    }
-
-    fn resolve_upload_target(&self) -> Option<(String, String)> {
-        let ep = self.tailscale.current_endpoint()?;
-        if ep["canShareFiles"] != true {
-            return None;
-        }
-        let target_id = self.tailscale.upload_target.clone().or_else(|| {
-            all_peers(ep)
-                .into_iter()
-                .find(|p| can_receive_taildrop(p))
-                .and_then(|p| p["stableId"].as_str().map(str::to_owned))
-        })?;
-        let target_name = all_peers(ep)
-            .into_iter()
-            .find(|p| p["stableId"].as_str() == Some(target_id.as_str()))
-            .map(peer_display_name)
-            .unwrap_or_else(|| "目标设备".into());
-        Some((target_id, target_name))
     }
 
     fn launch_taildrop_upload(
@@ -1250,6 +1347,7 @@ impl Workspace {
         };
         let tag = self.tailscale.current_endpoint_tag();
         let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         let total_bytes: i64 = paths
             .iter()
             .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len() as i64))
@@ -1262,6 +1360,9 @@ impl Workspace {
             let res = singboard_core::runtime()
                 .spawn(async move {
                     let mut guard = upload_api.lock().await;
+                    if api_epoch.load(Ordering::SeqCst) != epoch {
+                        return Err("Service API 已切换".into());
+                    }
                     guard
                         .execute(ApiCommand::Open {
                             feed: ApiFeed::Upload {
@@ -1320,7 +1421,7 @@ impl Workspace {
             self.message("暂不支持直接发送文件夹，请拖入文件".into(), true, cx);
             return;
         }
-        let Some((peer_stable_id, target_name)) = self.resolve_upload_target() else {
+        let Some((peer_stable_id, target_name)) = self.tailscale.resolve_upload_target() else {
             self.message("请先选择可接收文件的设备".into(), true, cx);
             return;
         };
@@ -1334,11 +1435,12 @@ impl Workspace {
         {
             return;
         }
-        let Some((peer_stable_id, target_name)) = self.resolve_upload_target() else {
+        let Some((peer_stable_id, target_name)) = self.tailscale.resolve_upload_target() else {
             self.message("请先选择接收设备".into(), true, cx);
             return;
         };
         let epoch = self.tailscale.generation;
+        let endpoint = self.tailscale.current_endpoint_tag();
         self.tailscale.upload_opening = true;
         cx.notify();
         let picker = cx.prompt_for_paths(PathPromptOptions {
@@ -1363,6 +1465,14 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
+                if !this.tailscale.upload_target_valid(&endpoint, &peer_stable_id)
+                    || this.tailscale.resolve_upload_target().is_none_or(|(id, _)| id != peer_stable_id)
+                {
+                    this.tailscale.upload_opening = false;
+                    this.message("发送端点或接收设备已变化，请重新选择".into(), true, cx);
+                    cx.notify();
+                    return;
+                }
                 this.launch_taildrop_upload(peer_stable_id, target_name, paths, cx);
             });
         })
@@ -1373,7 +1483,6 @@ impl Workspace {
         &mut self,
         name: String,
         size: i64,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(api) = self.tailscale.api.clone() else {
@@ -1381,19 +1490,36 @@ impl Workspace {
         };
         let tag = self.tailscale.current_endpoint_tag();
         let epoch = self.tailscale.generation;
+        let inbox_epoch = self.tailscale.inbox_epoch;
+        let api_epoch = self.tailscale.api_epoch.clone();
         let default_dir = std::env::var_os("USERPROFILE")
             .map(|p| PathBuf::from(p).join("Downloads"))
             .unwrap_or_else(|| PathBuf::from("."));
         let save = cx.prompt_for_new_path(&default_dir, Some(&name));
-        let handle = window.window_handle();
         cx.spawn(async move |weak, cx| {
             let Ok(Ok(Some(destination))) = save.await else {
                 return;
             };
+            if !weak.update(cx, |this, _| {
+                if this.tailscale.generation != epoch
+                    || this.tailscale.inbox_epoch != inbox_epoch
+                    || this.tailscale.download_opening
+                    || this.tailscale.download_handle.is_some()
+                {
+                    return false;
+                }
+                this.tailscale.download_opening = true;
+                true
+            }).unwrap_or(false) {
+                return;
+            }
             let file_name = name.clone();
             let res = singboard_core::runtime()
                 .spawn(async move {
                     let mut guard = api.lock().await;
+                    if api_epoch.load(Ordering::SeqCst) != epoch {
+                        return Err("Service API 已切换".into());
+                    }
                     guard
                         .execute(ApiCommand::Open {
                             feed: ApiFeed::Download {
@@ -1407,24 +1533,23 @@ impl Workspace {
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
-            let _ = handle.update(cx, |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if this.tailscale.generation != epoch {
-                        return;
+            let _ = weak.update(cx, |this, cx| {
+                if this.tailscale.generation != epoch {
+                    return;
+                }
+                this.tailscale.download_opening = false;
+                match res {
+                    Ok(v) => {
+                        this.tailscale.download_handle = v.as_u64();
+                        this.tailscale.download_progress = Some(DownloadProgress {
+                            name,
+                            received_bytes: 0,
+                            total_bytes: size,
+                        });
                     }
-                    match res {
-                        Ok(v) => {
-                            this.tailscale.download_handle = v.as_u64();
-                            this.tailscale.download_progress = Some(DownloadProgress {
-                                name,
-                                received_bytes: 0,
-                                total_bytes: size,
-                            });
-                        }
-                        Err(e) => this.message(format!("无法下载文件：{e}"), true, cx),
-                    }
-                    cx.notify();
-                });
+                    Err(e) => this.message(format!("无法下载文件：{e}"), true, cx),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1435,8 +1560,13 @@ impl Workspace {
             return;
         };
         let tag = self.tailscale.current_endpoint_tag();
+        let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         let task = singboard_core::runtime().spawn(async move {
             let mut guard = api.lock().await;
+            if api_epoch.load(Ordering::SeqCst) != epoch {
+                return Err("Service API 已切换".into());
+            }
             guard
                 .execute(ApiCommand::DeleteFile { tag, name })
                 .await
@@ -1465,8 +1595,13 @@ impl Workspace {
             return;
         };
         let tag = self.tailscale.current_endpoint_tag();
+        let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         let task = singboard_core::runtime().spawn(async move {
             let mut guard = api.lock().await;
+            if api_epoch.load(Ordering::SeqCst) != epoch {
+                return Err("Service API 已切换".into());
+            }
             guard
                 .execute(ApiCommand::CancelReceiving {
                     tag,
@@ -1513,12 +1648,18 @@ impl Workspace {
         };
         let tag = self.tailscale.current_endpoint_tag();
         let epoch = self.tailscale.generation;
+        let api_epoch = self.tailscale.api_epoch.clone();
         self.tailscale.ssh_banner.clear();
         self.tailscale.ssh_output.clear();
         self.tailscale.ssh_ready = false;
         self.tailscale.ssh_status = "正在连接 SSH…".into();
+        self.tailscale.ssh_epoch += 1;
+        let ssh_epoch = self.tailscale.ssh_epoch;
         let task = singboard_core::runtime().spawn(async move {
             let mut guard = api.lock().await;
+            if api_epoch.load(Ordering::SeqCst) != epoch {
+                return Err("Service API 已切换".into());
+            }
             guard
                 .execute(ApiCommand::Open {
                     feed: ApiFeed::Ssh {
@@ -1536,6 +1677,12 @@ impl Workspace {
             let res = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
                 if this.tailscale.generation != epoch {
+                    return;
+                }
+                if this.tailscale.ssh_epoch != ssh_epoch {
+                    if let Ok(value) = res && let Some(handle) = value.as_u64() {
+                        this.close_stream(handle);
+                    }
                     return;
                 }
                 match res {
@@ -2131,10 +2278,8 @@ impl Workspace {
                                         .child(t),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.tailscale.selected_endpoint = Some(t_click.clone());
+                                    this.select_tailscale_endpoint(Some(t_click.clone()));
                                     this.refresh_tailscale_selection();
-                                    this.tailscale.inbox_tag = None;
-                                    this.tailscale.inbox = None;
                                     cx.notify();
                                 }))
                         })))
@@ -2950,6 +3095,7 @@ impl Workspace {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.tailscale.selected_peer.as_deref() != Some(click_id.as_str()) {
+                                    this.tailscale.ping_epoch += 1;
                                     if let Some(old) = this.tailscale.ping_handle.take() {
                                         this.close_stream(old);
                                     }
@@ -3205,7 +3351,7 @@ impl Workspace {
                                         .font_weight(FontWeight::MEDIUM)
                                         .child("SSH 终端")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.tailscale.ssh_peer = Some(ssh_click_id.clone());
+                                            this.select_ssh_peer(Some(ssh_click_id.clone()));
                                             this.tailscale.tab = TailscaleTab::Ssh;
                                             cx.notify();
                                         })),
@@ -3497,13 +3643,12 @@ impl Workspace {
         let selected_target_name = targets
             .iter()
             .find(|(id, _, _)| self.tailscale.upload_target.as_deref() == Some(id.as_str()))
-            .or_else(|| targets.first())
             .map(|(_, host, _)| host.clone());
         let sel_chip = adaptive_selection_chip(p, cx);
         let no_targets = targets.is_empty();
         let upload_busy =
             self.tailscale.upload_opening || self.tailscale.upload_handle.is_some();
-        let upload_disabled = !can_share_files || no_targets || upload_busy;
+        let upload_disabled = !can_share_files || selected_target_name.is_none() || upload_busy;
         let drag_tint = sel_chip.tint;
         let drag_border = sel_chip.border;
 
@@ -3693,6 +3838,8 @@ impl Workspace {
                                                 "正在发送文件…"
                                             } else if no_targets {
                                                 "暂无可接收设备"
+                                            } else if selected_target_name.is_none() {
+                                                "请选择接收设备"
                                             } else {
                                                 "拖拽文件到此处，或点击选择"
                                             }),
@@ -3712,6 +3859,7 @@ impl Workspace {
                     }),
             );
 
+        let inbox_epoch = self.tailscale.inbox_epoch;
         let receiving = self
             .tailscale
             .inbox
@@ -3830,6 +3978,9 @@ impl Workspace {
                                         .text_xs()
                                         .child("取消")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.tailscale.inbox_epoch != inbox_epoch {
+                                                return;
+                                            }
                                             this.cancel_taildrop_receiving(
                                                 sender_id.clone(),
                                                 cancel_name.clone(),
@@ -3927,11 +4078,13 @@ impl Workspace {
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(save_label)
                                         .when(!saving_busy, |d| {
-                                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.tailscale.inbox_epoch != inbox_epoch {
+                                                    return;
+                                                }
                                                 this.download_taildrop_file(
                                                     dl_name.clone(),
                                                     size,
-                                                    window,
                                                     cx,
                                                 );
                                             }))
@@ -3949,6 +4102,9 @@ impl Workspace {
                                         .text_xs()
                                         .child("删除原文件")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.tailscale.inbox_epoch != inbox_epoch {
+                                                return;
+                                            }
                                             this.delete_taildrop_file(del_name.clone(), cx);
                                         })),
                                 ),
@@ -4068,7 +4224,7 @@ impl Workspace {
                                         .child(host),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.tailscale.ssh_peer = Some(id.clone());
+                                    this.select_ssh_peer(Some(id.clone()));
                                     cx.notify();
                                 }))
                         }))
@@ -4248,6 +4404,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reconnect_invalidates_targets_and_pending_requests() {
+        let mut state = super::TailscaleState {
+            inbox_handle: Some(9),
+            inbox_tag: Some("old".into()),
+            inbox: Some(json!({"files": [{"name": "old.txt"}]})),
+            ssh_handle: Some(10),
+            ssh_ready: true,
+            ssh_output: "old".into(),
+            ping_handle: Some(11),
+            ..Default::default()
+        };
+        let epochs = (state.inbox_epoch, state.ssh_epoch, state.ping_epoch);
+        state.clear_streams();
+        assert_ne!(epochs.0, state.inbox_epoch);
+        assert_ne!(epochs.1, state.ssh_epoch);
+        assert_ne!(epochs.2, state.ping_epoch);
+        assert!(state.inbox.is_none() && state.inbox_handle.is_none() && state.inbox_tag.is_none());
+        assert!(!state.ssh_ready && state.ssh_handle.is_none() && state.ssh_output.is_empty());
+        assert!(state.ping_handle.is_none());
+    }
+
+    #[test]
     fn loopback_url_detection_handles_v4_v6_localhost_and_remote() {
         assert!(is_loopback_url("http://127.0.0.1:8080"));
         assert!(is_loopback_url("https://[::1]:443"));
@@ -4287,5 +4465,41 @@ mod tests {
 
         let (_, disc) = reduce_status_events(&[], true);
         assert!(disc);
+    }
+
+    #[test]
+    fn upload_picker_rejects_fallback_even_with_same_peer_id() {
+        let endpoint = |tag: &str| json!({
+            "endpointTag": tag, "canShareFiles": true,
+            "userGroups": [{"peers":[{"stableId":"p", "canReceiveFiles":true}]}],
+        });
+        let mut state = super::TailscaleState {
+            selected_endpoint: Some("a".into()),
+            endpoints: vec![endpoint("a"), endpoint("b")],
+            ..Default::default()
+        };
+        let original = state.current_endpoint_tag();
+        assert!(state.resolve_upload_target().is_none());
+        state.upload_target = Some("gone".into());
+        assert!(state.resolve_upload_target().is_none());
+        state.upload_target = Some("p".into());
+        assert_eq!(state.resolve_upload_target().unwrap().0, "p");
+        assert!(state.upload_target_valid(&original, "p"));
+        state.endpoints.remove(0);
+        assert!(!state.upload_target_valid(&original, "p"));
+        state.endpoints[0]["canShareFiles"] = json!(false);
+        assert!(!state.upload_target_valid(&state.current_endpoint_tag(), "p"));
+    }
+
+    #[test]
+    fn discovery_keeps_the_active_service_only_while_it_is_present() {
+        let a = ("a".to_owned(), "http://localhost:1".to_owned());
+        let b = ("b".to_owned(), "http://localhost:2".to_owned());
+        let only = super::choose_service(std::slice::from_ref(&a), None).unwrap();
+        let pair = [b.clone(), a.clone()];
+        assert_eq!(super::choose_service(&pair, Some(&only.0)), Some(&a));
+        assert_eq!(super::choose_service(&pair, Some("gone")), None);
+        assert_eq!(super::choose_service(&pair, None), None);
+        assert_eq!(super::choose_service(std::slice::from_ref(&b), Some("gone")), Some(&b));
     }
 }

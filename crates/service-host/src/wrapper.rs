@@ -1277,6 +1277,7 @@ fn refresh_protected_config_in_place(
         svc_name,
         &next_config.to_string_lossy(),
         source_str.as_deref(),
+        false,
     )?;
     if current_config != next_config && current_config.parent() == Some(runtime_dir) {
         let _ = fs::remove_file(&current_config);
@@ -1337,21 +1338,6 @@ fn wait_for_network_ready(max_wait: Duration, is_cancelled: &impl Fn() -> bool) 
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-}
-
-fn sleep_cancelable(duration: Duration, is_cancelled: &impl Fn() -> bool) -> bool {
-    if duration.is_zero() {
-        return !is_cancelled();
-    }
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if is_cancelled() {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
-    }
-    !is_cancelled()
 }
 
 fn remove_error_log(svc_name: &str) {
@@ -1488,6 +1474,8 @@ fn stop_core_gracefully(
 }
 
 struct SharedDaemonState {
+    selection: u64,
+    autostart_pending: bool,
     core_state: CoreLifecycleState,
     core_pid: Option<u32>,
     started_at: Option<Instant>,
@@ -1510,6 +1498,7 @@ impl SharedDaemonState {
             last_startup_warning: self.last_startup_warning.clone(),
             autostart_enabled: self.autostart_enabled,
             autostart_delay_seconds: self.autostart_delay_seconds,
+            autostart_pending: Some(self.autostart_pending),
         }
     }
 }
@@ -1517,6 +1506,7 @@ impl SharedDaemonState {
 enum SupervisorCommand {
     BootAutostart,
     StartCore {
+        selection: u64,
         refreshed_config: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
@@ -1524,6 +1514,7 @@ enum SupervisorCommand {
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
     RestartCore {
+        selection: u64,
         refreshed_config: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<DaemonStatus, String>>,
     },
@@ -1584,6 +1575,7 @@ trait SupervisorBackend: Send + 'static {
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String>;
     fn load_launch_spec(&mut self) -> Result<(String, String, PathBuf, StartupProbes), String>;
+    fn select_source(&mut self, path: &Path) -> Result<(), String>;
     fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String>;
     fn read_boot_source_config(&mut self) -> Result<Option<Vec<u8>>, String>;
     fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String>;
@@ -1641,17 +1633,18 @@ impl SupervisorBackend for WindowsServiceBackend {
         Ok((singbox_path, config_path, work_dir, probes))
     }
 
+    fn select_source(&mut self, path: &Path) -> Result<(), String> {
+        let (_, config, _) = read_service_params(&self.svc_name)?;
+        write_service_config_paths(&self.svc_name, &config, Some(&path.to_string_lossy()), true)
+    }
+
     fn refresh_config(&mut self, bytes: &[u8], new_source: Option<&Path>) -> Result<(), String> {
         refresh_protected_config_in_place(&self.svc_name, bytes, new_source).map(|_| ())
     }
 
     fn read_boot_source_config(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let (_, source_config) = read_service_sources(&self.svc_name)?;
-        let path = PathBuf::from(source_config);
-        if !path.exists() {
-            return Ok(None);
-        }
-        read_regular_config_file(&path).map(Some)
+        let (_, source, pending) = read_service_sources(&self.svc_name)?;
+        read_selected_config(Path::new(&source), pending, read_regular_config_file)
     }
 
     fn persist_autostart(&mut self, enabled: bool, delay_seconds: u32) -> Result<(), String> {
@@ -1708,6 +1701,8 @@ fn spawn_supervisor(
 ) -> (SupervisorHandle, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Mutex::new(SharedDaemonState {
+        selection: 0,
+        autostart_pending: false,
         core_state: CoreLifecycleState::Stopped,
         core_pid: None,
         started_at: None,
@@ -1809,11 +1804,13 @@ fn run_supervisor_loop(
         cancel_op.store(false, Ordering::SeqCst);
         let is_cancelled =
             || cancel_op.load(Ordering::SeqCst) || shutting_down.load(Ordering::SeqCst);
-        let switch_only = new_source.is_some() && child.is_none();
         let prepare = || {
             backend.validate_config(refreshed_config.as_deref(), &is_cancelled)?;
             if is_cancelled() {
                 return Err("配置校验已取消".to_string());
+            }
+            if let Some(path) = new_source && child.is_some() {
+                return backend.select_source(path);
             }
             if let Some(bytes) = refreshed_config {
                 backend.refresh_config(&bytes, new_source)?;
@@ -1827,9 +1824,11 @@ fn run_supervisor_loop(
             }
             return Err(err);
         }
-        if switch_only {
-            backend.clear_error_log();
-            set_stopped(state, None);
+        if new_source.is_some() {
+            if child.is_none() {
+                backend.clear_error_log();
+                set_stopped(state, None);
+            }
             return Ok(state.lock().unwrap().snapshot());
         }
         stop_running(child, monitor, state)?;
@@ -1913,7 +1912,12 @@ fn run_supervisor_loop(
         }
     };
 
+    let mut boot_deadline: Option<Instant> = None;
     loop {
+        if child.is_some() || cancel_autostart.load(Ordering::SeqCst) {
+            boot_deadline = None;
+            state.lock().unwrap().autostart_pending = false;
+        }
         let cmd = if child.is_some() {
             let offsets = backend.post_start_check_offsets();
             let poll_wait = monitor
@@ -2059,6 +2063,12 @@ fn run_supervisor_loop(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        } else if let Some(deadline) = boot_deadline {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => Some(SupervisorCommand::BootAutostart),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else {
             match rx.recv() {
                 Ok(cmd) => Some(cmd),
@@ -2072,10 +2082,13 @@ fn run_supervisor_loop(
 
         match cmd {
             SupervisorCommand::BootAutostart => {
+                let waited = boot_deadline.take().is_some();
+                state.lock().unwrap().autostart_pending = true;
                 if child.is_some()
                     || cancel_autostart.load(Ordering::SeqCst)
                     || shutting_down.load(Ordering::SeqCst)
                 {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
                 let (enabled, delay_secs) = {
@@ -2083,6 +2096,7 @@ fn run_supervisor_loop(
                     (guard.autostart_enabled, guard.autostart_delay_seconds)
                 };
                 if !enabled {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
                 let wait_cancelled = || {
@@ -2090,13 +2104,18 @@ fn run_supervisor_loop(
                         || cancel_op.load(Ordering::SeqCst)
                         || shutting_down.load(Ordering::SeqCst)
                 };
-                if !backend.wait_network_ready(&wait_cancelled) {
-                    continue;
-                }
-                if !sleep_cancelable(Duration::from_secs(u64::from(delay_secs)), &wait_cancelled) {
-                    continue;
+                if !waited {
+                    if !backend.wait_network_ready(&wait_cancelled) {
+                        state.lock().unwrap().autostart_pending = false;
+                        continue;
+                    }
+                    if delay_secs > 0 {
+                        boot_deadline = Some(Instant::now() + Duration::from_secs(u64::from(delay_secs)));
+                        continue;
+                    }
                 }
                 if wait_cancelled() || child.is_some() {
+                    state.lock().unwrap().autostart_pending = false;
                     continue;
                 }
                 let boot_config = match backend.read_boot_source_config() {
@@ -2104,6 +2123,7 @@ fn run_supervisor_loop(
                     Err(err) => {
                         backend.write_error_log(&err);
                         set_stopped(&state, Some(err));
+                        state.lock().unwrap().autostart_pending = false;
                         continue;
                     }
                 };
@@ -2118,11 +2138,17 @@ fn run_supervisor_loop(
                     &cancel_op,
                     &shutting_down,
                 );
+                state.lock().unwrap().autostart_pending = false;
             }
             SupervisorCommand::StartCore {
+                selection,
                 refreshed_config,
                 reply,
             } => {
+                if selection != state.lock().unwrap().selection {
+                    let _ = reply.send(Err("配置已切换，请重新启动核心".into()));
+                    continue;
+                }
                 if child.is_some() {
                     let _ = reply.send(Ok(state.lock().unwrap().snapshot()));
                     continue;
@@ -2142,6 +2168,7 @@ fn run_supervisor_loop(
             }
             SupervisorCommand::StopCore { reply } => {
                 cancel_op.store(false, Ordering::SeqCst);
+                state.lock().unwrap().autostart_pending = false;
                 let res = stop_running(&mut child, &mut monitor, &state).map(|_| {
                     let mut guard = state.lock().unwrap();
                     if guard.core_state == CoreLifecycleState::Failed {
@@ -2153,9 +2180,14 @@ fn run_supervisor_loop(
                 let _ = reply.send(res);
             }
             SupervisorCommand::RestartCore {
+                selection,
                 refreshed_config,
                 reply,
             } => {
+                if selection != state.lock().unwrap().selection {
+                    let _ = reply.send(Err("配置已切换，请重新启动核心".into()));
+                    continue;
+                }
                 let res = start_now(
                     &mut child,
                     &mut monitor,
@@ -2185,6 +2217,10 @@ fn run_supervisor_loop(
                     &cancel_op,
                     &shutting_down,
                 );
+                if res.is_ok() {
+                    let mut guard = state.lock().unwrap();
+                    guard.selection = guard.selection.wrapping_add(1);
+                }
                 let _ = reply.send(res);
             }
             SupervisorCommand::SetAutostart {
@@ -2210,18 +2246,28 @@ fn run_supervisor_loop(
     }
 }
 
+fn read_selected_config(
+    path: &Path,
+    pending: bool,
+    read: impl FnOnce(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !path.try_exists().map_err(|e| format!("无法访问源配置: {e}"))? {
+        if pending {
+            return Err(format!("待切换的配置文件不存在，请重新选择配置: {}", path.display()));
+        }
+        return Ok(None);
+    }
+    read(path).map(Some)
+}
+
 fn read_source_config_as_client(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
     svc_name: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Ok((_, source_config)) = read_service_sources(svc_name) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(&source_config);
-    if !path.exists() {
-        return Ok(None);
-    }
-    ipc::impersonate_pipe_client(pipe, || read_regular_config_file(&path)).map(Some)
+    let (_, source, pending) = read_service_sources(svc_name)?;
+    read_selected_config(Path::new(&source), pending, |path| {
+        ipc::impersonate_pipe_client(pipe, || read_regular_config_file(path))
+    })
 }
 
 fn make_control_handler(
@@ -2235,16 +2281,22 @@ fn make_control_handler(
                 let status = supervisor.status();
                 Box::pin(async move { ControlResponse::Ok(status) })
             }
-            ControlRequest::StartCore => {
+            ControlRequest::StartCore | ControlRequest::StartSnapshot => {
+                let selection = supervisor.state.lock().unwrap().selection;
                 supervisor.request_autostart_cancel();
-                let refreshed = match read_source_config_as_client(pipe, &svc_name) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                let refreshed = if req == ControlRequest::StartSnapshot {
+                    None
+                } else {
+                    match read_source_config_as_client(pipe, &svc_name) {
+                        Ok(bytes) => bytes,
+                        Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
+                    }
                 };
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if supervisor
                     .tx
                     .send(SupervisorCommand::StartCore {
+                        selection,
                         refreshed_config: refreshed,
                         reply: reply_tx,
                     })
@@ -2279,6 +2331,7 @@ fn make_control_handler(
                 })
             }
             ControlRequest::RestartCore => {
+                let selection = supervisor.state.lock().unwrap().selection;
                 let refreshed = match read_source_config_as_client(pipe, &svc_name) {
                     Ok(bytes) => bytes,
                     Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
@@ -2288,6 +2341,7 @@ fn make_control_handler(
                 if supervisor
                     .tx
                     .send(SupervisorCommand::RestartCore {
+                        selection,
                         refreshed_config: refreshed,
                         reply: reply_tx,
                     })
@@ -2311,7 +2365,6 @@ fn make_control_handler(
                     Ok(bytes) => bytes,
                     Err(err) => return Box::pin(async move { ControlResponse::Err(err) }),
                 };
-                supervisor.request_stop_interrupt();
                 let (reply_tx, reply_rx) = oneshot::channel();
                 if supervisor
                     .tx
@@ -2404,6 +2457,7 @@ fn run_service_inner(_arguments: Vec<OsString>) -> Result<(), String> {
         svc_name: svc_name.to_string(),
     });
     let (supervisor, supervisor_thread) = spawn_supervisor(autostart, backend);
+    supervisor.state.lock().unwrap().autostart_pending = !skip_initial && autostart.enabled;
     let control_handler = make_control_handler(svc_name.to_string(), supervisor.clone());
     let control_server = match control::Server::start(svc_name, &panel_sid, control_handler) {
         Ok(server) => server,
@@ -3030,6 +3084,17 @@ mod tests {
     }
 
     #[test]
+    fn only_applied_sources_can_fall_back_to_the_running_snapshot() {
+        let path = std::env::temp_dir().join(format!("singboard-pending-{}.json", std::process::id()));
+        assert!(read_selected_config(&path, true, read_regular_config_file).is_err());
+        assert_eq!(read_selected_config(&path, false, read_regular_config_file).unwrap(), None);
+        fs::write(&path, b"{}").unwrap();
+        let applied = read_selected_config(&path, true, read_regular_config_file);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(applied.unwrap(), Some(b"{}".to_vec()));
+    }
+
+    #[test]
     fn read_regular_config_file_validates_paths_and_jsonc() {
         assert!(read_regular_config_file(Path::new("relative.json")).is_err());
 
@@ -3105,6 +3170,10 @@ mod tests {
                     cache_db: self.probes.cache_db.clone(),
                 },
             ))
+        }
+
+        fn select_source(&mut self, _path: &Path) -> Result<(), String> {
+            Ok(())
         }
 
         fn refresh_config(&mut self, _bytes: &[u8], _new_source: Option<&Path>) -> Result<(), String> {
@@ -3292,6 +3361,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3331,6 +3401,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: Some(invalid.clone()),
                 reply: tx,
             })
@@ -3342,6 +3413,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: Some(b"{}".to_vec()),
                 reply: tx,
             })
@@ -3351,6 +3423,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::RestartCore {
+                selection: 0,
                 refreshed_config: Some(invalid.clone()),
                 reply: tx,
             })
@@ -3372,6 +3445,33 @@ mod tests {
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
         handle.request_shutdown().unwrap().blocking_recv().unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn selecting_config_during_boot_delay_keeps_autostart_pending() {
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: true, delay_seconds: 1 },
+            Box::new(MockBackend::default()),
+        );
+        handle.tx.send(SupervisorCommand::BootAutostart).unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\alt.json"),
+            config_bytes: b"{}".to_vec(),
+            reply: tx,
+        }).unwrap();
+        let selected = rx.blocking_recv().unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.status().core_state != CoreLifecycleState::Running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = handle.status();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert_eq!(selected.core_state, CoreLifecycleState::Stopped);
+        assert_eq!(selected.autostart_pending, Some(true));
+        assert_eq!(started.autostart_pending, Some(false));
+        assert_eq!(started.core_state, CoreLifecycleState::Running);
     }
 
     #[test]
@@ -3401,6 +3501,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: Some(b"{}".to_vec()),
                 reply: tx,
             })
@@ -3422,6 +3523,21 @@ mod tests {
             .unwrap();
         let switched = rx.blocking_recv().unwrap().unwrap();
         assert_eq!(switched.core_state, CoreLifecycleState::Running);
+        assert_eq!(switched.core_pid, started.core_pid);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+
+        let (tx, rx) = oneshot::channel();
+        handle
+            .tx
+            .send(SupervisorCommand::RestartCore {
+                selection: 1,
+                refreshed_config: Some(b"{}".to_vec()),
+                reply: tx,
+            })
+            .unwrap();
+        let restarted = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(restarted.core_state, CoreLifecycleState::Running);
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
         assert_eq!(refreshes.load(Ordering::SeqCst), 2);
 
@@ -3489,6 +3605,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3575,6 +3692,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3664,6 +3782,7 @@ mod tests {
         handle
             .tx
             .send(SupervisorCommand::StartCore {
+                selection: 0,
                 refreshed_config: None,
                 reply: tx,
             })
@@ -3724,5 +3843,56 @@ mod tests {
         assert_eq!(entries, vec![CONFIG_FILE_NAME.to_string()]);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn queued_start_cannot_overwrite_a_new_selection() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: false, delay_seconds: 0 },
+            Box::new(MockBackend { refreshes: refreshes.clone(), ..Default::default() }),
+        );
+        let (tx, rx) = oneshot::channel();
+        let (start, result) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\B.json"),
+            config_bytes: br#"{"v":"B"}"#.to_vec(),
+            reply: tx,
+        }).unwrap();
+        handle.tx.send(SupervisorCommand::StartCore {
+            selection: 0,
+            refreshed_config: Some(br#"{"v":"A"}"#.to_vec()),
+            reply: start,
+        }).unwrap();
+        rx.blocking_recv().unwrap().unwrap();
+        let outcome = result.blocking_recv().unwrap();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_during_the_delay_clears_the_pending_boot_intent() {
+        let (handle, thread) = spawn_supervisor(
+            AutostartConfig { enabled: true, delay_seconds: 60 },
+            Box::new(MockBackend::default()),
+        );
+        handle.tx.send(SupervisorCommand::BootAutostart).unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::UseConfig {
+            source_path: PathBuf::from(r"C:\test\alt.json"),
+            config_bytes: b"{}".to_vec(),
+            reply: tx,
+        }).unwrap();
+        assert_eq!(rx.blocking_recv().unwrap().unwrap().autostart_pending, Some(true));
+        handle.request_stop_interrupt();
+        let (tx, rx) = oneshot::channel();
+        handle.tx.send(SupervisorCommand::StopCore { reply: tx }).unwrap();
+        let stopped = rx.blocking_recv().unwrap().unwrap();
+        handle.request_shutdown().unwrap().blocking_recv().unwrap();
+        thread.join().unwrap();
+        assert_eq!(stopped.autostart_pending, Some(false));
+        assert_eq!(stopped.core_state, CoreLifecycleState::Stopped);
     }
 }

@@ -58,17 +58,10 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
     let plan = previous.plan_refresh_config()?;
     let old_status = scm::query_service_status(old_name)?;
     let was_daemon_running = matches!(old_status.state.as_str(), "running" | "starting");
-    let was_core_running = if old_status.state == "running" {
-        match install::daemon_status(old_name) {
-            Some(live) => matches!(
-                live.core_state,
-                CoreLifecycleState::Running | CoreLifecycleState::Starting
-            ),
-            None => true,
-        }
-    } else {
-        old_status.state == "starting"
-    };
+    let daemon = install::daemon_status(old_name);
+    let image = helper::service_image_path(old_name);
+    let prior = install::previous_core(old_name, &old_status, daemon.map(|s| s.core_state), image.as_deref())?;
+    let was_core_running = prior.was_running();
     let autostart = params::read_autostart_config(old_name).unwrap_or_else(|| AutostartConfig {
         enabled: scm::startup_task_exists(old_name),
         delay_seconds: DEFAULT_AUTOSTART_DELAY_SECONDS,
@@ -79,11 +72,10 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
     scm::stop_service(old_name)?;
     let mut created = false;
     let mut applied = None;
+    let mut deployment = None;
     let install = (|| {
-        let tx = plan.apply(None)?;
-        let snapshot = tx.snapshot().clone();
-        applied = Some(tx);
-        let deployed = helper::deploy_helper()?;
+        let snapshot = plan.apply(None, &mut applied)?;
+        let deployed = helper::deploy_helper(&mut deployment)?;
         let bin = elevation::quote_arg(&deployed.to_string_lossy());
         scm::install_service(SERVICE_NAME, &bin, SERVICE_NAME)?;
         created = true;
@@ -104,20 +96,31 @@ pub fn migrate(data_dir: &Path, old_name: &str, user_sid: &str) -> Result<(), St
         if created {
             if let Err(e) = scm::uninstall_service(SERVICE_NAME) {
                 safe_to_restore = false;
-                errors.push(format!("撤销新服务失败: {e}"));
+                install::preserve_deployment(deployment.take(), applied.take());
+                errors.push(format!("撤销新服务失败，已保留运行文件与备份: {e}"));
+            }
+        }
+        if let Some(mut helper) = deployment.take() {
+            if let Err(e) = helper.rollback() {
+                errors.push(e);
+                safe_to_restore = false;
             }
         }
         if let Some(tx) = applied.take() {
             if let Err(e) = tx.rollback() {
+                safe_to_restore = false;
                 errors.push(format!("恢复服务运行文件失败: {e}"));
             }
         }
-        if was_daemon_running && safe_to_restore {
-            if let Err(e) = scm::start_service(old_name) {
-                errors.push(format!("恢复旧服务失败: {e}"));
-            }
+        if was_daemon_running && safe_to_restore
+            && let Err(e) = prior.restore(old_name)
+        {
+            errors.push(format!("恢复旧服务失败: {e}"));
         }
         return Err(errors.join("; "));
+    }
+    if let Some(helper) = deployment {
+        helper.commit();
     }
     if let Some(tx) = applied {
         tx.commit();
@@ -144,20 +147,16 @@ pub fn start_with_snapshot(
         service
     };
     if helper::sync_needed(service)? == helper::SyncNeed::UpToDate {
-        if let Some(live) = install::daemon_status(service) {
-            if !restart && live.core_state == CoreLifecycleState::Running {
-                return Ok(());
-            }
-            return if restart {
-                install::restart_core_via_daemon(service)
-            } else {
-                install::start_core_via_daemon(service)
-            };
+        if !restart && install::daemon_status(service).is_some_and(|live| live.core_state == CoreLifecycleState::Running) {
+            return Ok(());
         }
+        return if restart {
+            install::restart_core_via_daemon(service)
+        } else {
+            install::start_core_via_daemon(service)
+        };
     }
-    let current = runtime::Snapshot::read(service)?;
-    let plan = current.plan_refresh_config()?;
-    configure(service, &plan, user_sid, true, None)
+    install::refresh_service(service, user_sid, true)
 }
 
 pub fn cleanup_legacy_files(data_dir: &Path) -> Result<(), String> {

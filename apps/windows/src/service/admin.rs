@@ -6,7 +6,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::net::windows::named_pipe::ClientOptions;
-use windows_sys::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::System::Threading::{CreateMutexW, GetProcessId, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::*;
 
 use super::{helper, runtime, scm};
@@ -67,6 +68,7 @@ pub enum Operation {
         source: PathBuf,
         target: PathBuf,
         hash: String,
+        expected: String,
     },
 }
 
@@ -305,10 +307,11 @@ fn validate(request: &Request) -> Result<(), String> {
             source,
             target,
             hash,
+            expected,
         } => {
             absolute(source)?;
             absolute(target)?;
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if [hash, expected].iter().any(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
                 return Err("无效的面板校验值".into());
             }
             None
@@ -342,7 +345,39 @@ fn valid_asset_name(name: &str) -> bool {
             || name.to_ascii_lowercase().ends_with(".dll"))
 }
 
+fn select_config(
+    state: &str,
+    pid: Option<u32>,
+    live: impl FnOnce(u32) -> Result<(), String>,
+    stopped: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match (state, pid) {
+        ("running", Some(pid)) => live(pid),
+        ("stopped", _) => stopped(),
+        _ => Err("服务状态正在变化，请稍后重试切换配置".into()),
+    }
+}
+
+pub(super) fn service_guard() -> Result<OwnedHandle, String> {
+    management_guard(r"Global\Singboard.Service.Management")
+}
+
+fn management_guard(name: &str) -> Result<OwnedHandle, String> {
+    let name = ipc::wide(name);
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(io_error(std::io::Error::last_os_error()));
+    }
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if exists {
+        return Err("另一个管理操作正在进行中".into());
+    }
+    Ok(guard)
+}
+
 fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<Value, String> {
+    let _guard = service_guard()?;
     let Request {
         operation,
         data_dir,
@@ -384,9 +419,15 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             if service != super::SERVICE_NAME {
                 return Err("请先同步旧版服务组件".into());
             }
-            let current = runtime::Snapshot::read(&service)?;
-            let plan = current.plan_refresh_with_config(&config)?;
-            super::managed::configure(&service, &plan, &user_sid, false, None)?;
+            let status = scm::query_service_status(&service)?;
+            select_config(&status.state, status.pid,
+                |pid| super::install::select_via_daemon(&service, pid, &config),
+                || {
+                    let current = runtime::Snapshot::read(&service)?;
+                    let plan = current.plan_refresh_with_config(&config)?;
+                    super::managed::configure(&service, &plan, &user_sid, false, None)
+                },
+            )?;
         }
         Operation::Uninstall { service } => {
             scm::delete_startup_task(&service)?;
@@ -410,8 +451,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             super::managed::cleanup_legacy_files(&data_dir)?;
         }
         Operation::Sync { service } => {
-            let plan = runtime::Snapshot::read(&service)?.plan_refresh_config()?;
-            super::managed::configure(&service, &plan, &user_sid, false, None)?;
+            super::install::refresh_service(&service, &user_sid, false)?;
             super::managed::cleanup_legacy_files(&data_dir)?;
             return Ok(Value::String("updated".into()));
         }
@@ -473,6 +513,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             source,
             target,
             hash,
+            expected,
         } => {
             let _source_dir =
                 super::protected::Directory::pin(source.parent().ok_or("更新源目录无效")?)?;
@@ -481,7 +522,7 @@ fn execute(request: Request, _extra: Extra, progress: &dyn Fn(&str)) -> Result<V
             super::snapshot::require_regular_source(&source)?;
             super::snapshot::require_regular_source(&target)?;
             let content = std::fs::read(&source).map_err(|e| format!("读取更新文件失败: {e}"))?;
-            crate::maintenance::replace_update(&target, None, &content, &hash)?;
+            crate::maintenance::replace_checked(&target, &content, &hash, &expected)?;
         }
     }
     Ok(Value::Null)
@@ -502,5 +543,37 @@ mod tests {
     fn quotes_paths_without_losing_trailing_slashes() {
         assert_eq!(quote_arg(r"C:\App Data\"), "\"C:\\App Data\\\\\"");
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn elevated_selection_never_bypasses_a_live_daemon() {
+        let result = select_config("running", Some(7), |pid| {
+            assert_eq!(pid, 7);
+            Err("unavailable".into())
+        }, || panic!());
+        assert_eq!(result.unwrap_err(), "unavailable");
+        for (state, pid) in [("running", None), ("starting", Some(7)), ("stopping", None)] {
+            assert!(select_config(state, pid, |_| panic!(), || panic!()).is_err());
+        }
+        assert!(select_config("stopped", None, |_| panic!(), || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn elevated_operations_hold_the_guard_across_processes_until_publication() {
+        let key = "SINGBOARD_TEST_ADMIN_GUARD";
+        if let Ok(name) = std::env::var(key) {
+            assert_eq!(management_guard(&name).unwrap_err(), "另一个管理操作正在进行中");
+            return;
+        }
+        let name = format!(r"Global\Singboard.Test.Management.{}", std::process::id());
+        let guard = management_guard(&name).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("elevated_operations_hold_the_guard_across_processes_until_publication")
+            .env(key, &name)
+            .output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        drop(guard);
+        assert!(management_guard(&name).is_ok());
     }
 }

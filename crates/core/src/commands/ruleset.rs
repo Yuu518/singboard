@@ -33,12 +33,28 @@ impl RuleSet {
         }
     }
 
-    pub(crate) fn matches(&self, query: &Query) -> Result<bool, String> {
+    pub(crate) fn lookup(&self, query: &Query) -> Result<srs::ProviderMatch, String> {
+        self.evaluate(query)?.provider()
+    }
+
+    pub(super) fn evaluate(&self, query: &Query) -> Result<srs::RuleMatch, String> {
         match self {
-            RuleSet::Binary(data) => srs::srs_match_bytes(data, query),
-            RuleSet::Source(value) => Ok(source_rules(value)
-                .iter()
-                .any(|rule| source_rule_matches(rule, query))),
+            RuleSet::Binary(data) => srs::evaluate_binary(data, query),
+            RuleSet::Source(value) => {
+                let rules = source_rules(value);
+                let mergeable = matches!(rules, [rule] if !is_logical(rule)
+                    && rule["invert"] != true
+                    && rule.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(
+                        key.as_str(), "type" | "invert" | "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "ip_cidr"
+                    ))));
+                let mut group = srs::RuleGroup::new(false);
+                for rule in rules {
+                    if group.include(source_rule_matches(rule, query)) {
+                        break;
+                    }
+                }
+                Ok(group.finish_provider(mergeable))
+            }
         }
     }
 }
@@ -165,7 +181,7 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
-fn listable(value: Option<&Value>) -> Vec<String> {
+pub(super) fn listable(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Array(items)) => items.iter().filter_map(scalar).collect(),
         Some(other) => scalar(other).into_iter().collect(),
@@ -214,7 +230,7 @@ fn cidr_range(value: &str) -> Option<(IpAddr, IpAddr)> {
     srs::parse_cidr(value).or_else(|| IpAddr::from_str(value).ok().map(|ip| (ip, ip)))
 }
 
-fn cidr_matches(value: &str, query: &Query) -> bool {
+pub(super) fn cidr_matches(value: &str, query: &Query) -> bool {
     let Some((from, to)) = cidr_range(value) else {
         return false;
     };
@@ -225,60 +241,49 @@ fn cidr_matches(value: &str, query: &Query) -> bool {
     }
 }
 
-fn source_rule_applicable(rule: &Value, query: &Query) -> bool {
+fn source_rule_matches(rule: &Value, query: &Query) -> srs::RuleMatch {
+    let invert = rule.get("invert").and_then(Value::as_bool).unwrap_or(false);
     if is_logical(rule) {
-        return source_rules(rule)
-            .iter()
-            .any(|r| source_rule_applicable(r, query));
-    }
-    match query {
-        Query::Domain(_) => {
-            !listable(rule.get("domain")).is_empty()
-                || !listable(rule.get("domain_suffix")).is_empty()
-                || !listable(rule.get("domain_keyword")).is_empty()
-        }
-        Query::Ip(_) | Query::IpRange(..) => !listable(rule.get("ip_cidr")).is_empty(),
-    }
-}
-
-fn source_rule_matches(rule: &Value, query: &Query) -> bool {
-    if !source_rule_applicable(rule, query) {
-        return false;
-    }
-    let result = if is_logical(rule) {
-        let rules = source_rules(rule);
-        let all = rule
-            .get("mode")
-            .and_then(Value::as_str)
+        let all = rule.get("mode").and_then(Value::as_str)
             .is_some_and(|mode| mode.eq_ignore_ascii_case("and"));
-        if all {
-            !rules.is_empty() && rules.iter().all(|r| source_rule_matches(r, query))
-        } else {
-            rules.iter().any(|r| source_rule_matches(r, query))
-        }
-    } else {
-        match query {
-            Query::Domain(domain) => {
-                let exact = listable(rule.get("domain"));
-                let suffix = listable(rule.get("domain_suffix"));
-                let keyword = listable(rule.get("domain_keyword"));
-                exact.iter().any(|d| d.eq_ignore_ascii_case(domain))
-                    || suffix.iter().any(|s| suffix_matches(domain, s))
-                    || keyword.iter().any(|k| domain.contains(&k.to_ascii_lowercase()))
+        let mut group = srs::RuleGroup::new(all);
+        for inner in source_rules(rule) {
+            if group.include(source_rule_matches(inner, query)) {
+                break;
             }
-            Query::Ip(_) | Query::IpRange(..) => listable(rule.get("ip_cidr"))
-                .iter()
-                .any(|c| cidr_matches(c, query)),
+        }
+        return group.finish(invert);
+    }
+    let cidrs = listable(rule.get("ip_cidr"));
+    let matched = match query {
+        Query::Domain(domain) => {
+            let exact = listable(rule.get("domain"));
+            let suffix = listable(rule.get("domain_suffix"));
+            let keyword = listable(rule.get("domain_keyword"));
+            let patterns = listable(rule.get("domain_regex"));
+            let applicable = !exact.is_empty() || !suffix.is_empty() || !keyword.is_empty() || !patterns.is_empty();
+            let hit = exact.iter().any(|d| d.eq_ignore_ascii_case(domain))
+                || suffix.iter().any(|s| suffix_matches(domain, s))
+                || keyword.iter().any(|k| domain.contains(&k.to_ascii_lowercase()));
+            if hit {
+                Ok(Some(!invert))
+            } else {
+                srs::match_patterns(&patterns, domain).map(|hit| applicable.then_some(hit ^ invert))
+            }
+        }
+        Query::Ip(_) | Query::IpRange(..) => {
+            let hit = cidrs.iter().any(|c| cidr_matches(c, query));
+            Ok((!cidrs.is_empty()).then_some(hit ^ invert))
         }
     };
-    if rule.get("invert").and_then(Value::as_bool).unwrap_or(false) {
-        !result
-    } else {
-        result
+    srs::RuleMatch {
+        matched,
+        depends_on_cidr: !cidrs.is_empty(),
+        mergeable: false,
     }
 }
 
-fn load_config(config_path: &str) -> Option<Value> {
+pub(super) fn load_config(config_path: &str) -> Option<Value> {
     if config_path.trim().is_empty() {
         return None;
     }
@@ -420,6 +425,7 @@ fn find_files_local(root: &Path) -> Vec<PathBuf> {
 }
 
 struct Scan {
+    revision: u64,
     key: Vec<PathBuf>,
     at: Instant,
     files: Arc<Vec<PathBuf>>,
@@ -432,8 +438,9 @@ fn scan_files(roots: &[PathBuf]) -> Arc<Vec<PathBuf>> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    let revision = srs::provider_revision();
     if let Some(scan) = guard.as_ref() {
-        if scan.key == roots && scan.at.elapsed() < CACHE_TTL {
+        if scan.revision == revision && scan.key == roots && scan.at.elapsed() < CACHE_TTL {
             return scan.files.clone();
         }
     }
@@ -447,6 +454,7 @@ fn scan_files(roots: &[PathBuf]) -> Arc<Vec<PathBuf>> {
     }
     let files = Arc::new(files);
     *guard = Some(Scan {
+        revision,
         key: roots.to_vec(),
         at: Instant::now(),
         files: files.clone(),
@@ -525,19 +533,30 @@ fn db_candidates(files: &[PathBuf], preferred: Option<PathBuf>) -> Vec<PathBuf> 
     out
 }
 
-fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -> Result<RuleSet, String> {
+pub(super) struct Located {
+    pub set: RuleSet,
+    pub source: Option<String>,
+}
+
+fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -> Result<Located, String> {
     let config = load_config(config_path);
     let mut problems: Vec<String> = Vec::new();
 
     if let Some(entry) = config.as_ref().and_then(|c| config_rule_set(c, tag)) {
         let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "inline" || (kind.is_empty() && entry.get("rules").is_some()) {
-            return Ok(RuleSet::Source(entry.clone()));
+            return Ok(Located { set: RuleSet::Source(entry.clone()), source: None });
         }
-        if kind == "remote" && !config.as_ref().is_some_and(cache_file_enabled) {
-            problems.push(format!(
-                "{tag} 是远程规则集，但配置未启用 experimental.cache_file，sing-box 不会把它保存到磁盘"
-            ));
+        if kind == "remote" {
+            let config = config.as_ref().unwrap();
+            let db = configured_cache(config, working_dir).filter(|_| cache_file_enabled(config))
+                .ok_or_else(|| format!("{tag} 是远程规则集，但配置未启用 experimental.cache_file，无法读取缓存"))?;
+            let id = configured_cache_id(config);
+            let set = fs::read_shared(&db)
+                .and_then(|data| srs::cached_rule_set(&data, tag, id.as_deref()))
+                .and_then(decode)
+                .map_err(|e| format!("远程规则集 {tag} 的缓存 {} 无法读取：{e}", db.display()))?;
+            return Ok(Located { set, source: Some(format!("远程缓存 {}", db.display())) });
         }
         if kind == "local" {
             if let Some(raw) = entry.get("path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
@@ -546,11 +565,13 @@ fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -
                         continue;
                     }
                     match fs::read(&path).and_then(decode) {
-                        Ok(set) => return Ok(set),
+                        Ok(set) => return Ok(Located { set, source: None }),
                         Err(e) => problems.push(format!("{}: {e}", path.display())),
                     }
                 }
             }
+            return Err(format!("无法读取本地规则集 {tag} 的指定路径 {}：{}",
+                entry["path"].as_str().unwrap_or_default(), problems.join("；")));
         }
     }
 
@@ -558,7 +579,7 @@ fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -
 
     for path in local_candidates(&files, tag) {
         match fs::read(&path).and_then(decode) {
-            Ok(set) => return Ok(set),
+            Ok(set) => return Ok(Located { set, source: Some(format!("未找到声明，降级读取 {}", path.display())) }),
             Err(e) => problems.push(format!("{}: {e}", path.display())),
         }
     }
@@ -577,7 +598,7 @@ fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -
         };
         match srs::cached_rule_set(&data, tag, cache_id.as_deref()) {
             Ok(content) => match decode(content) {
-                Ok(set) => return Ok(set),
+                Ok(set) => return Ok(Located { set, source: Some(format!("未找到声明，降级读取 {}", db.display())) }),
                 Err(e) => problems.push(format!("{}: {e}", db.display())),
             },
             Err(e) if e == srs::NOT_BOLT => continue,
@@ -601,7 +622,7 @@ fn locate(working_dir: &str, config_path: &str, singbox_path: &str, tag: &str) -
     Err(message)
 }
 
-type Resolved = HashMap<String, (Instant, Arc<RuleSet>)>;
+type Resolved = HashMap<(u64, String), (Instant, Arc<Located>)>;
 
 static RESOLVED: Mutex<Option<Resolved>> = Mutex::new(None);
 
@@ -610,8 +631,9 @@ pub(crate) fn resolve(
     config_path: &str,
     singbox_path: &str,
     tag: &str,
-) -> Result<Arc<RuleSet>, String> {
-    let key = format!("{working_dir}\n{config_path}\n{singbox_path}\n{tag}");
+) -> Result<Arc<Located>, String> {
+    let revision = srs::provider_revision();
+    let key = (revision, format!("{working_dir}\n{config_path}\n{singbox_path}\n{tag}"));
     if let Ok(guard) = RESOLVED.lock() {
         if let Some((at, set)) = guard.as_ref().and_then(|map| map.get(&key)) {
             if at.elapsed() < CACHE_TTL {
@@ -622,8 +644,10 @@ pub(crate) fn resolve(
     let set = Arc::new(locate(working_dir, config_path, singbox_path, tag)?);
     if let Ok(mut guard) = RESOLVED.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        map.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        map.insert(key, (Instant::now(), set.clone()));
+        if revision == srs::provider_revision() {
+            map.retain(|(id, _), (at, _)| *id == revision && at.elapsed() < CACHE_TTL);
+            map.insert(key, (Instant::now(), set.clone()));
+        }
     }
     Ok(set)
 }
@@ -638,7 +662,7 @@ mod tests {
     }
 
     fn matches(set: &RuleSet, query: &str) -> bool {
-        set.matches(&srs::parse_query(query)).unwrap()
+        set.lookup(&srs::parse_query(query)).unwrap().matched
     }
 
     #[test]
@@ -658,6 +682,18 @@ mod tests {
         ));
         assert!(decode(br#"{"outbounds":[]}"#.to_vec()).is_err());
         assert!(decode(vec![0xff, 0xfe, 0x00]).is_err());
+    }
+
+    #[test]
+    fn domain_regex_matches_source_and_inversion() {
+        for invert in [false, true] {
+            let set = source(json!({"rules": [
+                {"domain_regex": [r"^api[0-9]+\.example\.com$"], "invert": invert}
+            ]}));
+            assert_eq!(matches(&set, "api2.example.com"), !invert);
+            assert_eq!(matches(&set, "example.com"), invert);
+            assert!(!matches(&set, "1.2.3.4"));
+        }
     }
 
     #[test]
@@ -810,5 +846,63 @@ mod tests {
         assert_eq!(configured_cache_id(&blank), None);
         assert!(!cache_file_enabled(&blank));
         assert!(!cache_file_enabled(&json!({})));
+    }
+
+    #[test]
+    fn provider_only_merges_one_plain_destination_rule() {
+        let q = srs::parse_query("b.test");
+        let lookup = |rules: Value| source(json!({"rules": rules})).lookup(&q).unwrap();
+        let single = lookup(json!([{"domain":"b.test"}]));
+        assert!(single.matched && single.mergeable);
+        assert!(!lookup(json!([{"domain":"a.test","invert":true}])).mergeable);
+        assert!(!lookup(json!([{"domain":"b.test"},{"domain":"c.test"}])).mergeable);
+        assert!(!lookup(json!([{"domain":"b.test","port":443}])).mergeable);
+        let logical = json!([{"type":"logical","mode":"or","rules":[{"domain":"b.test"}]}]);
+        assert!(!lookup(logical).mergeable);
+    }
+
+    #[test]
+    fn remote_without_a_cache_cannot_fall_back_to_a_local_namesake() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let file = dir.path().join("remote.json");
+        std::fs::write(&file, r#"{"rules":[{"domain":"stale.test"}]}"#).unwrap();
+        std::fs::write(&config, r#"{"route":{"rule_set":[{"type":"remote","tag":"remote"}]}}"#).unwrap();
+        let query = |path| locate(dir.path().to_str().unwrap(), path, "", "remote");
+        assert!(query(config.to_str().unwrap()).err().unwrap().contains("cache_file"));
+        let fallback = query("").unwrap();
+        assert!(fallback.source.unwrap().contains("remote.json"));
+        assert!(fallback.set.lookup(&srs::parse_query("stale.test")).unwrap().matched);
+    }
+
+    #[test]
+    fn source_regex_does_not_hide_an_independent_match() {
+        let q = srs::parse_query("ok.test");
+        for pattern in [r"^\Qother.test\E$", r"^\157ther\.test$"] {
+            let regex = json!({"domain_regex":pattern});
+            let exact = json!({"domain":"ok.test"});
+            for rules in [
+                json!([regex, exact]),
+                json!([exact, regex]),
+                json!([{"domain":"ok.test","domain_regex":pattern}]),
+                json!([{"type":"logical","mode":"or","rules":[regex,exact]}]),
+            ] {
+                assert!(source(json!({"rules":rules})).lookup(&q).unwrap().matched);
+            }
+        }
+        let unsupported = json!({"domain_regex":"(?=unsupported)","invert":true});
+        assert!(source(json!({"rules":[unsupported]})).lookup(&q).is_err());
+    }
+
+    #[test]
+    fn inverted_and_does_not_turn_an_unresolved_regex_into_a_hit() {
+        let regex = json!({"domain_regex":r"^\157ther\.test$"});
+        let q = srs::parse_query("other.test");
+        for other in [json!({"network":"tcp"}), json!({"domain":"other.test"})] {
+            let rule = json!({"type":"logical","mode":"and","invert":true,"rules":[regex,other]});
+            assert!(source(json!({"rules":[rule]})).lookup(&q).is_err());
+        }
+        let rule = json!({"type":"logical","mode":"and","invert":true,"rules":[regex,{"domain":"no.test"}]});
+        assert!(source(json!({"rules":[rule]})).lookup(&q).unwrap().matched);
     }
 }

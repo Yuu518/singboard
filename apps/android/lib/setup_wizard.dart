@@ -142,16 +142,6 @@ class _SetupWizardOverlayState extends State<SetupWizardOverlay> {
     });
     try {
       final dir = await configDirectory();
-      if (_rootMode) {
-        await configRequest(dir, 'tool', {
-          'action': 'root_enable',
-          'values': {'workdir': workDir},
-        });
-        await configRequest(dir, 'tool', {
-          'action': 'root_detect',
-          'values': {'workdir': workDir},
-        });
-      }
       final apis = (widget.preferences['clashApis'] as List? ?? [])
           .cast<Map<String, dynamic>>();
       final active = apis

@@ -286,4 +286,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(tapped, 1);
   });
+
+  test('a full rule refresh supersedes old polls and queues one later poll', () {
+    final reads = CatalogReads();
+    final old = reads.beginPoll()!;
+    final refresh = reads.beginLoad();
+    expect(reads.current(old), isFalse);
+    expect(reads.finish(old), isFalse);
+    expect(reads.beginPoll(), isNull);
+    expect(reads.beginPoll(), isNull);
+    expect(reads.finish(refresh), isTrue);
+    final next = reads.beginPoll()!;
+    expect(reads.current(next), isTrue);
+    expect(reads.finish(next), isFalse);
+    final first = reads.beginLoad();
+    final second = reads.beginLoad();
+    expect(reads.finish(first), isFalse);
+    expect(reads.beginPoll(), isNull);
+    expect(reads.finish(second), isTrue);
+    reads.reset();
+    expect(reads.current(second), isFalse);
+    expect(reads.beginPoll(), isNotNull);
+  });
 }

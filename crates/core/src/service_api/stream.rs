@@ -239,8 +239,11 @@ async fn run(
             peer_stable_id,
             paths,
         } => {
-            let tag = endpoint_tag(&mut client, tag).await?;
-            transfer::upload(client, tag, peer_stable_id, paths, events).await
+            let ep = endpoint(&mut client, tag.as_deref()).await?;
+            if !super::upload_allowed(&ep, &peer_stable_id) {
+                return Err(ApiError::invalid("接收设备不可用，请重新选择"));
+            }
+            transfer::upload(client, ep.endpoint_tag, peer_stable_id, paths, events).await
         }
         Feed::Download {
             tag,

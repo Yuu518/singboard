@@ -178,29 +178,45 @@ pub fn status() -> Result<Status, String> {
 
 static STARTUP_SYNC: tokio::sync::Mutex<Option<String>> = tokio::sync::Mutex::const_new(None);
 
-pub async fn sync() -> Result<String, String> {
+fn sync_operation(elapsed: u64) -> Result<(Option<admin::Operation>, bool), String> {
+    let operation = if scm::query_service_status(SERVICE_NAME)?.state == "not_installed" {
+        managed::legacy_service_name(&data_dir()?)?.map(|service| admin::Operation::Migrate { service })
+    } else {
+        match helper::sync_needed(SERVICE_NAME)? {
+            helper::SyncNeed::UpToDate => None,
+            _ => Some(admin::Operation::Sync { service: SERVICE_NAME.into() }),
+        }
+    };
+    let waiting = match &operation {
+        Some(admin::Operation::Sync { service } | admin::Operation::Migrate { service }) => {
+            install::sync_waiting(service, elapsed)
+        }
+        _ => false,
+    };
+    Ok((operation, waiting))
+}
+
+pub async fn sync(ready: tokio::sync::oneshot::Sender<()>) -> Result<String, String> {
     let mut guard = STARTUP_SYNC.lock().await;
     if let Some(cached) = guard.as_ref() {
         return Ok(cached.clone());
     }
-    let dir = data_dir()?;
-    let operation = tokio::task::spawn_blocking(move || {
-        if scm::query_service_status(SERVICE_NAME)?.state == "not_installed" {
-            return Ok::<_, String>(
-                managed::legacy_service_name(&dir)?
-                    .map(|service| admin::Operation::Migrate { service }),
-            );
+    let started = std::time::Instant::now();
+    let operation = loop {
+        let (operation, waiting) = tokio::task::spawn_blocking(move || sync_operation(started.elapsed().as_secs()))
+            .await.map_err(|e| e.to_string())??;
+        if !waiting {
+            break operation;
         }
-        Ok(match helper::sync_needed(SERVICE_NAME)? {
-            helper::SyncNeed::UpToDate => None,
-            _ => Some(admin::Operation::Sync {
-                service: SERVICE_NAME.into(),
-            }),
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        if ready.is_closed() {
+            return Ok("cancelled".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    };
     let outcome = if let Some(operation) = operation {
+        if ready.send(()).is_err() {
+            return Ok("cancelled".into());
+        }
         let result = admin::request(
             operation,
             data_dir()?,
@@ -241,7 +257,12 @@ async fn query_running_daemon() -> Result<(String, Option<u32>, String), String>
 
 pub async fn control(action: &'static str) -> Result<(), String> {
     let (service, daemon_pid, _) = query_running_daemon().await?;
-    if let Some(pid) = daemon_pid {
+    if let Some(pid) = daemon_pid
+        && (action == "stop"
+            || !params::read_service_sources(&service).is_ok_and(|(_, _, pending)| pending)
+            || control::get_status(&service, pid).await
+                .is_ok_and(|live| live.helper_version == singboard_service::HELPER_VERSION))
+    {
         let res = match action {
             "start" => control::start_core(&service, pid).await,
             "stop" => control::stop_core(&service, pid).await,
@@ -262,11 +283,15 @@ pub async fn control(action: &'static str) -> Result<(), String> {
 }
 
 pub async fn use_config(config: &Path) -> Result<(), String> {
+    let guard = admin::service_guard()?;
     let (service, daemon_pid, scm_state) = query_running_daemon().await?;
     if scm_state == "not_installed" {
         return Ok(());
     }
-    if let Some(pid) = daemon_pid {
+    if let Some(pid) = daemon_pid
+        && control::get_status(&service, pid).await
+            .is_ok_and(|live| live.helper_version == singboard_service::HELPER_VERSION)
+    {
         let path_str = config.to_string_lossy().to_string();
         match control::use_config(&service, pid, &path_str).await {
             Ok(_) => return Ok(()),
@@ -274,6 +299,7 @@ pub async fn use_config(config: &Path) -> Result<(), String> {
             Err(ClientError::Rejected(msg) | ClientError::Protocol(msg)) => return Err(msg),
         }
     }
+    drop(guard);
     request(admin::Operation::UseConfig {
         service,
         config: config.to_path_buf(),
@@ -356,7 +382,29 @@ impl CoreState {
 }
 
 #[derive(Default)]
+pub struct CoreActivity {
+    running: bool,
+    pid: Option<u32>,
+}
+
+impl CoreActivity {
+    pub fn observe(&mut self, status: &RuntimeStatus) -> bool {
+        if status.state.is_stopped() || status.state == CoreState::NotInstalled {
+            *self = Self::default();
+        }
+        if status.state != CoreState::Running {
+            return false;
+        }
+        let activated = !self.running || (status.core_pid.is_some() && self.pid != status.core_pid);
+        self.running = true;
+        self.pid = status.core_pid.or(self.pid);
+        activated
+    }
+}
+
+#[derive(Default)]
 pub struct RuntimeStatus {
+    pub core_pid: Option<u32>,
     pub state: CoreState,
     pub uptime: Option<u64>,
     pub error: Option<String>,
@@ -383,6 +431,7 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
                             CoreState::Starting
                         }
                         CoreLifecycleState::Running => {
+                            result.core_pid = live.core_pid;
                             result.uptime = live.uptime_seconds;
                             CoreState::Running
                         }
@@ -438,6 +487,7 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
         None
     };
     Ok(RuntimeStatus {
+        core_pid: None,
         state,
         uptime: status.uptime_seconds,
         error,
@@ -501,5 +551,24 @@ mod tests {
             assert!(!copies(service.clone(), source).source_matches_service_files());
         }
         assert!(!copies(None, service).source_matches_service_files());
+    }
+
+    #[test]
+    fn losing_a_status_sample_cannot_activate_an_edited_config() {
+        let mut core = super::CoreActivity::default();
+        let mut sample = super::RuntimeStatus { state: super::CoreState::Running, core_pid: Some(11), ..Default::default() };
+        assert!(core.observe(&sample));
+        assert!(!core.observe(&super::RuntimeStatus::default()));
+        assert!(!core.observe(&sample));
+        sample.core_pid = None;
+        assert!(!core.observe(&sample));
+        sample.core_pid = Some(11);
+        assert!(!core.observe(&sample));
+        sample.core_pid = Some(12);
+        assert!(core.observe(&sample));
+        sample.state = super::CoreState::Stopped;
+        assert!(!core.observe(&sample));
+        sample.state = super::CoreState::Running;
+        assert!(core.observe(&sample));
     }
 }

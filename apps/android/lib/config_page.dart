@@ -209,13 +209,14 @@ class _ConfigPageState extends State<ConfigPage> {
     );
     if (save != true || !mounted) return;
     await run(() async {
-      await configRequest(directory, profile == null ? 'add' : 'update', {
+      final result = await configRequest(directory, profile == null ? 'add' : 'update', {
         'name': name,
         'url': url,
         'hours': int.parse(hours),
         if (profile != null) 'id': profile['id'],
       });
       message = profile == null ? '已添加远程配置「$name」' : '已保存「$name」';
+      if (result['syntaxOnly'] == true) message += '，仅检查了 JSONC 语法，安装核心后请再次校验';
     });
   }
 
@@ -299,6 +300,7 @@ class _ConfigPageState extends State<ConfigPage> {
             if (!apply) return;
           }
           message = changed == true ? '远程配置「$name」有新内容，已更新' : '远程配置「$name」已是最新';
+          if (preview['syntaxOnly'] == true) message += '，仅检查了 JSONC 语法，安装核心后请再次校验';
         case 'remove':
           await configRequest(directory, 'remove', {'id': id});
           message = '已删除「$name」';

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:singboard_native/native_service_api.dart';
@@ -49,7 +51,7 @@ void main() {
         ops.add(op);
         return switch (op) {
           'disconnect' => null,
-          'discover' => [
+          'discoverShare' => [
             {'serviceTag': 'api', 'url': 'http://127.0.0.1:8080'},
           ],
           'connect' => {'version': '1.0'},
@@ -87,7 +89,7 @@ void main() {
       requestHandler: (op, args) async {
         return switch (op) {
           'disconnect' => null,
-          'discover' => [
+          'discoverShare' => [
             {'serviceTag': 'api', 'url': 'http://127.0.0.1:8080'},
           ],
           'connect' => () {
@@ -150,7 +152,7 @@ void main() {
       requestHandler: (op, args) async {
         return switch (op) {
           'disconnect' => null,
-          'discover' => [
+          'discoverShare' => [
             {'serviceTag': '', 'url': 'https://router.example:8443'},
           ],
           'connect' => () {
@@ -196,5 +198,95 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 90));
     expect(controller.hasEndpoints, isTrue);
     expect(controller.chipTone, ServiceChipTone.ok);
+  });
+
+  test('a newly activated listener is discovered once after an unconfigured start', () async {
+    var available = false;
+    var connections = 0;
+    final controller = TailscaleController(requestHandler: (op, args) async {
+      if (op == 'discoverShare') {
+        return available ? [{'serviceTag': 'api', 'url': 'http://127.0.0.1:11212'}] : [];
+      }
+      if (op == 'connect') connections++;
+      if (op == 'status') return runningSnapshot();
+      if (op == 'open') return 1;
+      return null;
+    });
+    addTearDown(controller.dispose);
+    await controller.sync();
+    expect(controller.chipText, '未配置');
+    available = true;
+    controller.updateCoreState(localBackend: true, coreRunning: true, knownStopped: false);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.hasEndpoints, isTrue);
+    controller.updateCoreState(localBackend: true, coreRunning: true, knownStopped: false);
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 1);
+  });
+
+  test('activation while discovery is in flight cannot leave the previous empty result', () async {
+    final first = Completer<List<dynamic>>();
+    var probes = 0;
+    var connections = 0;
+    var port = 11212;
+    var bindingId = 'first';
+    final controller = TailscaleController(requestHandler: (op, args) async {
+      if (op == 'discoverShare') {
+        if (++probes == 1) return first.future;
+        return [{'serviceTag': 'api', 'url': 'http://127.0.0.1:$port', 'bindingId': bindingId}];
+      }
+      if (op == 'connect') connections++;
+      if (op == 'status') return runningSnapshot();
+      if (op == 'open') return 1;
+      return null;
+    });
+    addTearDown(controller.dispose);
+    void running(int pid) => controller.updateCoreState(
+      localBackend: true, coreRunning: true, knownStopped: false, corePid: pid,
+    );
+    final sync = controller.sync();
+    await Future<void>.delayed(Duration.zero);
+    running(1);
+    first.complete([]);
+    await sync;
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 1);
+    port = 11213;
+    controller.updateCoreState(localBackend: true, coreRunning: false, knownStopped: false);
+    running(1);
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 1);
+    running(2);
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 2);
+    running(3);
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 2);
+    bindingId = 'rotated';
+    running(4);
+    await Future<void>.delayed(Duration.zero);
+    expect(connections, 3);
+  });
+
+  test('activation retries a failed discovery from an unconfigured state', () async {
+    var probes = 0;
+    final controller = TailscaleController(
+      retryDelay: const Duration(milliseconds: 5),
+      requestHandler: (op, args) async {
+        if (op == 'discoverShare') {
+          if (++probes == 1) return [];
+          if (probes == 2) throw StateError('temporary failure');
+          return [{'serviceTag': 'api', 'url': 'http://127.0.0.1:11212'}];
+        }
+        if (op == 'status') return runningSnapshot();
+        if (op == 'open') return 1;
+        return null;
+      },
+    );
+    addTearDown(controller.dispose);
+    await controller.sync();
+    controller.updateCoreState(localBackend: true, coreRunning: true, knownStopped: false, corePid: 1);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(controller.hasEndpoints, isTrue);
   });
 }

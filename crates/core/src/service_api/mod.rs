@@ -9,7 +9,11 @@ mod proto {
 }
 
 use crate::settings::Settings;
-pub use connection::Connection;
+pub use connection::{Connection, Target};
+#[cfg(not(target_os = "android"))]
+pub use connection::Listeners;
+#[cfg(windows)]
+pub use connection::{running_config, same_config_file};
 pub(crate) use connection::settings_changed;
 use connection::{Binding, Client};
 use proto::*;
@@ -98,8 +102,13 @@ pub enum Command {
         connection: Option<Connection>,
     },
     Discover,
+    DiscoverShare,
     Connect {
         service_tag: Option<String>,
+    },
+    ConnectShare {
+        service_tag: Option<String>,
+        expected_binding: Option<String>,
     },
     Disconnect,
     Status,
@@ -174,6 +183,10 @@ impl ServiceApi {
     }
 
     pub async fn execute(&mut self, command: Command) -> Result<Value> {
+        let share = match &command {
+            Command::ConnectShare { expected_binding, .. } => Some(expected_binding.clone()),
+            _ => None,
+        };
         match command {
             Command::Configure {
                 backend_id,
@@ -198,16 +211,19 @@ impl ServiceApi {
                 self.disconnect();
                 return Ok(Value::Null);
             }
-            Command::Discover => {
-                let candidates = Binding::active(&self.dir)?.candidates()?;
-                return Ok(json!(
-                    candidates
-                        .iter()
-                        .map(|c| json!({"serviceTag": c.tag, "url": c.connection.url}))
-                        .collect::<Vec<_>>()
-                ));
+            Command::Discover | Command::DiscoverShare => {
+                let binding = Binding::active(&self.dir)?;
+                let mut services = Vec::new();
+                for candidate in binding.candidates()? {
+                    let mut service = json!({"serviceTag": candidate.tag, "url": candidate.connection.url});
+                    if matches!(command, Command::DiscoverShare) {
+                        service["bindingId"] = json!(binding.share_id(&candidate)?);
+                    }
+                    services.push(service);
+                }
+                return Ok(Value::Array(services));
             }
-            Command::Connect { service_tag } => {
+            Command::Connect { service_tag } | Command::ConnectShare { service_tag, .. } => {
                 self.disconnect();
                 let binding = Binding::active(&self.dir)?;
                 let mut candidates = binding.candidates()?;
@@ -225,6 +241,15 @@ impl ServiceApi {
                     }
                     candidates.pop().ok_or_else(ApiError::missing)?
                 };
+                let share_id = if let Some(expected) = share {
+                    let id = binding.share_id(&candidate)?;
+                    if expected.is_some_and(|expected| expected != id) {
+                        return Err(ApiError::switched());
+                    }
+                    Some(id)
+                } else {
+                    None
+                };
                 let (client, version) = tokio::select! {
                     biased;
                     _ = binding.cancel.cancelled() => return Err(ApiError::switched()),
@@ -235,7 +260,10 @@ impl ServiceApi {
                     } => result?,
                 };
                 self.session = Some((binding, client));
-                return Ok(json!(version));
+                return Ok(match share_id {
+                    Some(id) => json!({"bindingId": id}),
+                    None => json!(version),
+                });
             }
             _ => {}
         }
@@ -278,7 +306,13 @@ impl ServiceApi {
                 self.streams.remove(&handle);
                 Ok(Value::Null)
             }
-            Command::Drain { handle } => Ok(self.stream(handle)?.drain()),
+            Command::Drain { handle } => {
+                let batch = self.stream(handle)?.drain();
+                if batch["finished"] == true {
+                    self.streams.remove(&handle);
+                }
+                Ok(batch)
+            }
             Command::SshInput { handle, data } => self.stream(handle)?.input(&data),
             Command::SshResize {
                 handle,
@@ -388,6 +422,12 @@ async fn snapshot(client: &mut Client) -> Result<TailscaleStatusUpdate> {
     })
     .await?
     .map_err(Into::into)
+}
+
+fn upload_allowed(endpoint: &TailscaleEndpointStatus, id: &str) -> bool {
+    endpoint.can_share_files && !id.is_empty() && endpoint.user_groups.iter()
+        .flat_map(|group| &group.peers)
+        .any(|peer| peer.stable_id == id && peer.can_receive_files)
 }
 
 async fn endpoint(client: &mut Client, tag: Option<&str>) -> Result<TailscaleEndpointStatus> {

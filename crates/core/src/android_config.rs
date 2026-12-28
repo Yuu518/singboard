@@ -1,4 +1,5 @@
 use crate::{
+    commands::config::{DetectedRuntimeFiles, Runtime},
     profiles::{self, Store},
     root,
 };
@@ -46,7 +47,14 @@ enum Command {
     RootServiceSync,
     ConnectionGeo { ip: String },
     RuleEntries { tag: String },
-    RuleMatches { tags: Vec<String>, query: String },
+    RuleMatches {
+        tags: Vec<String>,
+        query: String,
+        #[serde(default)]
+        rules: Vec<Value>,
+        #[serde(default)]
+        remote: bool,
+    },
     SetGlassTint {
         tint: f32,
     },
@@ -132,10 +140,27 @@ enum Command {
     },
 }
 
-struct Runtime {
-    config: String,
-    core: String,
-    dir: String,
+pub(crate) async fn detect_runtime(workdir: &str) -> Result<(DetectedRuntimeFiles, Option<Runtime>), String> {
+    use crate::commands::{config, service};
+    if !Path::new(workdir).is_absolute() || workdir.chars().any(char::is_control) {
+        return Err("请输入有效的绝对路径".into());
+    }
+    let files = config::detect_runtime_files(Some(workdir.into())).await?;
+    let (core, config) = files.selected_paths()?;
+    let (core, config) = (core.to_owned(), config.to_owned());
+    let status = service::query_status().await?;
+    let registration = match status.state.as_str() {
+        "running" => {
+            let rt = tokio::task::spawn_blocking(runtime_files).await.map_err(|e| e.to_string())??;
+            if rt.dir != files.base_dir || rt.core != core || rt.config != config {
+                return Err("核心正在运行，请先停止核心再切换工作目录或配置".into());
+            }
+            None
+        }
+        "stopped" | "not_installed" => files.found.then(|| Runtime { core, config, dir: files.base_dir.clone() }),
+        _ => return Err("无法确认核心状态，请稍后重新识别工作目录".into()),
+    };
+    Ok((files, registration))
 }
 
 async fn root_action(
@@ -160,61 +185,35 @@ async fn root_action(
         if !root::probe() {
             return Err("无法取得 Root 权限".into());
         }
-        Settings::edit(dir, |p| {
+        let previous = Settings::load(dir)?;
+        root::set_enabled(true);
+        let result = service::save_selection(previous.root_install_pending, false, || Settings::edit(dir, |p| {
             p.native_root_enabled = true;
             Ok(())
-        })?;
-        root::set_enabled(true);
+        })).await;
+        if result.is_err() {
+            root::set_enabled(previous.native_root_enabled);
+        }
+        result?;
         return Ok(Reply::saved("Root 模式已启用"));
     }
     if !Settings::load(dir)?.native_root_enabled {
         return Err("请先启用 Root 模式".into());
     }
     root::set_enabled(true);
-    let path = |key| {
-        let s = value(v, key).trim();
-        if !Path::new(s).is_absolute() || s.chars().any(char::is_control) {
-            Err("请输入有效的绝对路径")
-        } else {
-            Ok(s.to_string())
-        }
-    };
     match action {
         "root_detect" => {
-            let files = config::detect_runtime_files(Some(path("workdir")?)).await?;
-            if !files.found {
-                return Err("所选目录中没有找到核心或配置".into());
-            }
-            let core_path = files
-                .singbox_path
-                .clone()
-                .unwrap_or_else(|| files.core_install_path.clone());
-            let config_path = files.config_path.clone().unwrap_or_default();
-            Settings::edit(dir, |p| {
-                p.working_dir = files.base_dir.clone();
-                p.singbox_path = core_path.clone();
-                p.config_path = config_path.clone();
-                Ok(())
-            })?;
-            let install_note = if let (Some(detected_core), Some(detected_config)) =
-                (files.singbox_path.clone(), files.config_path.clone())
-            {
-                match service::service_install(
-                    detected_core,
-                    detected_config,
-                    files.base_dir.clone(),
-                )
-                .await
-                {
-                    Ok(()) => "\n服务脚本已同步",
-                    Err(_) => "",
-                }
-            } else {
-                ""
-            };
+            let (files, registration) = detect_runtime(value(v, "workdir").trim()).await?;
+            service::save_detected(!files.found, registration.as_ref(), || Settings::edit(dir, |p| files.save_selection(p))).await?;
+            let note = if !files.found {
+                "\n尚未安装核心，可在核心更新中下载安装。原开机启动将在新核心登记后恢复"
+            } else if registration.is_some() {
+                "\n服务脚本已同步"
+            } else { "" };
+            let work = &files.base_dir;
+            let (core, config) = files.selected_paths()?;
             Ok(Reply::saved(format!(
-                "工作目录：{}\n核心：{}\n配置：{}{}",
-                files.base_dir, core_path, config_path, install_note
+                "工作目录：{work}\n核心：{core}\n配置：{config}{note}"
             )))
         }
         "root_status" => {
@@ -239,7 +238,7 @@ async fn root_action(
                 }
             )))
         }
-        "root_start" => {
+        "root_start" | "root_restart" => {
             let prefs = Settings::load(dir)?;
             let work = prefs.working_dir.trim();
             let core = prefs.singbox_path.trim();
@@ -250,13 +249,22 @@ async fn root_action(
                     Ok(Ok(rt)) => rt.dir != work || rt.core != core || rt.config != cfg,
                     _ => true,
                 };
-                if needs_install {
-                    service::service_install(core.into(), cfg.into(), work.into()).await?;
+                if needs_install || (prefs.root_install_pending && service::service_boot_paused().await) {
+                    let runtime = Runtime::from_settings(&prefs)?;
+                    service::service_install(&runtime, || finish_registration(dir, core, cfg)).await?;
+                } else if prefs.root_install_pending {
+                    finish_registration(dir, core, cfg)?;
+                } else if service::service_boot_paused().await {
+                    service::service_create_boot_hook().await?;
                 }
             } else if let Ok(Ok(rt)) = tokio::task::spawn_blocking(runtime_files).await {
                 config::validate_config(rt.core, rt.config, Some(rt.dir)).await?;
             }
-            service::service_start().await?;
+            if action == "root_restart" {
+                service::service_restart().await?;
+            } else {
+                service::service_start().await?;
+            }
             Ok(Reply::text(
                 crate::tools::readiness(&Settings::load(dir)?).await,
             ))
@@ -265,34 +273,21 @@ async fn root_action(
             service::service_stop().await?;
             Ok(Reply::text("核心已停止"))
         }
-        "root_restart" => {
-            let prefs = Settings::load(dir)?;
-            let work = prefs.working_dir.trim();
-            let core = prefs.singbox_path.trim();
-            let cfg = prefs.config_path.trim();
-            if !work.is_empty() && !core.is_empty() && !cfg.is_empty() {
-                config::validate_config(core.into(), cfg.into(), Some(work.into())).await?;
-                let needs_install = match tokio::task::spawn_blocking(runtime_files).await {
-                    Ok(Ok(rt)) => rt.dir != work || rt.core != core || rt.config != cfg,
-                    _ => true,
-                };
-                if needs_install {
-                    service::service_install(core.into(), cfg.into(), work.into()).await?;
-                }
-            } else if let Ok(Ok(rt)) = tokio::task::spawn_blocking(runtime_files).await {
-                config::validate_config(rt.core, rt.config, Some(rt.dir)).await?;
-            }
-            service::service_restart().await?;
-            Ok(Reply::text(
-                crate::tools::readiness(&Settings::load(dir)?).await,
-            ))
-        }
-        "root_boot_status" => Ok(Reply::text(if service::service_boot_hook_exists().await {
+        "root_boot_status" => Ok(Reply::text(if service::service_boot_paused().await {
+            "paused"
+        } else if service::service_boot_hook_exists().await {
             "on"
         } else {
             "off"
         })),
         "root_boot" => {
+            let prefs = Settings::load(dir)?;
+            if prefs.root_install_pending {
+                return Err("请先安装核心并完成服务登记，再启用开机启动".into());
+            }
+            if !prefs.working_dir.trim().is_empty() && Runtime::from_settings(&prefs)? != runtime_files()? {
+                return Err("已选工作目录与服务不一致，请先重新识别工作目录".into());
+            }
             service::service_create_boot_hook().await?;
             Ok(Reply::text("已启用开机启动"))
         }
@@ -304,11 +299,35 @@ async fn root_action(
     }
 }
 
+fn finish_registration(dir: &Path, core: &str, config: &str) -> Result<(), String> {
+    crate::settings::Settings::edit(dir, |p| {
+        if p.singbox_path != core || p.config_path != config {
+            return Err("工作目录已变化，请重新识别工作目录".into());
+        }
+        p.root_install_pending = false;
+        Ok(())
+    })
+}
+
+pub(crate) async fn register_installed_core(dir: &Path, selected: &Runtime) -> Result<(), String> {
+    let prefs = crate::settings::Settings::load(dir)?;
+    if !prefs.native_root_enabled || !prefs.root_install_pending || Runtime::from_settings(&prefs)? != *selected {
+        return Err("工作目录已变化，请重新识别工作目录".into());
+    }
+    crate::commands::service::service_install(selected, || {
+        finish_registration(dir, &selected.core, &selected.config)
+    }).await
+}
+
 pub(crate) async fn check_staged_core(
     core: String,
     target: String,
+    selected: Option<&Runtime>,
 ) -> Result<Result<(), String>, String> {
-    let rt = tokio::task::spawn_blocking(runtime_files).await.map_err(|e| e.to_string())??;
+    let rt = match selected {
+        Some(selected) => selected.clone(),
+        None => tokio::task::spawn_blocking(runtime_files).await.map_err(|e| e.to_string())??,
+    };
     if rt.core != target {
         return Err("所选核心路径与已登记服务不一致，请先在设置中重新识别工作目录".into());
     }
@@ -316,11 +335,18 @@ pub(crate) async fn check_staged_core(
 }
 
 fn runtime_files() -> Result<Runtime, String> {
+    registered_runtime()?.ok_or_else(|| "未安装 Singboard 服务".into())
+}
+
+fn registered_runtime() -> Result<Option<Runtime>, String> {
     root::set_enabled(true);
     let home = root::SERVICE_HOME;
     let env = root::run(&format!(
-        "test -f {home}/singboard.sh || {{ echo '未安装 Singboard 服务'; exit 1; }}\nif test -f {home}/service.env; then cat {home}/service.env; fi"
+        "test -f {home}/singboard.sh || {{ echo __missing__; exit 0; }}\nif test -f {home}/service.env; then cat {home}/service.env; fi"
     ))?;
+    if env.trim() == "__missing__" {
+        return Ok(None);
+    }
     let mut values = std::collections::HashMap::new();
     for line in env.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -340,7 +366,7 @@ fn runtime_files() -> Result<Runtime, String> {
         values.insert(key, value);
     }
     let dir = values.remove("WORKDIR").unwrap_or_else(|| home.to_string());
-    Ok(Runtime {
+    Ok(Some(Runtime {
         config: values
             .remove("CONFIG")
             .unwrap_or_else(|| format!("{dir}/config.json")),
@@ -348,34 +374,26 @@ fn runtime_files() -> Result<Runtime, String> {
             .remove("CORE")
             .unwrap_or_else(|| format!("{dir}/sing-box")),
         dir,
-    })
+    }))
 }
 
 fn runtime_files_with_fallback(prefs: &crate::settings::Settings) -> Result<Runtime, String> {
-    if let Ok(rt) = runtime_files() {
-        return Ok(rt);
-    }
-    let dir = prefs.working_dir.trim();
-    let core = prefs.singbox_path.trim();
-    let config = prefs.config_path.trim();
-    if !dir.is_empty()
-        && !core.is_empty()
-        && !config.is_empty()
-        && Path::new(dir).is_absolute()
-        && Path::new(core).is_absolute()
-        && Path::new(config).is_absolute()
-    {
-        return Ok(Runtime {
-            config: config.to_string(),
-            core: core.to_string(),
-            dir: dir.to_string(),
-        });
-    }
-    Err("未安装 Singboard 服务，请先在设置中识别工作目录".into())
+    editor_runtime(prefs).or_else(|_| Runtime::from_settings(prefs))
 }
 
-fn root_document(backup: bool, expected: Option<&str>) -> Result<Value, String> {
-    let runtime = runtime_files()?;
+fn editor_runtime(prefs: &crate::settings::Settings) -> Result<Runtime, String> {
+    if prefs.root_install_pending {
+        root::set_enabled(true);
+        Runtime::from_settings(prefs)
+    } else {
+        match registered_runtime()? {
+            Some(runtime) => Ok(runtime),
+            None => Runtime::from_settings(prefs),
+        }
+    }
+}
+
+fn root_document(runtime: &Runtime, backup: bool, expected: Option<&str>) -> Result<Value, String> {
     if expected.is_some_and(|p| p != runtime.config) {
         return Err("服务配置路径已变化，请重新打开".into());
     }
@@ -390,14 +408,14 @@ fn check_root_with_runtime(
     path: &str,
     text: &str,
     expected: Option<&str>,
-) -> Result<Value, String> {
-    profiles::validate_jsonc(text)?;
+    prefs: &crate::settings::Settings,
+) -> Result<bool, String> {
     if runtime.config != path {
         return Err("服务配置路径已变化，请重新打开".into());
     }
     let target = root::quote(path);
     let dir = root::quote(&runtime.dir);
-    let executable = root::quote(&runtime.core);
+    let check = crate::commands::config::validation_script(&runtime.core, text, prefs)?;
     let parent = root::quote(
         Path::new(path)
             .parent()
@@ -412,7 +430,7 @@ fn check_root_with_runtime(
         .collect::<Vec<_>>()
         .join("\n");
     let mut script = format!(
-        "set -e\numask 077\ncd {dir}\ntmp=$(mktemp {parent}/.singboard-edit.XXXXXX)\nold=''\ntrap 'rm -f \"$tmp\"; if [ -n \"$old\" ]; then rm -f \"$old\"; fi' EXIT\nbase64 -d > \"$tmp\" <<'SINGBOARD_CONFIG'\n{}\nSINGBOARD_CONFIG\ntimeout 60 {executable} check -c \"$tmp\" --disable-color\n",
+        "set -e\numask 077\ncd {dir}\ntmp=$(mktemp {parent}/.singboard-edit.XXXXXX)\nold=''\ntrap 'rm -f \"$tmp\"; if [ -n \"$old\" ]; then rm -f \"$old\"; fi' EXIT\nbase64 -d > \"$tmp\" <<'SINGBOARD_CONFIG'\n{}\nSINGBOARD_CONFIG\n{check}",
         encoded
     );
     if let Some(expected) = expected {
@@ -421,20 +439,23 @@ fn check_root_with_runtime(
         script.push_str(&format!("actual=$(sha256sum {target}); [ \"${{actual%% *}}\" = {digest} ] || {{ echo '配置已被其他程序修改'; exit 1; }}\ncmp -s \"$tmp\" {target} && exit 0\nold=$(mktemp {parent}/.singboard-backup.XXXXXX)\ncp -p {target} \"$old\" 2>/dev/null || cp {target} \"$old\""));
         script.push_str(&format!("\nchmod --reference={target} \"$tmp\" 2>/dev/null || chmod \"$(stat -c %a {target})\" \"$tmp\" 2>/dev/null || true\nchown \"$(stat -c %u:%g {target})\" \"$tmp\" 2>/dev/null || true\nmv -f \"$old\" {backup}\nmv -f \"$tmp\" {target}\n"));
     }
-    root::run(&script)?;
+    let syntax_only = root::run(&script)?.lines().any(|line| line == "__json_only__");
     if expected.is_some() {
         root::fs::forget_shared(Path::new(path));
     }
-    Ok(json!(if expected.is_some() {
+    Ok(syntax_only)
+}
+
+fn validation_message(syntax_only: bool, saving: bool) -> Value {
+    json!(if syntax_only && saving {
+        "已保存，仅检查了 JSONC 语法，安装核心后请再次校验"
+    } else if syntax_only {
+        "JSONC 语法通过，安装核心后请再次校验"
+    } else if saving {
         "已保存，重启核心后生效"
     } else {
         "sing-box 校验通过"
-    }))
-}
-
-fn check_root(path: &str, text: &str, expected: Option<&str>) -> Result<Value, String> {
-    let runtime = runtime_files()?;
-    check_root_with_runtime(&runtime, path, text, expected)
+    })
 }
 
 static UPDATE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -450,6 +471,15 @@ static PREVIEW: std::sync::Mutex<Option<(String, profiles::PreparedProfile)>> =
 pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
     let store = Store::new(dir.join("subscriptions"));
     let op: Command = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let _operation = match &op {
+        Command::Tool { action, .. } if action == "setup" || action.starts_with("root_") => {
+            Some(crate::commands::service::runtime_operation().await)
+        }
+        Command::RootServiceSync | Command::RootCheck { .. } | Command::RootSave { .. } => {
+            Some(crate::commands::service::runtime_operation().await)
+        }
+        _ => None,
+    };
     let prefs = crate::settings::Settings::load(&dir)?;
     if matches!(
         op,
@@ -457,7 +487,7 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
             | Command::RootServiceStatus
             | Command::RootServiceSync
             | Command::RuleEntries { .. }
-            | Command::RuleMatches { .. }
+            | Command::RuleMatches { remote: false, .. }
             | Command::RootCheck { .. }
             | Command::RootSave { .. }
             | Command::RootBackup { .. }
@@ -465,20 +495,23 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
     {
         return Err("请先在设置中启用 Root 模式".into());
     }
-    let check_with_core = prefs.native_root_enabled
-        && !prefs.config_path.is_empty()
-        && !prefs.singbox_path.is_empty();
-    let fallback_prefs = prefs.clone();
-    let syntax = move |text: String| {
-        let fallback_prefs = fallback_prefs.clone();
+    let syntax_only = std::sync::atomic::AtomicBool::new(false);
+    let limited = || syntax_only.load(std::sync::atomic::Ordering::Relaxed);
+    let syntax = |text: String| {
+        let directory = dir.clone();
+        let checked_syntax = &syntax_only;
         async move {
-            if check_with_core {
-                tokio::task::spawn_blocking(move || {
+            let _operation = crate::commands::service::runtime_operation().await;
+            let fallback_prefs = crate::settings::Settings::load(&directory)?;
+            if fallback_prefs.native_root_enabled && !fallback_prefs.config_path.is_empty()
+                && !fallback_prefs.singbox_path.is_empty() {
+                let limited = tokio::task::spawn_blocking(move || {
                     let runtime = runtime_files_with_fallback(&fallback_prefs)?;
-                    check_root_with_runtime(&runtime, &runtime.config, &text, None).map(|_| ())
+                    check_root_with_runtime(&runtime, &runtime.config, &text, None, &fallback_prefs)
                 })
                 .await
                 .map_err(|e| e.to_string())??;
+                checked_syntax.store(limited, std::sync::atomic::Ordering::Relaxed);
             }
             Ok::<(), String>(())
         }
@@ -521,7 +554,7 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
         }
         Command::RootServiceSync=>{
             root::set_enabled(true);
-            json!(crate::commands::service::service_component_sync().await?)
+            json!(crate::commands::service::service_component_sync(&prefs).await?)
         }
         Command::ConnectionGeo { ip } => {
             if crate::tools::public_ip(&ip) { crate::tools::geo_details(&ip).await? } else { Value::Null }
@@ -533,21 +566,28 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
                 crate::commands::srs::srs_list_provider(runtime.dir, runtime.config, runtime.core, tag)
             }).await.map_err(|e| e.to_string()).and_then(|r| r).map(|rows| json!(rows))?
         }
-        Command::RuleMatches { tags, query } => {
-            let rule_prefs = prefs.clone();
+        Command::RuleMatches { tags, query, rules, remote } => {
+            let prefs = prefs.clone();
             tokio::task::spawn_blocking(move || {
-                let runtime = runtime_files_with_fallback(&rule_prefs)?;
-                let mut hits = Vec::new();
-                let mut errors = Vec::new();
-                for tag in tags {
-                    match crate::commands::srs::srs_match_provider(runtime.dir.clone(), runtime.config.clone(), runtime.core.clone(), tag.clone(), query.clone()) {
-                        Ok(true) => hits.push(tag),
-                        Ok(false) => {}
-                        Err(e) => errors.push(format!("{tag} · {e}")),
-                    }
+                let runtime = (!remote).then(|| runtime_files_with_fallback(&prefs)).transpose();
+                let paths = runtime.as_ref().ok().and_then(|v| v.as_ref())
+                    .map(|r| (r.dir.as_str(), r.config.as_str(), r.core.as_str()));
+                let result = crate::commands::rule_lookup::search(paths, &tags, &rules, &query);
+                let mut notices = result.notices;
+                if let Err(e) = runtime {
+                    notices.push(e);
                 }
-                Ok::<_, String>(json!({"hits": hits, "errors": errors}))
-            }).await.map_err(|e| e.to_string())??
+                let mut hits = Vec::new();
+                let mut misses = Vec::new();
+                let mut mergeable = Vec::new();
+                for (tag, hit) in result.providers {
+                    if hit.mergeable {
+                        mergeable.push(tag.clone());
+                    }
+                    if hit.matched { hits.push(tag); } else { misses.push(tag); }
+                }
+                json!({"hits": hits, "misses": misses, "mergeable": mergeable, "relations": result.relations, "errors": notices, "decisions": result.decisions, "references": result.references})
+            }).await.map_err(|e| e.to_string())?
         }
         Command::SetGlassTint{tint}=>{
             crate::settings::Settings::set_glass_tint(&dir,tint)?;
@@ -620,26 +660,25 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
             json!(path)
         }
         Command::List => json!(store.list()?),
-        Command::Add { name, url, hours } => json!(store.add(&name, &url, hours, syntax).await?),
+        Command::Add { name, url, hours } => json!({"profile": store.add(&name, &url, hours, syntax).await?, "syntaxOnly": limited()}),
         Command::Update {
             id,
             name,
             url,
             hours,
-        } => json!(
-            store
-                .update(&id, Some((&name, &url, hours)), syntax)
-                .await?
-        ),
+        } => json!({
+            "changed": store.update(&id, Some((&name, &url, hours)), syntax).await?,
+            "syntaxOnly": limited()
+        }),
         Command::Refresh { id } => json!(store.update(&id, None, syntax).await?),
         Command::Preview { id } => {
             let prepared = store.prepare(&id, None, syntax).await?;
             if let Some(diff) = prepared.preview() {
                 let ticket = uuid::Uuid::new_v4().to_string();
                 *PREVIEW.lock().map_err(|e| e.to_string())? = Some((ticket.clone(), prepared));
-                json!({"ticket": ticket, "diff": diff})
+                json!({"ticket": ticket, "diff": diff, "syntaxOnly": limited()})
             } else {
-                json!({"changed": store.apply(prepared)?})
+                json!({"changed": store.apply(prepared)?, "syntaxOnly": limited()})
             }
         }
         Command::FinishPreview { ticket, apply } => {
@@ -650,8 +689,11 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
         Command::Due => {
             let mut errors = vec![];
             for p in store.list()?.into_iter().filter(|p| p.due()) {
+                syntax_only.store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Err(e) = store.update(&p.id, None, &syntax).await {
                     errors.push(format!("{} · {e}", p.name));
+                } else if limited() {
+                    errors.push(format!("{} · 仅检查了 JSONC 语法，安装核心后请再次校验", p.name));
                 }
             }
             json!(errors)
@@ -669,19 +711,23 @@ pub async fn request(dir: PathBuf, input: &str) -> Result<Value, String> {
         Command::Save { id, expected, text } => {
             syntax(text.clone()).await?;
             profiles::save_profile(&store, &id, &expected, &text)?;
-            json!("已保存")
+            json!(if limited() {
+                "已保存，仅检查了 JSONC 语法，安装核心后请再次校验"
+            } else {
+                "已保存"
+            })
         }
         Command::Validate { text } => {
             profiles::validate_jsonc(&text)?;
             json!("JSONC 语法通过")
         }
-        Command::RootOpen => root_document(false, None)?,
-        Command::RootBackup { path } => root_document(true, Some(&path))?,
-        Command::RootCheck { path, text } => check_root(&path, &text, None)?,
+        Command::RootOpen => root_document(&editor_runtime(&prefs)?, false, None)?,
+        Command::RootBackup { path } => root_document(&editor_runtime(&prefs)?, true, Some(&path))?,
+        Command::RootCheck { path, text } => validation_message(check_root_with_runtime(&editor_runtime(&prefs)?, &path, &text, None, &prefs)?, false),
         Command::RootSave {
             path,
             expected,
             text,
-        } => check_root(&path, &text, Some(&expected))?,
+        } => validation_message(check_root_with_runtime(&editor_runtime(&prefs)?, &path, &text, Some(&expected), &prefs)?, true),
     })
 }

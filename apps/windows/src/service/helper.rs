@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -33,14 +32,80 @@ fn deployed_version(data_dir: &Path) -> Option<String> {
 }
 
 /// 把内嵌的 helper 释放到部署位置。调用方负责先停止服务。
-pub fn deploy_helper() -> Result<PathBuf, String> {
+pub fn deploy_helper(transaction: &mut Option<Deployment>) -> Result<PathBuf, String> {
     let directory = super::protected::Directory::open(true)?;
-    deploy_helper_at(directory.path(), Some(&directory))
+    stage_helper_at(directory.path(), Some(&directory), transaction)
 }
 
-fn deploy_helper_at(
+pub struct Deployment {
+    pub path: PathBuf,
+    files: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Deployment {
+    fn replace(&mut self, staged: &Path, dest: &Path) -> Result<(), String> {
+        let backup = if dest.try_exists().map_err(|e| e.to_string())? {
+            let backup = dest.with_file_name(super::runtime::unique_name("helper-backup"));
+            super::snapshot::retry_fs(3, Duration::from_millis(500), || std::fs::rename(dest, &backup))
+                .map_err(|e| format!("备份服务组件失败: {e}"))?;
+            Some(backup)
+        } else {
+            None
+        };
+        self.files.push((dest.to_owned(), backup));
+        std::fs::rename(staged, dest).map_err(|e| format!("安装服务组件失败: {e}"))
+    }
+
+    pub fn commit(mut self) -> PathBuf {
+        for (_, backup) in self.files.drain(..) {
+            if let Some(path) = backup {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.path.clone()
+    }
+
+    pub fn abandon_cleanup(mut self) {
+        self.files.clear();
+    }
+
+    pub fn rollback(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        while let Some((dest, backup)) = self.files.pop() {
+            let result = super::snapshot::retry_fs(3, Duration::from_millis(500), || {
+                if let Some(path) = &backup {
+                    std::fs::rename(path, &dest)
+                } else {
+                    std::fs::remove_file(&dest).or_else(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
+                    })
+                }
+            });
+            if let Err(e) = result {
+                errors.push(format!("恢复服务组件 {} 失败: {e}", dest.display()));
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+}
+
+impl Drop for Deployment {
+    fn drop(&mut self) {
+        let _ = self.rollback();
+    }
+}
+
+#[cfg(test)]
+fn deploy_helper_at(data_dir: &Path, directory: Option<&super::protected::Directory>) -> Result<Deployment, String> {
+    let mut transaction = None;
+    stage_helper_at(data_dir, directory, &mut transaction)?;
+    Ok(transaction.unwrap())
+}
+
+fn stage_helper_at(
     data_dir: &Path,
     directory: Option<&super::protected::Directory>,
+    transaction: &mut Option<Deployment>,
 ) -> Result<PathBuf, String> {
     let dest = deployed_helper_path(data_dir);
     if let Some(parent) = dest.parent() {
@@ -55,57 +120,25 @@ fn deploy_helper_at(
         std::fs::write(&staged, EMBEDDED_HELPER).map_err(|e| format!("暂存服务组件失败: {e}"))?;
         staged
     };
-    let backup = dest.with_extension("service.bak");
-    let had_old = dest.is_file();
+    let deployment = transaction.insert(Deployment { path: dest.clone(), files: Vec::new() });
     let result = (|| {
-        if had_old {
-            if backup.exists() {
-                std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
-            }
-            let mut moved = false;
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    thread::sleep(Duration::from_millis(500));
-                }
-                match std::fs::rename(&dest, &backup) {
-                    Ok(()) => {
-                        moved = true;
-                        break;
-                    }
-                    Err(e) if attempt == 2 => return Err(format!("备份服务组件失败: {e}")),
-                    Err(_) => {}
-                }
-            }
-            if !moved {
-                return Err("无法备份服务组件".into());
-            }
-        }
-        if let Err(e) = std::fs::rename(&staged, &dest) {
-            if had_old {
-                std::fs::rename(&backup, &dest)
-                    .map_err(|restore| format!("安装服务组件失败: {e}; 恢复失败: {restore}"))?;
-            }
-            return Err(format!("安装服务组件失败: {e}"));
-        }
-        let version_path = deployed_version_path(data_dir);
-        if let Some(directory) = directory {
-            let version = directory.write_new(
+        deployment.replace(&staged, &dest)?;
+        let version = if let Some(directory) = directory {
+            directory.write_new(
                 &super::runtime::unique_name("version-new"),
                 singboard_service::HELPER_VERSION.as_bytes(),
-            )?;
-            let _ = std::fs::remove_file(&version_path);
-            std::fs::rename(version, version_path).map_err(|e| e.to_string())?;
+            )?
         } else {
-            std::fs::write(version_path, singboard_service::HELPER_VERSION)
-                .map_err(|e| e.to_string())?;
-        }
-        if had_old {
-            let _ = std::fs::remove_file(&backup);
-        }
-        Ok(dest.clone())
+            let version = data_dir.join(super::runtime::unique_name("version-new"));
+            std::fs::write(&version, singboard_service::HELPER_VERSION).map_err(|e| e.to_string())?;
+            version
+        };
+        let result = deployment.replace(&version, &deployed_version_path(data_dir));
+        let _ = std::fs::remove_file(version);
+        result
     })();
     let _ = std::fs::remove_file(staged);
-    result
+    result.map(|_| dest)
 }
 
 #[derive(PartialEq)]
@@ -164,14 +197,37 @@ fn deployed_helper_needs_update(data_dir: &Path) -> bool {
         || deployed_version(data_dir).as_deref() != Some(singboard_service::HELPER_VERSION)
 }
 
-pub fn image_points_to(image: &str, path: &Path) -> bool {
+fn image_executable(image: &str) -> &str {
     let image = image.trim();
-    let executable = if let Some(quoted) = image.strip_prefix('"') {
+    if let Some(quoted) = image.strip_prefix('"') {
         quoted.split('"').next().unwrap_or_default()
     } else {
         image.split_whitespace().next().unwrap_or_default()
+    }
+}
+
+pub fn image_points_to(image: &str, path: &Path) -> bool {
+    image_executable(image).eq_ignore_ascii_case(&path.to_string_lossy())
+}
+
+pub(super) fn legacy_image(image: &str) -> bool {
+    let path = Path::new(image_executable(image));
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let Some(dir) = path.parent().filter(|dir| dir.is_absolute()) else { return false };
+    let version = if name.eq_ignore_ascii_case(HELPER_EXE_NAME) {
+        deployed_version(dir)
+    } else if name.eq_ignore_ascii_case("singboard-service.exe") {
+        std::fs::read_to_string(dir.join("singboard-service.version")).ok()
+    } else {
+        None
     };
-    executable.eq_ignore_ascii_case(&path.to_string_lossy())
+    version.is_some_and(|version| {
+        let mut parts = version.trim().split('.');
+        parts.next() == Some("1")
+            && parts.next().is_some_and(|p| p.parse::<u32>().is_ok())
+            && parts.next().is_some_and(|p| p.parse::<u32>().is_ok())
+            && parts.next().is_none()
+    })
 }
 
 #[cfg(test)]
@@ -184,7 +240,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("singboard-helper-version-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let dest = deploy_helper_at(&dir, None).unwrap();
+        let dest = deploy_helper_at(&dir, None).unwrap().commit();
         let same_payload = deployed_helper_needs_update(&dir);
         let mut rebuilt = EMBEDDED_HELPER.to_vec();
         rebuilt.extend_from_slice(b"different release signature");
@@ -204,7 +260,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("singboard-helper-outdated-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let dest = deploy_helper_at(&dir, None).unwrap();
+        let dest = deploy_helper_at(&dir, None).unwrap().commit();
         std::fs::write(deployed_version_path(&dir), "old-version").unwrap();
         let outdated_version = deployed_helper_needs_update(&dir);
         std::fs::remove_file(deployed_version_path(&dir)).unwrap();
@@ -259,5 +315,70 @@ mod tests {
             r#""C:\other.exe" "C:\App Data\singboard.service""#,
             path
         ));
+    }
+
+    #[test]
+    fn failed_start_restores_helper_and_version_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = deployed_helper_path(dir.path());
+        let version = deployed_version_path(dir.path());
+        std::fs::write(&host, b"original").unwrap();
+        std::fs::write(&version, "old").unwrap();
+        let staged = deploy_helper_at(dir.path(), None).unwrap();
+        drop(staged);
+        assert!(std::fs::read(&host).unwrap() == b"original");
+        assert_eq!(std::fs::read_to_string(&version).unwrap(), "old");
+    }
+
+    #[test]
+    fn rollback_retries_a_temporarily_locked_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = deployed_helper_path(dir.path());
+        std::fs::write(&host, b"original").unwrap();
+        let mut deployment = deploy_helper_at(dir.path(), None).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&host).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(lock);
+        });
+        deployment.rollback().unwrap();
+        release.join().unwrap();
+        assert!(std::fs::read(&host).unwrap() == b"original");
+        assert!(!deployed_version_path(dir.path()).exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn uncertain_service_stop_preserves_new_pair_and_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = deployed_helper_path(dir.path());
+        let version = deployed_version_path(dir.path());
+        std::fs::write(&host, b"original").unwrap();
+        std::fs::write(&version, "old").unwrap();
+        deploy_helper_at(dir.path(), None).unwrap().abandon_cleanup();
+        assert!(std::fs::read(host).unwrap() == EMBEDDED_HELPER);
+        assert_eq!(std::fs::read_to_string(version).unwrap(), singboard_service::HELPER_VERSION);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn failed_version_deployment_keeps_the_host_in_the_outer_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = deployed_helper_path(dir.path());
+        let version = deployed_version_path(dir.path());
+        std::fs::write(&host, b"original").unwrap();
+        std::fs::write(&version, "old").unwrap();
+        let lock = |path: &Path| std::fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap();
+        let _version_lock = lock(&version);
+        let mut transaction = None;
+        assert!(stage_helper_at(dir.path(), None, &mut transaction).is_err());
+        let _host_lock = lock(&host);
+        assert!(transaction.is_some());
+        let errors = super::super::install::recover_install(transaction, None, |_| {}, |_| panic!());
+        assert!(errors.iter().any(|error| error.contains("恢复服务组件")));
+        assert_eq!(deployed_version(dir.path()).as_deref(), Some("old"));
+        assert!(std::fs::read_dir(dir.path()).unwrap().flatten().any(|entry| {
+            entry.path() != host && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == b"original")
+        }));
     }
 }

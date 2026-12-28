@@ -150,20 +150,21 @@ pub fn repair() {
     }
 }
 
-pub fn last_peer_id() -> Option<String> {
+pub(super) fn last_peer_id() -> Option<super::Recipient> {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(PREFS_KEY)
         .and_then(|k| k.get_value::<String, _>(LAST_PEER_VALUE))
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str(&s).ok())
 }
 
-pub fn save_last_peer_id(peer_id: &str) {
-    if peer_id.trim().is_empty() {
+pub(super) fn save_last_peer_id(target: &super::Recipient) {
+    if target.binding.is_empty() || target.peer.trim().is_empty() {
         return;
     }
     if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(PREFS_KEY) {
-        let _ = key.set_value(LAST_PEER_VALUE, &peer_id);
+        let value = serde_json::json!(target).to_string();
+        let _ = key.set_value(LAST_PEER_VALUE, &value);
     }
 }
 

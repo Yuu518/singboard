@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'config_page.dart';
 import 'native_service_api.dart';
+import 'native_stream.dart' show isLocalEndpoint;
 
 enum ServiceChipTone { ok, warn, error, muted }
 
@@ -22,6 +22,8 @@ class TailscaleController extends ChangeNotifier {
 
   NativeServiceApi? _api;
   int _generation = 0;
+  int get generation => _generation;
+  bool _disposed = false;
   int? _statusHandle;
   Timer? _pollTimer;
   Timer? _retryTimer;
@@ -32,6 +34,9 @@ class TailscaleController extends ChangeNotifier {
   bool _suspended = false;
   bool _localBackend = false;
   bool _coreKnownStopped = false;
+  bool _coreRunning = false;
+  int? _corePid;
+  bool _refreshAfterSync = false;
   Future<void> _disconnectOp = Future<void>.value();
 
   String chipText = '未配置';
@@ -53,7 +58,7 @@ class TailscaleController extends ChangeNotifier {
   bool get hasEndpoints => endpoints.isNotEmpty;
 
   bool get _isLocalTarget =>
-      _targetUrl != null ? _isLoopbackUrl(_targetUrl!) : _localBackend;
+      _targetUrl != null ? isLocalEndpoint(_targetUrl!) : _localBackend;
 
   bool get _localCoreStopped => _isLocalTarget && _coreKnownStopped;
 
@@ -83,9 +88,11 @@ class TailscaleController extends ChangeNotifier {
       currentEndpoint?['endpointTag']?.toString();
 
   Future<NativeServiceApi> _ensureApi() async {
+    if (_disposed) throw StateError('Service API 已关闭');
     if (_api != null) return _api!;
     final dir = await configDirectory();
-    _api = NativeServiceApi(dir);
+    if (_disposed) throw StateError('Service API 已关闭');
+    _api ??= NativeServiceApi(dir);
     return _api!;
   }
 
@@ -101,7 +108,7 @@ class TailscaleController extends ChangeNotifier {
   }
 
   Future<List<Map<String, dynamic>>> discover() async {
-    final raw = await request('discover');
+    final raw = await request('discoverShare');
     if (raw is! List) return const [];
     return raw
         .whereType<Map>()
@@ -119,7 +126,17 @@ class TailscaleController extends ChangeNotifier {
     required bool localBackend,
     required bool coreRunning,
     required bool knownStopped,
+    int? corePid,
   }) {
+    final activated = coreRunning && !knownStopped &&
+        (!_coreRunning || (corePid != null && _corePid != corePid));
+    if (knownStopped) {
+      _coreRunning = false;
+      _corePid = null;
+    } else if (coreRunning) {
+      _coreRunning = true;
+      _corePid = corePid ?? _corePid;
+    }
     _localBackend = localBackend;
     _coreKnownStopped = knownStopped;
     if (_localCoreStopped) {
@@ -136,7 +153,40 @@ class TailscaleController extends ChangeNotifier {
     }
     if (coreRunning && _canRetryWhenDisconnected) {
       unawaited(sync());
+    } else if (activated) {
+      unawaited(_refreshLocalServices());
     }
+  }
+
+  Future<void> _refreshLocalServices() async {
+    if (!_localBackend || !_isLocalTarget || _localCoreStopped || _disposed || _generation == 0) return;
+    if (connecting) {
+      _refreshAfterSync = true;
+      return;
+    }
+    _refreshAfterSync = false;
+    final epoch = _generation;
+    try {
+      final next = await discover();
+      if (_disposed || epoch != _generation || _localCoreStopped) return;
+      if (next.length != discoveredServices.length ||
+          next.indexed.any((entry) => !mapEquals(entry.$2, discoveredServices[entry.$1]))) {
+        await sync();
+      }
+    } catch (_) {
+      if (_disposed || epoch != _generation || _localCoreStopped) return;
+      _refreshAfterSync = true;
+      if (!_suspended) {
+        _retryTimer?.cancel();
+        _retryTimer = Timer(_retryDelay, _retryDiscovery);
+      }
+    }
+  }
+
+  void _retryDiscovery() {
+    if (!_refreshAfterSync || _suspended || _disposed) return;
+    _refreshAfterSync = false;
+    unawaited(_refreshLocalServices());
   }
 
   void retryIfDisconnected() {
@@ -160,6 +210,7 @@ class TailscaleController extends ChangeNotifier {
       return;
     }
     _suspended = false;
+    _retryDiscovery();
     if (_connected && _statusHandle != null) {
       _startPolling(_generation);
     } else if (_canRetryWhenDisconnected) {
@@ -169,6 +220,7 @@ class TailscaleController extends ChangeNotifier {
 
   Future<void> sync({String? serviceTag}) async {
     final epoch = ++_generation;
+    _refreshAfterSync = false;
     _pollTimer?.cancel();
     _pollTimer = null;
     _retryTimer?.cancel();
@@ -296,6 +348,11 @@ class TailscaleController extends ChangeNotifier {
       }
       _syncShareTarget(!_localCoreStopped && discoveredServices.length > 1);
       notifyListeners();
+    } finally {
+      if (epoch == _generation && _refreshAfterSync) {
+        _refreshAfterSync = false;
+        unawaited(_refreshLocalServices());
+      }
     }
   }
 
@@ -485,22 +542,13 @@ class TailscaleController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _generation++;
     _pollTimer?.cancel();
     _retryTimer?.cancel();
     _api?.close();
     _api = null;
     super.dispose();
-  }
-
-  static bool _isLoopbackUrl(String url) {
-    final uri = Uri.tryParse(url);
-    if (uri == null || uri.host.isEmpty) return false;
-    if (uri.host.toLowerCase() == 'localhost') return true;
-    final ip = InternetAddress.tryParse(
-      uri.host.replaceAll(RegExp(r'^\[|\]$'), ''),
-    );
-    return ip?.isLoopback ?? false;
   }
 
   static String _displayHost(String url) {

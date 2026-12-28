@@ -34,6 +34,15 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+pub fn quit_in_window(window: &mut Window, cx: &mut App) {
+    if let Some((_, editor)) = cx.global::<OpenEditor>().0.clone()
+        && editor.update(cx, |editor, cx| editor.request(Pending::Quit, window, cx)).is_ok()
+    {
+        return;
+    }
+    cx.quit();
+}
+
 pub fn quit(cx: &mut App) {
     if let Some((window, editor)) = cx.global::<OpenEditor>().0.clone() {
         if window

@@ -1,5 +1,6 @@
 use super::*;
 use gpui_component::input::InputState;
+use singboard_core::service_api::same_config_file;
 use singboard_core::{
     config_files,
     profiles::{RefreshGuard, download, preview_diff, validate_jsonc},
@@ -272,6 +273,13 @@ fn is_remote_profile_due(profile: &ConfigProfile, now_secs: i64) -> bool {
     now_secs.saturating_sub(last_secs) >= i64::from(profile.auto_update_interval) * 3600
 }
 
+fn check_remote_removal(path: &Path, snapshot: Option<&crate::service::Snapshot>) -> Result<(), String> {
+    if snapshot.is_some_and(|s| s.config_pending && same_config_file(&s.source_config, path)) {
+        return Err("此配置正在等待切换，请先选用其他配置或重启核心使其生效，再删除".into());
+    }
+    Ok(())
+}
+
 async fn sync_service_config(path: &Path) -> Result<(), String> {
     let status = tokio::task::spawn_blocking(crate::service::status)
         .await
@@ -283,11 +291,7 @@ async fn sync_service_config(path: &Path) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?
     {
-        if snapshot
-            .source_config
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&path.to_string_lossy())
-        {
+        if same_config_file(&snapshot.source_config, path) {
             return Ok(());
         }
     }
@@ -349,6 +353,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.config_busy.is_some() {
+            return;
+        }
         let is_remote = profile.kind == "remote";
         let name = cx.new(|cx| InputState::new(window, cx).default_value(profile.name.clone()));
         let source = cx.new(|cx| InputState::new(window, cx).default_value(profile.source.clone()));
@@ -589,6 +596,9 @@ impl Workspace {
     }
 
     fn submit_edit_info(&mut self, cx: &mut Context<Self>) {
+        if self.config_busy.is_some() {
+            return;
+        }
         let (id, is_remote, name_val, source_val, hours) = match &mut self.config_dialog {
             Some(ConfigDialog::EditInfo {
                 id,
@@ -624,6 +634,7 @@ impl Workspace {
             }
             _ => return,
         };
+        self.config_busy = Some(id.clone());
         let task = singboard_core::runtime().spawn(async move {
             let dir = crate::service::data_dir()?;
             let prefs = crate::maintenance::preferences()?;
@@ -687,6 +698,7 @@ impl Workspace {
         cx.spawn(async move |weak, cx| {
             let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
             let _ = weak.update(cx, |this, cx| {
+                this.config_busy = None;
                 match result {
                     Ok((msg, note)) => {
                         this.close_config_dialog(cx);
@@ -723,13 +735,23 @@ impl Workspace {
             let dir = crate::service::data_dir()?;
             let prefs = crate::maintenance::preferences()?;
             let path = profile_file_path(&profile)?;
+            let _guard = RefreshGuard::acquire(path.clone())?;
+            let ensure_current = |prefs: &Settings| {
+                prefs.config_profiles.iter()
+                    .any(|entry| entry.id == profile.id && entry.kind == profile.kind && entry.source == profile.source)
+                    .then_some(())
+                    .ok_or_else(|| "配置已变更或删除，请刷新后重试".to_string())
+            };
+            ensure_current(&prefs)?;
             if !path.is_file() {
                 return Err(format!("找不到配置文件：{}", path.display()));
             }
             check_with_active_core(&prefs, &path.to_string_lossy()).await?;
+            ensure_current(&crate::maintenance::preferences()?)?;
             sync_service_config(&path).await?;
             let path_str = path.to_string_lossy().into_owned();
             Settings::edit(&dir, |p| {
+                ensure_current(p)?;
                 p.active_config_profile_id = id.clone();
                 p.config_path = path_str;
                 Ok(())
@@ -951,11 +973,17 @@ impl Workspace {
     }
 
     fn confirm_delete_profile(&mut self, id: String, is_remote: bool, cx: &mut Context<Self>) {
+        if self.config_busy.is_some() {
+            return;
+        }
         self.close_config_dialog(cx);
         let result = (|| {
             let dir = crate::service::data_dir()?;
             let path = is_remote.then(|| remote_config_path(&id)).transpose()?;
             let _guard = path.clone().map(RefreshGuard::acquire).transpose()?;
+            if let Some(path) = &path {
+                check_remote_removal(path, crate::service::snapshot()?.as_ref())?;
+            }
             Settings::edit(&dir, |p| {
                 p.config_profiles.retain(|v| v.id != id);
                 if p.active_config_profile_id == id {
@@ -1749,6 +1777,9 @@ impl Workspace {
                         .text_color(palette.danger())
                         .child("删除")
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.config_busy.is_some() {
+                                return;
+                            }
                             this.config_dialog = Some(ConfigDialog::ConfirmDelete {
                                 id: del_id.clone(),
                                 name: del_name.clone(),
@@ -1988,5 +2019,52 @@ impl Workspace {
                 }
             }).flex().flex_col().child(scroll))
 
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, check_remote_removal};
+
+    #[test]
+    fn pending_remote_source_cannot_be_removed_before_activation() {
+        let mut service = crate::service::Snapshot {
+            core: "core.exe".into(),
+            config: "runtime.json".into(),
+            source_core: "core.exe".into(),
+            source_config: "profile-B.json".into(),
+            config_pending: true,
+            working_dir: String::new(),
+        };
+        let file = Path::new("profile-b.json");
+        assert!(check_remote_removal(file, Some(&service)).is_err());
+        assert!(check_remote_removal(Path::new("profile-c.json"), Some(&service)).is_ok());
+        service.config_pending = false;
+        assert!(check_remote_removal(file, Some(&service)).is_ok());
+        assert!(check_remote_removal(file, None).is_ok());
+    }
+
+    #[test]
+    fn pending_remote_removal_resolves_local_path_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote.json");
+        std::fs::write(&file, "{}").unwrap();
+        let alias = file.to_string_lossy().replace('\\', "/");
+        let snapshot = crate::service::Snapshot {
+            core: "core.exe".into(),
+            config: "runtime.json".into(),
+            source_core: "core.exe".into(),
+            source_config: super::resolve_local_input(&alias, "").unwrap(),
+            config_pending: true,
+            working_dir: String::new(),
+        };
+        assert!(check_remote_removal(&file, Some(&snapshot)).is_err());
+        let upper = dir.path().join("REMOTE.JSON");
+        assert!(check_remote_removal(&upper, Some(&snapshot)).is_err());
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let relative = dir.path().join("sub/../remote.json");
+        assert!(check_remote_removal(&relative, Some(&snapshot)).is_err());
+        let active = crate::service::Snapshot { config_pending: false, ..snapshot };
+        assert!(check_remote_removal(&relative, Some(&active)).is_ok());
     }
 }

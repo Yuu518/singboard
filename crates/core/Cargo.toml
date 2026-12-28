@@ -11,6 +11,7 @@ crate-type = ["rlib", "cdylib"]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 base64 = "0.22"
 flate2 = "1"
+regex = "1"
 semver = "1"
 sha2 = "0.10"
 similar = "2.7"

@@ -15,7 +15,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.widget.Toast
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class TaildropTransferService : Service() {
@@ -25,6 +24,7 @@ class TaildropTransferService : Service() {
         private const val EXTRA_BATCH_DIR = "batchDir"
         private const val EXTRA_PATHS = "paths"
         private const val EXTRA_TOTAL_BYTES = "totalBytes"
+        private const val EXTRA_BINDING = "bindingId"
         private const val EXTRA_SERVICE_TAG = "serviceTag"
         private const val EXTRA_ENDPOINT_TAG = "endpointTag"
         private const val EXTRA_PEER_ID = "peerId"
@@ -41,6 +41,7 @@ class TaildropTransferService : Service() {
             batchDir: String,
             paths: List<String>,
             totalBytes: Long,
+            bindingId: String,
             serviceTag: String?,
             endpointTag: String,
             peerId: String,
@@ -51,6 +52,7 @@ class TaildropTransferService : Service() {
                 putExtra(EXTRA_BATCH_DIR, batchDir)
                 putStringArrayListExtra(EXTRA_PATHS, ArrayList(paths))
                 putExtra(EXTRA_TOTAL_BYTES, totalBytes)
+                putExtra(EXTRA_BINDING, bindingId)
                 putExtra(EXTRA_SERVICE_TAG, serviceTag ?: "")
                 putExtra(EXTRA_ENDPOINT_TAG, endpointTag)
                 putExtra(EXTRA_PEER_ID, peerId)
@@ -69,22 +71,17 @@ class TaildropTransferService : Service() {
         val batchDir: String,
         val paths: List<String>,
         val totalBytes: Long,
+        val bindingId: String,
         val serviceTag: String,
         val endpointTag: String,
         val peerId: String,
         val peerName: String,
-        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        val ticket: TaildropQueue.Ticket,
     )
 
     private val worker = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val pendingCount = AtomicInteger(0)
-    @Volatile
-    private var activeJob: TransferJob? = null
-    @Volatile
-    private var activeClient: TaildropClient? = null
-    @Volatile
-    private var activeFeed: Long = 0L
+    private val queue = TaildropQueue()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -97,57 +94,49 @@ class TaildropTransferService : Service() {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 val targetId = intent.getIntExtra(EXTRA_JOB_ID, -1)
-                val job = activeJob
-                if (job != null && (targetId < 0 || job.jobId == targetId)) {
-                    job.cancelled.set(true)
-                    val feed = activeFeed
-                    val client = activeClient
-                    if (client != null && feed > 0L) {
-                        Thread {
-                            client.closeFeed(feed)
-                            client.close()
-                        }.start()
-                    }
-                }
+                queue.cancel(targetId)
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 val batchDir = intent.getStringExtra(EXTRA_BATCH_DIR).orEmpty()
                 val paths = intent.getStringArrayListExtra(EXTRA_PATHS) ?: arrayListOf()
                 val totalBytes = intent.getLongExtra(EXTRA_TOTAL_BYTES, 0L)
+                val bindingId = intent.getStringExtra(EXTRA_BINDING).orEmpty()
                 val serviceTag = intent.getStringExtra(EXTRA_SERVICE_TAG).orEmpty()
                 val endpointTag = intent.getStringExtra(EXTRA_ENDPOINT_TAG).orEmpty()
                 val peerId = intent.getStringExtra(EXTRA_PEER_ID).orEmpty()
                 val peerName = intent.getStringExtra(EXTRA_PEER_NAME).orEmpty().ifEmpty { "设备" }
-                if (batchDir.isEmpty() || paths.isEmpty() || endpointTag.isEmpty() || peerId.isEmpty()) {
+                if (bindingId.isEmpty() || batchDir.isEmpty() || paths.isEmpty() || endpointTag.isEmpty() || peerId.isEmpty()) {
                     TaildropStaging.clearBatchDir(this, batchDir)
-                    if (pendingCount.get() == 0) stopSelf()
+                    if (queue.isEmpty()) stopSelf()
                     return START_NOT_STICKY
                 }
+                val id = nextJobId.getAndIncrement()
                 val job = TransferJob(
-                    jobId = nextJobId.getAndIncrement(),
+                    jobId = id,
+                    ticket = queue.enqueue(id),
                     batchDir = batchDir,
                     paths = paths,
                     totalBytes = totalBytes,
+                    bindingId = bindingId,
                     serviceTag = serviceTag,
                     endpointTag = endpointTag,
                     peerId = peerId,
                     peerName = peerName,
                 )
                 promoteForeground(buildProgressNotification(job, 0, 0L))
-                pendingCount.incrementAndGet()
                 worker.execute { runJob(job) }
                 return START_NOT_STICKY
             }
             else -> {
-                if (pendingCount.get() == 0) stopSelf()
+                if (queue.isEmpty()) stopSelf()
                 return START_NOT_STICKY
             }
         }
     }
 
     override fun onDestroy() {
-        activeJob?.cancelled?.set(true)
+        queue.cancelAll()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -165,23 +154,26 @@ class TaildropTransferService : Service() {
     }
 
     private fun runJob(job: TransferJob) {
-        activeJob = job
         var client: TaildropClient? = null
         var feedHandle = 0L
         var errorMessage: String? = null
         var succeeded = false
         try {
+            if (job.ticket.cancelled) return
             updateProgressNotification(job, 0, 0L)
             client = TaildropClient(filesDir.absolutePath)
-            activeClient = client
-            client.connect(job.serviceTag.ifEmpty { null })
-            if (job.cancelled.get()) return
+            client.connect(job.serviceTag, job.bindingId)
+            val endpoint = client.statusEndpoints().firstOrNull { it.endpointTag == job.endpointTag }
+            if (endpoint == null || endpoint.peers.none { it.stableId == job.peerId }) {
+                throw IllegalStateException("接收设备已不可用，请重新选择")
+            }
+            if (job.ticket.cancelled) return
             feedHandle = client.openUpload(job.endpointTag, job.peerId, job.paths)
-            activeFeed = feedHandle
+            job.ticket.interrupt = { Thread { client.closeFeed(feedHandle) }.start() }
             var completedFiles = 0
             var sentBytes = 0L
             var lastNotifyAt = 0L
-            while (!job.cancelled.get()) {
+            while (!job.ticket.cancelled) {
                 val batch = client.drain(feedHandle)
                 val events = batch.optJSONArray("events")
                 if (events != null) {
@@ -215,23 +207,28 @@ class TaildropTransferService : Service() {
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (e: Exception) {
-            if (!job.cancelled.get()) {
+            if (!job.ticket.cancelled) {
                 errorMessage = e.localizedMessage ?: "发送失败"
             }
         } finally {
-            activeFeed = 0L
-            activeClient = null
+            job.ticket.interrupt = null
             if (client != null) {
                 if (feedHandle > 0L) client.closeFeed(feedHandle)
                 client.close()
             }
             TaildropStaging.clearBatchDir(this, job.batchDir)
-            activeJob = null
+            queue.finish(job.jobId)
             when {
-                job.cancelled.get() -> {
+                job.ticket.cancelled -> {
                     showToast("已取消发送到 ${job.peerName}")
                 }
                 succeeded -> {
+                    getSharedPreferences("taildrop_share", MODE_PRIVATE)
+                        .edit()
+                        .putString("last_binding", job.bindingId)
+                        .putString("last_endpoint", job.endpointTag)
+                        .putString("last_peer_id", job.peerId)
+                        .apply()
                     val msg = "已发送 ${job.paths.size} 个文件到 ${job.peerName}"
                     postResultNotification("Taildrop 发送完成", msg)
                     showToast(msg)
@@ -242,9 +239,9 @@ class TaildropTransferService : Service() {
                     showToast("发送失败：$msg")
                 }
             }
-            if (pendingCount.decrementAndGet() <= 0) {
+            if (queue.isEmpty()) {
                 mainHandler.post {
-                    if (pendingCount.get() <= 0) {
+                    if (queue.isEmpty()) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }

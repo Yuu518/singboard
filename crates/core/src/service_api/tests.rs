@@ -107,3 +107,108 @@ fn a_broken_transport_is_retryable_and_a_server_error_is_preserved() {
         "unsupported"
     );
 }
+
+#[test]
+fn draining_a_finished_subscription_releases_its_handle() {
+    crate::runtime().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        Settings::edit(dir.path(), |s| {
+            s.clash_apis = vec![Endpoint {
+                id: "local".into(),
+                url: "http://localhost:9090".into(),
+                ..Default::default()
+            }];
+            s.active_clash_api_id = "local".into();
+            Ok(())
+        }).unwrap();
+        let mut api = ServiceApi::new(dir.path().into());
+        let (endpoint, auth) = Connection {
+            url: "http://127.0.0.1:1".into(),
+            ..Default::default()
+        }.transport().unwrap();
+        let client = Client::new(tonic::service::interceptor::InterceptedService::new(
+            endpoint.connect_lazy(),
+            auth,
+        ));
+        api.session = Some((Binding::active(dir.path()).unwrap(), client.clone()));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        api.streams.insert(1, Subscription::start(client, Feed::Status, cancel));
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let batch = api.execute(Command::Drain { handle: 1 }).await.unwrap();
+                if batch["finished"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap();
+        assert!(api.streams.is_empty());
+        api.execute(Command::Close { handle: 1 }).await.unwrap();
+    });
+}
+
+#[test]
+fn queued_share_rejects_other_backend_with_same_service_tag_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = |name: &str| Endpoint {
+        id: name.into(),
+        url: format!("https://{name}.test"),
+        service_api: Some(Connection { url: "invalid".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    Settings::edit(dir.path(), |s| {
+        s.clash_apis = vec![endpoint("a"), endpoint("b")];
+        s.active_clash_api_id = "a".into();
+        Ok(())
+    }).unwrap();
+    let mut api = ServiceApi::new(dir.path().into());
+    let services = crate::runtime().block_on(api.execute(Command::DiscoverShare)).unwrap();
+    let original = services[0]["bindingId"].as_str().unwrap();
+    assert_eq!(services[0]["serviceTag"], "");
+    Settings::select_endpoint(dir.path(), "b").unwrap();
+    let changed = crate::runtime().block_on(api.execute(Command::DiscoverShare)).unwrap();
+    assert_ne!(original, changed[0]["bindingId"].as_str().unwrap());
+    let cmd: Command = serde_json::from_value(json!({
+        "op": "connectShare", "expectedBinding": original, "serviceTag": ""
+    })).unwrap();
+    let err = crate::runtime().block_on(api.execute(cmd)).unwrap_err();
+    assert_eq!(err.code, "backendChanged");
+}
+
+#[test]
+fn only_the_active_service_target_invalidates_connections() {
+    let mut prefs = Settings::default();
+    prefs.clash_apis.push(Endpoint { id: "local".into(), url: "http://127.0.0.1:9090".into(), ..Default::default() });
+    prefs.active_clash_api_id = "local".into();
+    prefs.config_path = "A.json".into();
+    let original = Target::active(&prefs);
+    prefs.glass_tint = Some(0.5);
+    assert!(Target::active(&prefs) == original);
+    prefs.config_path = "B.json".into();
+    assert!(Target::active_with(&prefs, |_| Some("A.json".into())) == original);
+    assert!(Target::active(&prefs) != original);
+    prefs.active_clash_api_id = "other".into();
+    prefs.clash_apis.push(Endpoint { id: "other".into(), url: "http://127.0.0.1:9090".into(), ..Default::default() });
+    assert!(Target::active_with(&prefs, |_| Some("A.json".into())) != original);
+}
+
+#[test]
+fn upload_rechecks_endpoint_and_recipient_capability() {
+    let mut ep = TailscaleEndpointStatus {
+        endpoint_tag: "a".into(),
+        can_share_files: true,
+        user_groups: vec![TailscaleUserGroup {
+            peers: vec![TailscalePeer { stable_id: "b".into(), can_receive_files: true, ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(upload_allowed(&ep, "b"));
+    assert!(!upload_allowed(&ep, "other"));
+    ep.can_share_files = false;
+    assert!(!upload_allowed(&ep, "b"));
+    ep.can_share_files = true;
+    ep.user_groups[0].peers[0].can_receive_files = false;
+    assert!(!upload_allowed(&ep, "b"));
+}

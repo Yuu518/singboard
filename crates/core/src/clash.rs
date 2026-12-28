@@ -221,6 +221,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn same_tag_provider_update_refreshes_rule_matches() {
+        use crate::commands::srs::srs_match_provider;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let save = |value: &str| {
+            let config_data = json!({"route":{"rule_set":[{"tag":"example","type":"inline","rules":[{"domain":[value]}]}]}});
+            std::fs::write(&config, config_data.to_string()).unwrap();
+        };
+        let matches = || srs_match_provider(
+            dir.path().to_string_lossy().into_owned(),
+            config.to_string_lossy().into_owned(),
+            String::new(), "example".into(), "new.test".into(),
+        ).unwrap();
+        save("old.test");
+        assert!(!matches());
+        save("new.test");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Clash::new(&format!("http://{}", listener.local_addr().unwrap()), "").unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&stream).lines();
+            assert!(request.next().unwrap().unwrap().starts_with("PUT /providers/rules/example "));
+            while !request.next().unwrap().unwrap().is_empty() {}
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        api.execute(Command::UpdateRuleProvider { name: "example".into() }).await.unwrap();
+        server.join().unwrap();
+        assert!(matches());
+    }
+
     #[test]
     fn rest_and_stream_preserve_the_endpoint_prefix() {
         let api = Clash::new("wss://example.org/clash/panel/", "a&b").unwrap();
@@ -502,6 +536,9 @@ impl Clash {
                 status.as_u16(),
                 data["message"].as_str().unwrap_or("核心拒绝了请求")
             ));
+        }
+        if matches!(command, UpdateRuleProvider { .. }) {
+            crate::commands::srs::provider_updated();
         }
         let value = if bytes.is_empty() {
             Value::Null

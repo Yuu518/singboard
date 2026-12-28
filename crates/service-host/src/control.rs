@@ -32,6 +32,8 @@ pub struct DaemonStatus {
     pub last_startup_warning: Option<String>,
     pub autostart_enabled: bool,
     pub autostart_delay_seconds: u32,
+    #[serde(default)]
+    pub autostart_pending: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +41,7 @@ pub struct DaemonStatus {
 pub enum ControlRequest {
     GetStatus,
     StartCore,
+    StartSnapshot,
     StopCore,
     RestartCore,
     UseConfig { path: String },
@@ -269,6 +272,16 @@ pub async fn start_core(service_name: &str, expected_pid: u32) -> Result<DaemonS
     .await
 }
 
+pub async fn start_snapshot(service_name: &str, expected_pid: u32) -> Result<DaemonStatus, ClientError> {
+    send_request(
+        service_name,
+        expected_pid,
+        ControlRequest::StartSnapshot,
+        Duration::from_secs(90),
+    )
+    .await
+}
+
 pub async fn stop_core(service_name: &str, expected_pid: u32) -> Result<DaemonStatus, ClientError> {
     send_request(
         service_name,
@@ -352,6 +365,7 @@ mod tests {
             last_startup_warning: None,
             autostart_enabled: true,
             autostart_delay_seconds: 5,
+            autostart_pending: Some(false),
         }));
         let state_ref = state.clone();
         let server = Server::start(

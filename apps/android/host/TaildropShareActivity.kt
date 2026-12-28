@@ -1,7 +1,9 @@
 package io.github.Yuu518.singboard
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,6 +38,9 @@ import java.util.concurrent.atomic.AtomicInteger
 class TaildropShareActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val connectEpoch = AtomicInteger(0)
+    private var shareEpoch = 0
+    private var pendingSend: (() -> Unit)? = null
+    private val notificationRequest = 1001
 
     private var batchDir: String = ""
     private val files = mutableListOf<StagedFile>()
@@ -45,6 +50,7 @@ class TaildropShareActivity : Activity() {
     private var syncError = ""
     private var services: List<TaildropServiceCandidate> = emptyList()
     private var selectedServiceTag: String? = null
+    private var selectedBinding: String? = null
     private var endpoints: List<TaildropEndpoint> = emptyList()
     private var selectedEndpointTag: String? = null
     private var selectedPeerId: String? = null
@@ -145,13 +151,14 @@ class TaildropShareActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingSend = null
+        shareEpoch++
         connectEpoch.incrementAndGet()
-        val oldClient = client
-        client = null
         val staleDir = if (!handedOff) batchDir else ""
         batchDir = ""
         worker.execute {
-            oldClient?.close()
+            client?.close()
+            client = null
             if (staleDir.isNotEmpty()) {
                 TaildropStaging.clearBatchDir(applicationContext, staleDir)
             }
@@ -585,12 +592,16 @@ class TaildropShareActivity : Activity() {
     }
 
     private fun startShareFlow(incoming: Intent?) {
+        val epoch = ++shareEpoch
+        pendingSend = null
         staging = true
         connecting = true
         stageError = ""
         syncError = ""
         files.clear()
         endpoints = emptyList()
+        selectedServiceTag = null
+        selectedBinding = null
         selectedEndpointTag = null
         selectedPeerId = null
         render()
@@ -607,8 +618,9 @@ class TaildropShareActivity : Activity() {
             try {
                 val staged = TaildropStaging.stageSendIntent(applicationContext, incoming)
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) {
-                        worker.execute { TaildropStaging.clearBatchDir(applicationContext, staged.batchDir) }
+                    if (epoch != shareEpoch || isFinishing || isDestroyed) {
+                        val context = applicationContext
+                        Thread { TaildropStaging.clearBatchDir(context, staged.batchDir) }.start()
                         return@runOnUiThread
                     }
                     batchDir = staged.batchDir
@@ -619,7 +631,7 @@ class TaildropShareActivity : Activity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (epoch != shareEpoch || isFinishing || isDestroyed) return@runOnUiThread
                     staging = false
                     stageError = e.localizedMessage ?: "无法读取分享内容"
                     render()
@@ -642,6 +654,7 @@ class TaildropShareActivity : Activity() {
 
         worker.execute {
             try {
+                if (connectEpoch.get() != epoch) return@execute
                 val api = client ?: TaildropClient(filesDir.absolutePath).also { client = it }
                 api.disconnect()
                 val discovered = api.discover()
@@ -659,12 +672,12 @@ class TaildropShareActivity : Activity() {
                     return@execute
                 }
 
-                val chosenTag = when {
-                    selectedServiceTag != null && discovered.any { it.serviceTag == selectedServiceTag } ->
-                        selectedServiceTag
-                    discovered.size == 1 -> discovered.first().serviceTag
-                    else -> null
-                }
+                val lastBinding = getSharedPreferences("taildrop_share", MODE_PRIVATE)
+                    .getString("last_binding", null)
+                val chosen = discovered.firstOrNull { it.serviceTag == selectedServiceTag }
+                    ?: discovered.firstOrNull { it.bindingId == lastBinding }
+                    ?: discovered.singleOrNull()
+                val chosenTag = chosen?.serviceTag
 
                 if (chosenTag == null && discovered.size > 1) {
                     runOnUiThread {
@@ -677,27 +690,28 @@ class TaildropShareActivity : Activity() {
                     return@execute
                 }
 
-                api.connect(chosenTag)
+                runOnUiThread {
+                    if (connectEpoch.get() != epoch || isFinishing) return@runOnUiThread
+                    services = discovered
+                    selectedServiceTag = chosenTag
+                }
+                val binding = api.connect(chosenTag, chosen?.bindingId)
                 val eps = api.statusEndpoints()
                 if (connectEpoch.get() != epoch) return@execute
 
                 runOnUiThread {
                     if (connectEpoch.get() != epoch || isFinishing) return@runOnUiThread
-                    services = discovered
-                    selectedServiceTag = chosenTag
+                    val sameService = binding == selectedBinding
+                    selectedBinding = binding
                     endpoints = eps
-                    if (eps.none { it.endpointTag == selectedEndpointTag }) {
-                        selectedEndpointTag = eps.firstOrNull()?.endpointTag
+                    val previous = selectedEndpointTag
+                    if (!sameService || eps.none { it.endpointTag == previous }) {
+                        selectedEndpointTag = eps.firstOrNull { rememberedPeer(it) != null }?.endpointTag
+                            ?: eps.firstOrNull()?.endpointTag
                     }
-                    val currentEp = eps.firstOrNull { it.endpointTag == selectedEndpointTag }
-                    val prefs = getSharedPreferences("taildrop_share", MODE_PRIVATE)
-                    val lastPeerId = prefs.getString("last_peer_id", null)
-                    if (currentEp == null || currentEp.peers.none { it.stableId == selectedPeerId }) {
-                        selectedPeerId = when {
-                            lastPeerId != null && currentEp?.peers?.any { it.stableId == lastPeerId } == true ->
-                                lastPeerId
-                            else -> currentEp?.peers?.firstOrNull()?.stableId
-                        }
+                    val current = currentEndpoint()
+                    if (!sameService || selectedEndpointTag != previous || currentPeer(current) == null) {
+                        selectedPeerId = rememberedPeer(current)
                     }
                     connecting = false
                     render()
@@ -718,7 +732,17 @@ class TaildropShareActivity : Activity() {
         endpoints.firstOrNull { it.endpointTag == selectedEndpointTag } ?: endpoints.firstOrNull()
 
     private fun currentPeer(ep: TaildropEndpoint?): TaildropPeer? =
-        ep?.peers?.firstOrNull { it.stableId == selectedPeerId } ?: ep?.peers?.firstOrNull()
+        ep?.peers?.firstOrNull { it.stableId == selectedPeerId }
+
+    private fun rememberedPeer(ep: TaildropEndpoint?): String? {
+        val binding = selectedBinding ?: return null
+        if (ep == null) return null
+        val prefs = getSharedPreferences("taildrop_share", MODE_PRIVATE)
+        if (prefs.getString("last_binding", null) != binding ||
+            prefs.getString("last_endpoint", null) != ep.endpointTag) return null
+        val last = prefs.getString("last_peer_id", null)
+        return ep.peers.firstOrNull { it.stableId == last }?.stableId
+    }
 
     private fun render() {
         val ep = currentEndpoint()
@@ -820,7 +844,7 @@ class TaildropShareActivity : Activity() {
                 endpointsChips.addView(
                     makePillChip(item.endpointTag, selected) {
                         selectedEndpointTag = item.endpointTag
-                        selectedPeerId = item.peers.firstOrNull()?.stableId
+                        selectedPeerId = rememberedPeer(item)
                         render()
                     },
                 )
@@ -877,7 +901,7 @@ class TaildropShareActivity : Activity() {
                 sendButton.visibility = View.VISIBLE
                 sendButton.isEnabled = peer != null && files.isNotEmpty()
                 sendButton.alpha = if (sendButton.isEnabled) 1f else 0.45f
-                sendButton.text = "发送到 ${peer?.displayName ?: "设备"}"
+                sendButton.text = if (peer == null) "请选择接收设备" else "发送到 ${peer.displayName}"
             }
         }
     }
@@ -974,15 +998,35 @@ class TaildropShareActivity : Activity() {
         return row
     }
 
-    private fun triggerSend() {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != notificationRequest) return
+        val send = pendingSend ?: return
+        pendingSend = null
+        if (!isFinishing && !isDestroyed && !closing) send()
+    }
+
+    private fun triggerSend(requestNotifications: Boolean = true) {
+        val binding = selectedBinding ?: return
         val ep = currentEndpoint() ?: return
         val peer = currentPeer(ep) ?: return
-        if (batchDir.isEmpty() || files.isEmpty() || handedOff || closing) return
+        if (batchDir.isEmpty() || files.isEmpty() || handedOff || closing || connecting) return
+        if (pendingSend != null) return
+        val missingPermission = Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (requestNotifications && missingPermission) {
+            val service = selectedServiceTag
+            pendingSend = {
+                val current = currentEndpoint()
+                if (binding == selectedBinding && service == selectedServiceTag && current != null &&
+                    current.endpointTag == ep.endpointTag && currentPeer(current)?.stableId == peer.stableId) {
+                    triggerSend(false)
+                }
+            }
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationRequest)
+            return
+        }
         handedOff = true
-        getSharedPreferences("taildrop_share", MODE_PRIVATE)
-            .edit()
-            .putString("last_peer_id", peer.stableId)
-            .apply()
         val paths = files.map { it.path }
         val totalBytes = files.sumOf { it.size }
         try {
@@ -991,12 +1035,14 @@ class TaildropShareActivity : Activity() {
                 batchDir = batchDir,
                 paths = paths,
                 totalBytes = totalBytes,
+                bindingId = binding,
                 serviceTag = selectedServiceTag,
                 endpointTag = ep.endpointTag,
                 peerId = peer.stableId,
                 peerName = peer.displayName,
             )
-            Toast.makeText(applicationContext, "正在后台发送到 ${peer.displayName}", Toast.LENGTH_SHORT).show()
+            val note = if (missingPermission) "，未开启通知，无法显示传输进度" else ""
+            Toast.makeText(applicationContext, "正在后台发送到 ${peer.displayName}$note", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             handedOff = false
             Toast.makeText(applicationContext, "无法启动传输：${e.localizedMessage}", Toast.LENGTH_LONG).show()

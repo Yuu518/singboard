@@ -20,7 +20,6 @@
             android:theme="@style/TaildropShareTheme"
             android:taskAffinity=""
             android:excludeFromRecents="true"
-            android:noHistory="true"
             android:launchMode="standard"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">
             <intent-filter>

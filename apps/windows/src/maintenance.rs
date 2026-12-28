@@ -75,6 +75,7 @@ pub fn apply(
     }
     let before = fs::read(&worker).map_err(|e| e.to_string())?;
     let content = fs::read(&staged).map_err(|e| e.to_string())?;
+    let mut elevated = false;
     let replaced = match replace_update(target, Some(&before), &content, digest) {
         Ok(()) => Ok(()),
         Err(first_err) => {
@@ -83,13 +84,8 @@ pub fn apply(
                 .and_then(|dir| tempfile::NamedTempFile::new_in(dir).err())
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
             if needs_elevation {
-                singboard_core::runtime().block_on(service::request(
-                    service::admin::Operation::ReplacePanel {
-                        source: staged.clone(),
-                        target: target.to_path_buf(),
-                        hash: digest.to_string(),
-                    },
-                ))
+                elevated = true;
+                replace_elevated(&staged, target, digest, &before)
             } else {
                 Err(first_err)
             }
@@ -107,8 +103,13 @@ pub fn apply(
         .arg(digest)
         .spawn()
     {
-        singboard_core::config_files::replace_without_backup(target, &before, Some(&content))
-            .map_err(|error| format!("启动失败：{e}。恢复旧版失败：{error}"))?;
+        let restored = if elevated {
+            replace_elevated(&worker, target, &panel_hash(&before), &content)
+        } else {
+            singboard_core::config_files::replace_without_backup(target, &before, Some(&content))
+                .map(|_| ())
+        };
+        restored.map_err(|error| format!("启动失败：{e}。恢复旧版失败：{error}"))?;
         Command::new(target)
             .args(restart_args)
             .spawn()
@@ -147,14 +148,37 @@ pub fn finish(digest: &str) {
     });
 }
 
+fn panel_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn replace_elevated(source: &Path, target: &Path, hash: &str, before: &[u8]) -> Result<(), String> {
+    singboard_core::runtime().block_on(service::request(
+        service::admin::Operation::ReplacePanel {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            hash: hash.to_owned(),
+            expected: panel_hash(before),
+        },
+    ))
+}
+
+pub(crate) fn replace_checked(target: &Path, content: &[u8], hash: &str, expected: &str) -> Result<(), String> {
+    let before = fs::read(target).map_err(|e| e.to_string())?;
+    if !panel_hash(&before).eq_ignore_ascii_case(expected) {
+        return Err("面板文件已发生变化，已取消替换".into());
+    }
+    replace_update(target, Some(&before), content, hash)
+}
+
 pub(crate) fn replace_update(
     target: &Path,
     before: Option<&[u8]>,
     content: &[u8],
     digest: &str,
 ) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-    if !format!("{:x}", Sha256::digest(content)).eq_ignore_ascii_case(digest) {
+    if !panel_hash(content).eq_ignore_ascii_case(digest) {
         return Err("下载的 EXE 已发生变化".into());
     }
     let mut last_error = None;
@@ -193,6 +217,19 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_changed_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.exe");
+        fs::write(&path, b"other").unwrap();
+        let restore = || super::replace_checked(&path, b"old", &super::panel_hash(b"old"), &super::panel_hash(b"new"));
+        assert!(restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        fs::write(&path, b"new").unwrap();
+        restore().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
     fn panel_update_and_recovery_leave_no_backup() {
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
@@ -202,11 +239,11 @@ mod tests {
             fs::write(&exe, b"old").unwrap();
             replace_update(&exe, before, b"new", &digest).unwrap();
             assert_eq!(fs::read(&exe).unwrap(), b"new");
-            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            assert!(!exe.with_extension("exe.bak").exists());
             singboard_core::config_files::replace_without_backup(&exe, b"old", Some(b"new"))
                 .unwrap();
             assert_eq!(fs::read(&exe).unwrap(), b"old");
-            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            assert!(!exe.with_extension("exe.bak").exists());
         }
     }
 

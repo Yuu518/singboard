@@ -8,12 +8,19 @@ const SERVICE_SCRIPT: &str = include_str!("../../../scripts/service.sh");
 const BOOT_SCRIPT: &str = include_str!("../../../scripts/boot.sh");
 const BOOT_HOOK_DIR: &str = "/data/adb/service.d";
 const BOOT_HOOK: &str = "/data/adb/service.d/singboard.sh";
+const PAUSED_BOOT: &str = "/data/adb/singboard/boot.paused";
 const CLOCK_TICKS: f64 = 100.0;
 const QUICK_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_POLL: Duration = Duration::from_millis(250);
 const STOP_QUERY_RETRIES: u32 = 3;
 const START_VERIFY_DELAYS_MS: [u64; 2] = [250, 350];
+
+static RUNTIME_OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn runtime_operation() -> tokio::sync::MutexGuard<'static, ()> {
+    RUNTIME_OPERATION.lock().await
+}
 
 static LAST_CPU_SAMPLE: Mutex<Option<CpuSample>> = Mutex::new(None);
 
@@ -112,10 +119,6 @@ fn action_script(action: &str) -> String {
 
 async fn run_action(action: &str) -> Result<String, String> {
     root::run_async(action_script(action)).await
-}
-
-pub(crate) async fn is_running() -> bool {
-    matches!(query_status().await, Ok(status) if status.state == "running")
 }
 
 pub(crate) async fn query_status() -> Result<ServiceStatus, String> {
@@ -257,75 +260,155 @@ fn boot_hook_script() -> String {
     )
 }
 
-pub(crate) async fn installed_core_path() -> Option<String> {
-    let output = root::run_async_within(
-        format!(
-            "if [ -f {e} ]; then cat {e}; fi",
-            e = quote(&env_path())
-        ),
-        QUICK_TIMEOUT,
-    )
-    .await
-    .ok()?;
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key == "CORE" {
-            let unquoted = value
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-                .map(|v| v.replace("'\\''", "'"))
-                .unwrap_or_else(|| value.to_string());
-            if !unquoted.is_empty() {
-                return Some(unquoted);
-            }
-        }
-    }
-    None
+fn pause_boot_script(hook: &str, paused: &str) -> String {
+    let hook = quote(hook);
+    let paused = quote(paused);
+    format!("set -e\nif [ -f {hook} ]; then mv -f {hook} {paused}; echo moved; fi\n")
 }
 
-pub async fn service_install(
-    singbox_path: String,
-    config_path: String,
-    working_dir: String,
+fn undo_pause_script(hook: &str, paused: &str) -> String {
+    format!("mv -f {} {}", quote(paused), quote(hook))
+}
+
+async fn pause_boot_for_install() -> Result<bool, String> {
+    Ok(root::run_async(pause_boot_script(BOOT_HOOK, PAUSED_BOOT)).await?.trim() == "moved")
+}
+
+pub(crate) async fn save_selection(
+    pending: bool,
+    require_idle: bool,
+    save: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let working_dir = working_dir.trim().trim_end_matches('/');
-    if working_dir.is_empty() || working_dir.chars().any(char::is_control) {
-        return Err("请先设置有效的 sing-box 工作目录".into());
+    let moved = pending && pause_boot_for_install().await?;
+    let result = if pending && require_idle {
+        confirm_selection_idle().await.and_then(|_| save())
+    } else {
+        save()
+    };
+    if moved && let Err(error) = &result {
+        root::run_async(undo_pause_script(BOOT_HOOK, PAUSED_BOOT))
+            .await.map_err(|e| format!("{error}，恢复原开机启动失败：{e}"))?;
     }
-    let core = singbox_path.trim();
-    if core.is_empty() || core.chars().any(char::is_control) {
-        return Err("未在工作目录中找到有效的 sing-box 核心".into());
-    }
-    let config = config_path.trim();
-    if config.is_empty() || config.chars().any(char::is_control) {
-        return Err("未在工作目录中找到有效的配置文件".into());
-    }
-    if let Some(previous_core) = installed_core_path().await {
-        if previous_core != core && is_running().await {
-            stop().await?;
-        }
-    }
-    let mut script = format!(
-        "set -e\nmkdir -p {home} {home}/run {home}/logs\n",
-        home = quote(SERVICE_HOME)
-    );
-    script.push_str(&write_file_script(
-        &env_path(),
-        &env_content(core, config, working_dir),
-        "600",
-    ));
-    script.push_str(&write_file_script(
-        &script_path(),
-        &lf(SERVICE_SCRIPT),
-        "755",
-    ));
-    root::run_async(script).await.map(|_| ())
+    result
 }
 
-pub async fn service_component_sync() -> Result<String, String> {
-    sync_component().await
+fn prepare_boot_script(paused: &str, hook_script: &str) -> String {
+    format!("if [ -f {} ]; then\n{hook_script}\nfi\n", quote(paused))
+}
+
+fn resume_boot_script(paused: &str, hook_script: &str) -> String {
+    format!("set -e\n{}rm -f {}\n", prepare_boot_script(paused, hook_script), quote(paused))
+}
+
+fn commit_registration(home: &str, paused: &str) -> String {
+    format!("set -e\nrm -f {paused}\nrm -f {home}/singboard.sh.previous {home}/service.env.previous\n",
+        paused = quote(paused), home = quote(home))
+}
+
+fn check_install_state(state: &str) -> Result<(), String> {
+    match state {
+        "stopped" | "not_installed" => Ok(()),
+        _ => Err("请先停止核心再修改服务路径".into()),
+    }
+}
+
+fn boot_barrier(home: &str) -> String {
+    format!("if [ -d {home} ]; then ( flock -n 8 ) 8>{home}/.boot.lock || {{ echo '开机任务正在启动核心，请稍后重试'; exit 1; }}; fi\n", home = quote(home))
+}
+
+async fn confirm_selection_idle() -> Result<(), String> {
+    root::run_async(boot_barrier(SERVICE_HOME)).await?;
+    check_install_state(&query_status().await?.state)
+}
+
+pub(crate) async fn save_detected(
+    pending: bool,
+    registration: Option<&crate::commands::config::Runtime>,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(runtime) = registration {
+        service_install(runtime, save).await
+    } else {
+        save_selection(pending, true, save).await
+    }
+}
+
+fn registration_backup(home: &str) -> String {
+    format!(
+        "set -e\nmkdir -p {home}/run {home}/logs\ncd {home}\n{barrier}if [ -f singboard.sh ]; then [ \"$(sh ./singboard.sh status)\" = stopped ] || {{ echo '请先停止核心再修改服务路径'; exit 1; }}; fi\nfor f in service.env singboard.sh; do rm -f \"$f.previous\"; if [ -f \"$f\" ]; then cp -p \"$f\" \"$f.previous\"; fi; done",
+        home = quote(home), barrier = boot_barrier(home)
+    )
+}
+
+fn restore_registration(home: &str) -> String {
+    format!("set -e\ncd {}\nfor f in service.env singboard.sh; do if [ -f \"$f.previous\" ]; then mv -f \"$f.previous\" \"$f\"; else rm -f \"$f\"; fi; done", quote(home))
+}
+
+pub(crate) async fn service_install(
+    runtime: &crate::commands::config::Runtime,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let working_dir = runtime.dir.trim().trim_end_matches('/');
+    let core = runtime.core.trim();
+    let config = runtime.config.trim();
+    if [working_dir, core, config].iter().any(|p| !p.starts_with('/') || p.chars().any(char::is_control)) {
+        return Err("无效的服务路径".into());
+    }
+    crate::commands::config::validate_target(core)?;
+    check_install_state(&query_status().await?.state)?;
+    let mut script = format!(
+        "set -e\n[ -f {core} ] || {{ echo '找不到核心文件'; exit 1; }}\n[ -f {config} ] || {{ echo '找不到配置文件'; exit 1; }}\n",
+        core = quote(core),
+        config = quote(config),
+    );
+    script.push_str(&write_file_script(&script_path(), &lf(SERVICE_SCRIPT), "755"));
+    script.push_str(&write_file_script(&env_path(), &env_content(core, config, working_dir), "600"));
+    script.push_str(&prepare_boot_script(PAUSED_BOOT, &boot_hook_script()));
+    let moved = pause_boot_for_install().await?;
+    let restore_hook = |error: String| async move {
+        if moved && let Err(e) = root::run_async(undo_pause_script(BOOT_HOOK, PAUSED_BOOT)).await {
+            return format!("{error}，恢复原开机启动失败：{e}");
+        }
+        error
+    };
+    if let Err(error) = root::run_async(registration_backup(SERVICE_HOME)).await {
+        return Err(restore_hook(error).await);
+    }
+    if let Err(error) = root::run_async(script).await.and_then(|_| save()) {
+        if let Err(e) = root::run_async(restore_registration(SERVICE_HOME)).await {
+            return Err(format!("{error}，恢复原服务登记失败：{e}"));
+        }
+        if !moved {
+            root::run_async(format!("if [ -f {} ]; then rm -f {}; fi", quote(PAUSED_BOOT), quote(BOOT_HOOK)))
+                .await.map_err(|e| format!("{error}，撤销开机入口失败：{e}"))?;
+        }
+        return Err(restore_hook(error).await);
+    }
+    root::run_async(commit_registration(SERVICE_HOME, PAUSED_BOOT)).await.map(|_| ())
+}
+
+fn recover_registration(home: &str, expected: &str) -> String {
+    format!("set -e\ncd {home}\nif [ \"$(cat service.env 2>/dev/null)\" != {expected} ]; then\n[ -f singboard.sh.previous ] && [ \"$(cat service.env.previous 2>/dev/null)\" = {expected} ] || {{ echo '服务登记与已保存目录不一致，请重新识别工作目录'; exit 1; }}\n{restore}\nfi",
+        home = quote(home), expected = quote(expected.trim_end()), restore = restore_registration("."))
+}
+
+pub async fn service_component_sync(prefs: &crate::settings::Settings) -> Result<String, String> {
+    let pending = prefs.root_install_pending;
+    let paused = !pending && service_boot_paused().await;
+    if pending {
+        pause_boot_for_install().await?;
+    } else if paused {
+        let saved = crate::commands::config::Runtime::from_settings(prefs)?;
+        let expected = env_content(&saved.core, &saved.config, saved.dir.trim_end_matches('/'));
+        root::run_async(recover_registration(SERVICE_HOME, &expected)).await?;
+    }
+    let outcome = sync_component().await?;
+    if paused && outcome != "not_installed" {
+        root::run_async(resume_boot_script(PAUSED_BOOT, &boot_hook_script())).await?;
+        root::run_async(commit_registration(SERVICE_HOME, PAUSED_BOOT)).await?;
+        return Ok("updated".into());
+    }
+    Ok(outcome)
 }
 
 async fn sync_component() -> Result<String, String> {
@@ -378,18 +461,23 @@ pub async fn service_boot_hook_exists() -> bool {
         .is_ok()
 }
 
+pub async fn service_boot_paused() -> bool {
+    root::run_async(format!("[ -f {} ]", quote(PAUSED_BOOT))).await.is_ok()
+}
+
 pub async fn service_create_boot_hook() -> Result<(), String> {
     root::run_async(format!(
-        "set -e\n[ -f {s} ] || {{ echo '服务未安装'; exit 1; }}\n{hook}",
+        "set -e\n[ -f {s} ] || {{ echo '服务未安装'; exit 1; }}\n{hook}\nrm -f {paused}",
         s = quote(&script_path()),
-        hook = boot_hook_script()
+        hook = boot_hook_script(),
+        paused = quote(PAUSED_BOOT)
     ))
     .await
     .map(|_| ())
 }
 
 pub async fn service_delete_boot_hook() -> Result<(), String> {
-    root::run_async(format!("rm -f {}", quote(BOOT_HOOK)))
+    root::run_async(format!("rm -f {} {}", quote(BOOT_HOOK), quote(PAUSED_BOOT)))
         .await
         .map(|_| ())
 }
@@ -417,6 +505,14 @@ mod tests {
         let (_, sample) = parse_status("running 1 0 10 100 0 1 1", None);
         let (status, _) = parse_status("running 2 0 12 100 0 1 1", sample);
         assert_eq!(status.cpu_percent, None);
+    }
+
+    #[test]
+    fn detecting_a_directory_cannot_stop_or_reconfigure_a_running_service() {
+        assert!(check_install_state("running").is_err());
+        assert!(check_install_state("unknown").is_err());
+        assert!(check_install_state("stopped").is_ok());
+        assert!(check_install_state("not_installed").is_ok());
     }
 
     #[test]
@@ -454,5 +550,158 @@ some trailing hint";
         let script = lf(SERVICE_SCRIPT);
         assert!(script.contains("cat \"/proc/$pid/cmdline\" 2>/dev/null | tr '\\0' ' '"));
         assert!(!script.contains("tr '\\0' ' ' < \"/proc/"));
+    }
+
+    #[test]
+    fn pending_install_suspends_existing_boot_until_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: String| std::process::Command::new(root::test_shell())
+            .current_dir(dir.path()).args(["-c", &script]).status();
+        let hook = dir.path().join("boot.sh");
+        let paused = dir.path().join("boot.paused");
+        let pause = || run(pause_boot_script("boot.sh", "boot.paused"));
+        let resume = || run(resume_boot_script("boot.paused", "echo new > boot.sh"));
+        let result = resume().unwrap();
+        assert!(result.success());
+        assert!(!hook.exists());
+        std::fs::write(&hook, "old").unwrap();
+        assert!(pause().unwrap().success());
+        assert!(pause().unwrap().success());
+        assert!(!hook.exists());
+        assert!(paused.exists());
+        assert!(resume().unwrap().success());
+        assert_eq!(std::fs::read_to_string(hook).unwrap().trim(), "new");
+        assert!(!paused.exists());
+    }
+
+    #[tokio::test]
+    async fn registration_and_start_cannot_overlap() {
+        assert_eq!(save_detected(false, None, || Err("save".into())).await, Err("save".into()));
+        let active = runtime_operation().await;
+        let next = tokio::spawn(async { runtime_operation().await });
+        tokio::task::yield_now().await;
+        assert!(!next.is_finished());
+        drop(active);
+        drop(tokio::time::timeout(Duration::from_secs(2), next).await.unwrap().unwrap());
+    }
+
+    #[test]
+    fn in_flight_boot_rechecks_the_hook_before_launch() {
+        for cancel in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = lf(BOOT_SCRIPT)
+                .replace(SERVICE_HOME, "home")
+                .replace(BOOT_HOOK, "boot.sh");
+            std::fs::create_dir(dir.path().join("home")).unwrap();
+            std::fs::write(dir.path().join("boot.sh"), script).unwrap();
+            std::fs::write(dir.path().join("home/service.env"), "WORKDIR=home\n").unwrap();
+            std::fs::write(dir.path().join("home/singboard.sh"),
+                "case \"$1\" in start) touch started;; status) echo 'running 1';; esac\n").unwrap();
+            let cancel = if cancel { "mv boot.sh home/boot.paused" } else { ":" };
+            let driver = format!("flock() {{ :; }}\ngetprop() {{ echo 1; }}\nsleep() {{ if [ \"$1\" = 2 ]; then {cancel}; touch home/sing-box home/config.json; fi; }}\n. ./boot.sh\nwait");
+            let result = std::process::Command::new(root::test_shell()).current_dir(dir.path())
+                .args(["-c", &driver]).status().unwrap();
+            assert!(result.success());
+            assert_eq!(dir.path().join("started").exists(), cancel == ":");
+        }
+    }
+
+    #[test]
+    fn failed_selection_only_undoes_its_own_pause() {
+        for previous in ["enabled", "paused", "off"] {
+            let dir = tempfile::tempdir().unwrap();
+            if previous != "off" {
+                std::fs::write(dir.path().join(if previous == "enabled" { "hook" } else { "paused" }), "original").unwrap();
+            }
+            let run = |script: String| std::process::Command::new(root::test_shell()).current_dir(dir.path())
+                .args(["-c", &script]).output().unwrap();
+            let result = run(pause_boot_script("hook", "paused"));
+            assert!(result.status.success());
+            if String::from_utf8_lossy(&result.stdout).trim() == "moved" {
+                assert!(run(undo_pause_script("hook", "paused")).status.success());
+            }
+            assert_eq!(dir.path().join("hook").exists(), previous == "enabled");
+            assert_eq!(dir.path().join("paused").exists(), previous == "paused");
+        }
+    }
+
+    #[test]
+    fn registration_rechecks_boot_and_restores_both_files_after_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let run = |script: String| std::process::Command::new(root::test_shell()).current_dir(home)
+            .args(["-c", &script]).output().unwrap().status.success();
+        let register = |busy: bool| format!("flock() {{ return {}; }}\n{}", u8::from(busy), registration_backup("."));
+        assert!(!run(register(true)));
+        std::fs::write(home.join("singboard.sh"), "echo running 10\n").unwrap();
+        assert!(!run(register(false)));
+        std::fs::write(home.join("singboard.sh"), "echo stopped\n").unwrap();
+        std::fs::write(home.join("service.env"), "CORE=A\n").unwrap();
+        assert!(run(register(false)));
+        std::fs::write(home.join("service.env"), "CORE=B\n").unwrap();
+        std::fs::write(home.join("singboard.sh"), "echo new\n").unwrap();
+        assert!(run(restore_registration(".")));
+        assert_eq!(std::fs::read_to_string(home.join("service.env")).unwrap(), "CORE=A\n");
+        assert_eq!(std::fs::read_to_string(home.join("singboard.sh")).unwrap(), "echo stopped\n");
+    }
+
+    #[test]
+    fn stale_boot_directory_does_not_block_the_next_boot_or_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".boot-start")).unwrap();
+        let script = lf(BOOT_SCRIPT).replace(SERVICE_HOME, "home").replace(BOOT_HOOK, "boot.sh");
+        std::fs::write(dir.path().join("boot.sh"), script).unwrap();
+        std::fs::write(home.join("service.env"), "WORKDIR=home\n").unwrap();
+        std::fs::write(home.join("singboard.sh"),
+            "case \"$1\" in start) touch started;; status) echo 'running 1';; esac\n").unwrap();
+        let driver = "getprop() { echo 1; }\nsleep() { :; }\nflock() { :; }\ntouch home/sing-box home/config.json\n. ./boot.sh\nwait";
+        assert!(std::process::Command::new(root::test_shell()).current_dir(dir.path())
+            .args(["-c", driver]).status().unwrap().success());
+        assert!(dir.path().join("started").exists());
+        std::fs::write(home.join("singboard.sh"), "echo stopped\n").unwrap();
+        let register = format!("flock() {{ :; }}\n{}", registration_backup("."));
+        assert!(std::process::Command::new(root::test_shell()).current_dir(&home)
+            .args(["-c", &register]).status().unwrap().success());
+    }
+
+    #[test]
+    fn registration_cannot_commit_before_the_paused_hook_is_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let run = |script: String| std::process::Command::new(root::test_shell()).current_dir(home)
+            .args(["-c", &script]).output().unwrap().status.success();
+        std::fs::write(home.join("boot.paused"), "old").unwrap();
+        std::fs::write(home.join("service.env"), "CORE=A\n").unwrap();
+        std::fs::write(home.join("invalid"), "file").unwrap();
+        assert!(run(format!("flock() {{ :; }}\n{}", registration_backup("."))));
+        let prepare = prepare_boot_script("boot.paused", &write_file_script("invalid/hook", "new", "755"));
+        assert!(!run(format!("set -e\necho CORE=B > service.env\n{prepare}")));
+        assert!(run(restore_registration(".")));
+        assert_eq!(std::fs::read_to_string(home.join("service.env")).unwrap(), "CORE=A\n");
+        assert!(home.join("boot.paused").exists());
+        let prepare = prepare_boot_script("boot.paused", "echo new > boot.sh");
+        assert!(run(format!("set -e\n{prepare}")));
+        assert!(home.join("boot.paused").exists());
+        assert!(run(commit_registration(".", "boot.paused")));
+        assert!(!home.join("boot.paused").exists());
+        assert!(home.join("boot.sh").exists());
+    }
+
+    #[test]
+    fn interrupted_registration_only_restores_the_saved_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let run = |expected| std::process::Command::new(root::test_shell()).current_dir(home)
+            .args(["-c", &recover_registration(".", expected)]).output().unwrap().status.success();
+        std::fs::write(home.join("service.env"), "CORE=B\n").unwrap();
+        std::fs::write(home.join("service.env.previous"), "CORE=A\n").unwrap();
+        std::fs::write(home.join("singboard.sh.previous"), "old").unwrap();
+        assert!(!run("CORE=C\n"));
+        assert!(run("CORE=B\n"));
+        assert_eq!(std::fs::read_to_string(home.join("service.env")).unwrap(), "CORE=B\n");
+        assert!(run("CORE=A\n"));
+        assert_eq!(std::fs::read_to_string(home.join("service.env")).unwrap(), "CORE=A\n");
+        assert_eq!(std::fs::read_to_string(home.join("singboard.sh")).unwrap(), "old");
     }
 }

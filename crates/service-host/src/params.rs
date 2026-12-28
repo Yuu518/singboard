@@ -215,18 +215,29 @@ pub fn write_service_config_paths(
     service_name: &str,
     config_path: &str,
     source_config_path: Option<&str>,
+    pending: bool,
 ) -> Result<(), String> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
             format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
-            winreg::enums::KEY_SET_VALUE,
+            winreg::enums::KEY_QUERY_VALUE | winreg::enums::KEY_SET_VALUE,
         )
         .map_err(|e| e.to_string())?;
+    if pending {
+        let (_, previous, already_pending) = read_service_sources(service_name)?;
+        if !already_pending {
+            key.set_value("ActiveSourceConfigPath", &previous).map_err(|e| e.to_string())?;
+        }
+        key.set_value("ConfigPending", &1u32).map_err(|e| e.to_string())?;
+    }
     key.set_value("ConfigPath", &config_path)
         .map_err(|e| e.to_string())?;
     if let Some(source) = source_config_path {
         key.set_value("SourceConfigPath", &source)
             .map_err(|e| e.to_string())?;
+    }
+    if !pending {
+        key.set_value("ConfigPending", &0u32).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -279,10 +290,21 @@ pub fn read_service_params(service_name: &str) -> Result<(String, String, String
     Ok((singbox_path, config_path, working_dir))
 }
 
+pub fn write_source_config(service_name: &str, path: &str) -> Result<(), String> {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            format!(r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"),
+            winreg::enums::KEY_SET_VALUE,
+        )
+        .map_err(|e| e.to_string())?;
+    key.set_value("SourceConfigPath", &path).map_err(|e| e.to_string())
+}
+
 pub fn write_service_sources(
     service_name: &str,
     singbox_path: &str,
     config_path: &str,
+    pending: bool,
 ) -> Result<(), String> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(
@@ -292,10 +314,11 @@ pub fn write_service_sources(
         .map_err(|e| e.to_string())?;
     key.set_value("SourceSingboxPath", &singbox_path)
         .and_then(|_| key.set_value("SourceConfigPath", &config_path))
+        .and_then(|_| key.set_value("ConfigPending", &u32::from(pending)))
         .map_err(|e| e.to_string())
 }
 
-pub fn read_service_sources(service_name: &str) -> Result<(String, String), String> {
+pub fn read_service_sources(service_name: &str) -> Result<(String, String, bool), String> {
     let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey(format!(
             r"SYSTEM\CurrentControlSet\Services\{service_name}\Parameters"
@@ -309,7 +332,12 @@ pub fn read_service_sources(service_name: &str) -> Result<(String, String), Stri
         .get_value("SourceConfigPath")
         .or_else(|_| key.get_value("ConfigPath"))
         .map_err(|e| e.to_string())?;
-    Ok((core, config))
+    let pending = match key.get_value::<u32, _>("ConfigPending") {
+        Ok(value) => value != 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok((core, config, pending))
 }
 
 pub fn read_service_error_log(service_name: &str) -> Result<String, String> {

@@ -17,10 +17,58 @@ const NON_BINARY_EXTENSIONS: [&str; 12] = [
 pub struct DetectedRuntimeFiles {
     pub base_dir: String,
     pub singbox_path: Option<String>,
-    pub core_install_path: String,
+    pub core_install_path: Option<String>,
     pub config_path: Option<String>,
     pub rules_dir: Option<String>,
     pub found: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Runtime {
+    pub config: String,
+    pub core: String,
+    pub dir: String,
+}
+
+impl Runtime {
+    pub(crate) fn from_settings(prefs: &crate::settings::Settings) -> Result<Self, String> {
+        let dir = prefs.working_dir.trim();
+        let core = prefs.singbox_path.trim();
+        let config = prefs.config_path.trim();
+        if [dir, core, config].iter().any(|p| !p.starts_with('/') || p.chars().any(char::is_control)) {
+            return Err("请先在设置中识别工作目录".into());
+        }
+        Ok(Self { config: config.into(), core: core.into(), dir: dir.into() })
+    }
+}
+
+impl DetectedRuntimeFiles {
+    pub(crate) fn save_selection(&self, prefs: &mut crate::settings::Settings) -> Result<(), String> {
+        let (core, config) = self.selected_paths()?;
+        prefs.working_dir = self.base_dir.clone();
+        prefs.singbox_path = core.into();
+        prefs.config_path = config.into();
+        prefs.root_install_pending = !self.found;
+        Ok(())
+    }
+
+    pub(crate) fn selected_paths(&self) -> Result<(&str, &str), String> {
+        let config = self.config_path.as_deref().ok_or("所选目录中没有找到配置文件")?;
+        let core = self.singbox_path.as_deref().or(self.core_install_path.as_deref())
+            .ok_or("核心安装路径已被同名目录占用，请重新选择工作目录")?;
+        validate_target(core)?;
+        Ok((core, config))
+    }
+}
+
+pub(crate) fn validate_target(path: &str) -> Result<(), String> {
+    let path = std::path::Path::new(path);
+    if path.starts_with(std::path::Path::new(root::SERVICE_HOME).join(".staging"))
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("不能使用更新暂存目录作为核心路径，请重新选择工作目录".into());
+    }
+    Ok(())
 }
 
 fn depth(path: &str) -> usize {
@@ -52,6 +100,11 @@ fn named_like_core(path: &str) -> bool {
 }
 
 fn core_candidate(path: &str) -> bool {
+    if file_name(path).rsplit_once('.').is_some_and(|(stem, suffix)| {
+        (stem.ends_with(".new") || stem.ends_with(".bak")) && suffix.len() == 6
+    }) {
+        return false;
+    }
     let binary_like = extension(path)
         .map(|ext| !NON_BINARY_EXTENSIONS.contains(&ext.as_str()))
         .unwrap_or(true);
@@ -84,7 +137,7 @@ fn pick(
 ) -> DetectedRuntimeFiles {
     let core = files
         .iter()
-        .filter(|f| elf.contains(*f))
+        .filter(|f| elf.contains(*f) && validate_target(&join(base, f)).is_ok())
         .min_by_key(|f| {
             (
                 !in_bin_dir(f),
@@ -124,6 +177,8 @@ fn pick(
         (None, None) => join(base, "sing-box"),
     };
 
+    let core_install_path = (!dirs.iter().any(|d| join(base, d) == core_install_path))
+        .then_some(core_install_path);
     let singbox_path = core.map(|f| join(base, f));
     let config_path = config.map(|f| join(base, f));
     DetectedRuntimeFiles {
@@ -165,12 +220,20 @@ pub async fn detect_runtime_files(base_dir: Option<String>) -> Result<DetectedRu
         return Err("识别工作目录需要启用 root 模式".into());
     }
 
+    let base = root::run_async(format!("cd {} && pwd -P", quote(&base))).await?;
+    let base = base.trim_end().to_owned();
+    if !base.starts_with('/') || base.chars().any(char::is_control) {
+        return Err("无法确认工作目录的实际路径".into());
+    }
+    validate_target(&base)?;
     let listing = root::run_async(format!(
         "cd {dir} || {{ echo '工作目录不存在: '{dir}; exit 1; }}\nfind . -maxdepth {SCAN_DEPTH} -mindepth 1 -type d 2>/dev/null | sed 's/^/d /'\nfind . -maxdepth {SCAN_DEPTH} -type f 2>/dev/null | sed 's/^/f /'",
         dir = quote(&base)
     ))
     .await?;
-    let (dirs, files) = split_listing(&listing);
+    let (mut dirs, mut files) = split_listing(&listing);
+    dirs.retain(|path| validate_target(&join(&base, path)).is_ok());
+    files.retain(|path| validate_target(&join(&base, path)).is_ok());
 
     let cores: Vec<&String> = files.iter().filter(|f| core_candidate(f)).collect();
     let jsons: Vec<&String> = files
@@ -198,7 +261,11 @@ pub async fn detect_runtime_files(base_dir: Option<String>) -> Result<DetectedRu
         }
     }
 
-    Ok(pick(&base, &dirs, &files, &elf, &configs))
+    let detected = pick(&base, &dirs, &files, &elf, &configs);
+    if detected.singbox_path.is_none() && let Some(path) = &detected.core_install_path {
+        root::run_async(super::android_files::check_install_target(path)).await?;
+    }
+    Ok(detected)
 }
 
 pub(crate) async fn run_singbox_check(
@@ -250,6 +317,21 @@ fn check_result(code: i32, detail: &str) -> Result<Result<(), String>, String> {
     }
 }
 
+pub(crate) fn validation_script(core: &str, text: &str, prefs: &crate::settings::Settings) -> Result<String, String> {
+    crate::profiles::validate_jsonc(text)?;
+    Ok(editor_check_script(core, prefs.root_install_pending && prefs.singbox_path == core))
+}
+
+fn editor_check_script(core: &str, pending: bool) -> String {
+    let executable = quote(core);
+    let check = format!("timeout 60 {executable} check -c \"$tmp\" --disable-color\n");
+    if pending {
+        format!("if [ ! -e {executable} ] && [ ! -L {executable} ]; then echo __json_only__; else\n{check}fi\n")
+    } else {
+        check
+    }
+}
+
 pub async fn validate_config(
     singbox_path: String,
     config_path: String,
@@ -298,7 +380,7 @@ mod tests {
         assert_eq!(detected.singbox_path.as_deref(), Some("/data/adb/box/bin/sing-box"));
         assert_eq!(detected.config_path.as_deref(), Some("/data/adb/box/confs/work.json"));
         assert_eq!(detected.rules_dir.as_deref(), Some("/data/adb/box/rules"));
-        assert_eq!(detected.core_install_path, "/data/adb/box/bin/sing-box");
+        assert_eq!(detected.core_install_path.as_deref(), Some("/data/adb/box/bin/sing-box"));
         assert!(detected.found);
     }
 
@@ -314,13 +396,40 @@ mod tests {
     }
 
     #[test]
+    fn config_only_directory_can_be_selected_for_first_install() {
+        let files = strings(&["./config.json"]);
+        let detected = pick("/w", &strings(&["./bin"]), &files, &HashSet::new(), &HashSet::new());
+        assert_eq!(detected.selected_paths().unwrap(), ("/w/bin/sing-box", "/w/config.json"));
+        assert!(!detected.found);
+        let mut prefs = crate::settings::Settings::default();
+        detected.save_selection(&mut prefs).unwrap();
+        assert!(prefs.root_install_pending);
+        let selected = Runtime::from_settings(&prefs).unwrap();
+        assert_eq!(selected.core, "/w/bin/sing-box");
+        assert_eq!(selected.config, "/w/config.json");
+        assert_eq!(selected.dir, "/w");
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        let mut restored: crate::settings::Settings = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.root_install_pending);
+        let installed = pick(
+            "/w", &strings(&["./bin"]), &strings(&["./config.json", "./bin/sing-box"]),
+            &set(&["./bin/sing-box"]), &HashSet::new(),
+        );
+        installed.save_selection(&mut restored).unwrap();
+        assert!(!restored.root_install_pending);
+        assert!(Runtime::from_settings(&restored).unwrap() == selected);
+        let empty = pick("/w", &[], &[], &HashSet::new(), &HashSet::new());
+        assert!(empty.selected_paths().is_err());
+    }
+
+    #[test]
     fn suggests_an_install_path_when_no_core_exists() {
         let with_bin = pick("/w", &strings(&["./bin"]), &[], &HashSet::new(), &HashSet::new());
         assert_eq!(with_bin.singbox_path, None);
-        assert_eq!(with_bin.core_install_path, "/w/bin/sing-box");
+        assert_eq!(with_bin.core_install_path.as_deref(), Some("/w/bin/sing-box"));
         assert!(!with_bin.found);
         let bare = pick("/w", &[], &[], &HashSet::new(), &HashSet::new());
-        assert_eq!(bare.core_install_path, "/w/sing-box");
+        assert_eq!(bare.core_install_path.as_deref(), Some("/w/sing-box"));
         assert_eq!(bare.rules_dir, None);
     }
 
@@ -330,6 +439,66 @@ mod tests {
         assert!(core_candidate("./sing-box"));
         assert!(!core_candidate("./sing-box.json"));
         assert!(!core_candidate("./bin/start.sh"));
+        assert!(!core_candidate("./sing-box.new.T5thOT"));
+        assert!(!core_candidate("./bin/alt.bak.ab12cd"));
         assert!(!core_candidate("./tools/clash"));
+    }
+
+    #[test]
+    fn only_missing_pending_core_allows_syntax_only_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |pending| std::process::Command::new(root::test_shell())
+            .current_dir(dir.path())
+            .args(["-c", &editor_check_script("./missing core", pending)])
+            .output();
+        let result = run(true).unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "__json_only__");
+        assert!(!run(false).unwrap().status.success());
+        std::fs::write(dir.path().join("missing core"), b"exit 1\n").unwrap();
+        assert!(!run(true).unwrap().status.success());
+    }
+
+    #[test]
+    fn staged_download_is_never_a_detected_core_or_install_target() {
+        let base = root::SERVICE_HOME;
+        let stage = format!("{base}/.staging");
+        let paths = strings(&["./config.json", "./.staging/sing-box"]);
+        let files = pick(base, &[], &paths, &set(&["./.staging/sing-box"]), &HashSet::new());
+        assert!(!files.found);
+        assert_eq!(files.core_install_path, Some(format!("{base}/sing-box")));
+        assert!(pick(&stage, &[], &strings(&["./config.json"]), &HashSet::new(), &HashSet::new()).selected_paths().is_err());
+        assert!(pick("/work", &[], &strings(&["./config.json"]), &HashSet::new(), &HashSet::new()).selected_paths().is_ok());
+    }
+
+    #[test]
+    fn pending_subscription_requires_valid_json_and_checks_an_existing_core() {
+        let mut prefs = crate::settings::Settings::default();
+        prefs.root_install_pending = true;
+        prefs.singbox_path = "./sing-box".into();
+        let dir = tempfile::tempdir().unwrap();
+        let run = |text: &str| -> Result<_, String> {
+            let script = validation_script("./sing-box", text, &prefs)?;
+            std::process::Command::new(root::test_shell()).current_dir(dir.path())
+                .args(["-c", &script]).output().map_err(|e| e.to_string())
+        };
+        assert!(run("{").is_err());
+        let output = run("{/*valid*/}").unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "__json_only__");
+        std::fs::write(dir.path().join("sing-box"), b"exit 1\n").unwrap();
+        assert!(!run("{}").unwrap().status.success());
+    }
+
+    #[test]
+    fn first_install_rejects_a_directory_at_the_suggested_target() {
+        for dirs in [strings(&["./sing-box"]), strings(&["./bin", "./bin/sing-box"])] {
+            let files = strings(&["./sing-box/config.json"]);
+            let detected = pick("/w", &dirs, &files, &HashSet::new(), &HashSet::new());
+            assert!(detected.selected_paths().is_err());
+            let mut prefs = crate::settings::Settings::default();
+            assert!(detected.save_selection(&mut prefs).is_err());
+            assert!(!prefs.root_install_pending);
+        }
     }
 }
