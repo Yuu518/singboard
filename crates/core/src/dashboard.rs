@@ -60,39 +60,43 @@ pub fn compare(a: &Value, b: &Value, key: &str, closed: bool) -> std::cmp::Order
     .then_with(|| start(b).cmp(&start(a)))
     .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
 }
+fn default_outbound(map: &Value) -> Option<&str> {
+    let all = map.as_object()?;
+    let global = &map["GLOBAL"];
+    if global["type"]
+        .as_str()
+        .is_none_or(|kind| kind.eq_ignore_ascii_case("fallback"))
+        && let Some(name) = global["now"].as_str()
+        && !name.is_empty()
+        && name != "GLOBAL"
+        && map[name].is_object()
+    {
+        return Some(name);
+    }
+    global["all"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .chain(all.keys().map(String::as_str))
+        .find(|&name| {
+            let group = &map[name];
+            name != "GLOBAL"
+                && group["all"].as_array().is_some_and(|a| !a.is_empty())
+                && group["now"].as_str().is_some_and(|v| !v.is_empty())
+        })
+}
+
 pub fn resolve_exit(proxies: &Value, mode: &str) -> Value {
     let normalized = mode.trim().to_ascii_lowercase();
     if normalized == "direct" {
         return json!({"node":"DIRECT","via":[],"direct":true,"latency":Value::Null});
     }
     let map = &proxies["proxies"];
-    let Some(all) = map.as_object() else {
-        return Value::Null;
-    };
-    let is_selector = |name: &str| {
-        map.get(name).is_some_and(|p| {
-            p["type"]
-                .as_str()
-                .is_some_and(|t| t.eq_ignore_ascii_case("selector"))
-                && p["all"].as_array().is_some_and(|a| !a.is_empty())
-        })
-    };
     let start = if normalized == "global" && map.get("GLOBAL").is_some() {
         Some("GLOBAL")
-    } else if let Some(order) = map["GLOBAL"]["all"].as_array() {
-        order
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|&name| name != "GLOBAL" && is_selector(name))
-            .or_else(|| {
-                all.keys()
-                    .map(String::as_str)
-                    .find(|&name| name != "GLOBAL" && is_selector(name))
-            })
     } else {
-        all.keys()
-            .map(String::as_str)
-            .find(|&name| name != "GLOBAL" && is_selector(name))
+        default_outbound(map)
     };
     let Some(start) = start else {
         return Value::Null;
@@ -109,7 +113,10 @@ pub fn resolve_exit(proxies: &Value, mode: &str) -> Value {
         .copied()
         .filter(|&name| name != "GLOBAL")
         .collect();
-    let direct = node.eq_ignore_ascii_case("DIRECT");
+    let direct = node.eq_ignore_ascii_case("DIRECT")
+        || map[node]["type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("direct"));
     let latency = if direct {
         Value::Null
     } else {
@@ -358,4 +365,71 @@ pub fn spark(samples: impl Iterator<Item = u64>) -> String {
                 [((v - lo).saturating_mul(7) / span.max(1)) as usize]
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_exit_follows_the_default_urltest_before_a_selector() {
+        let proxies = json!({"proxies":{
+            "GLOBAL":{"type":"Fallback","now":"🎯 Final","all":["🎯 Final","EMBY"]},
+            "🎯 Final":{"type":"URLTest","now":"Tokyo","all":["Tokyo"]},
+            "EMBY":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},
+            "Tokyo":{"type":"Shadowsocks","history":[{"delay":42}]},
+            "DIRECT":{"type":"Direct"}
+        }});
+        assert_eq!(
+            resolve_exit(&proxies, "rule"),
+            json!({"node":"Tokyo","via":["🎯 Final"],"direct":false,"latency":42})
+        );
+    }
+
+    #[test]
+    fn rule_exit_prefers_the_sing_box_default_over_group_order() {
+        let mut proxies = json!({"proxies":{
+            "GLOBAL":{"type":"Fallback","now":"Final","all":["EMBY","Final","Auto"]},
+            "EMBY":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},
+            "Final":{"type":"Selector","now":"Auto","all":["Auto"]},
+            "Auto":{"type":"URLTest","now":"Tokyo","all":["Tokyo"]},
+            "Tokyo":{"type":"Shadowsocks","history":[{"delay":100},{"delay":27}]},
+            "Local":{"type":"Direct"}
+        }});
+        assert_eq!(
+            resolve_exit(&proxies, "rule"),
+            json!({"node":"Tokyo","via":["Final","Auto"],"direct":false,"latency":27})
+        );
+        proxies["proxies"]["GLOBAL"]["now"] = json!("Local");
+        assert_eq!(
+            resolve_exit(&proxies, "rule"),
+            json!({"node":"Local","via":[],"direct":true,"latency":null})
+        );
+    }
+
+    #[test]
+    fn rule_exit_falls_back_to_group_order_without_a_valid_default() {
+        let mut proxies = json!({"proxies":{
+            "GLOBAL":{"type":"Fallback","now":"missing","all":["Tokyo","Empty","Auto","EMBY"]},
+            "EMBY":{"type":"Selector","now":"DIRECT","all":["DIRECT"]},
+            "Empty":{"type":"Selector","now":"","all":[]},
+            "Auto":{"type":"URLTest","now":"Tokyo","all":["Tokyo"]},
+            "Tokyo":{"type":"Shadowsocks"}
+        }});
+        assert_eq!(resolve_exit(&proxies, "rule")["via"], json!(["Auto"]));
+        proxies["proxies"].as_object_mut().unwrap().remove("GLOBAL");
+        assert_eq!(resolve_exit(&proxies, "rule")["via"], json!(["EMBY"]));
+    }
+
+    #[test]
+    fn only_global_mode_uses_a_manual_global_selection() {
+        let proxies = json!({"proxies":{
+            "GLOBAL":{"type":"Selector","now":"Paris","all":["Auto","Paris"]},
+            "Auto":{"type":"URLTest","now":"Tokyo","all":["Tokyo"]},
+            "Paris":{"type":"Shadowsocks"}
+        }});
+        assert_eq!(resolve_exit(&proxies, "rule")["node"], "Tokyo");
+        assert_eq!(resolve_exit(&proxies, "global")["node"], "Paris");
+        assert_eq!(resolve_exit(&proxies, "direct")["node"], "DIRECT");
+    }
 }
