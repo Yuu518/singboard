@@ -29,8 +29,7 @@ void main() {
   float a = s.a;
   vec3 rgb = a > 0.001 ? clamp(s.rgb / a, 0.0, 1.0) : vec3(0.0);
   float dm = clamp(dark, 0.0, 1.0);
-  vec3 lightRgb = mix(rgb, vec3(1.0), 0.09);
   vec3 darkRgb = nightToneMap(rgb);
-  rgb = mix(lightRgb, darkRgb, dm);
+  rgb = mix(rgb, darkRgb, dm);
   fragColor = vec4(rgb * a, a);
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::glass::{
-    adaptive_pill_layer, adaptive_selection_chip, backdrop_heading, card_layer, glass_input,
+    adaptive_pill_layer, adaptive_selection_chip, backdrop_heading, card_layer, glass_input, inset_pill_layer,
 };
 use crate::theme::Palette;
 use gpui_component::input::{InputEvent, InputState};
@@ -2167,7 +2167,8 @@ impl Workspace {
                 .flex_col()
                 .flex_none()
         };
-        let pill_wash = p.card_tinted(true, tint);
+        let (tools, tab_sel) = crate::glass::floating_tabs(cx);
+        let pill_wash = tools.card_tinted(true, tint);
         let glass_pill = |id: ElementId| {
             div()
                 .id(id)
@@ -2176,7 +2177,7 @@ impl Workspace {
                 .rounded_full()
                 .bg(pill_wash)
                 .border_1()
-                .border_color(p.rim())
+                .border_color(tools.rim())
                 .child(card_layer(pill_wash, px(999.), 0.68))
         };
 
@@ -2231,93 +2232,95 @@ impl Workspace {
             .filter_map(|e| e["endpointTag"].as_str().map(str::to_owned))
             .collect();
 
-        let sel_chip = adaptive_selection_chip(p, cx);
-        let header = div()
-            .w_full()
-            .flex_none()
+        let sel_chip = adaptive_selection_chip(tools, cx);
+        let multi_endpoint = endpoint_tags.len() > 1;
+        let title = div()
             .flex()
             .items_center()
-            .justify_between()
             .gap_3()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        backdrop_heading("Tailscale", p, cx)
-                            .text_size(crate::theme::text_px(26.))
-                            .line_height(crate::theme::text_px(32.))
-                            .font_weight(FontWeight::BOLD),
-                    )
-                    .when(endpoint_tags.len() > 1, |el| {
-                        el.child(div().flex().gap_1p5().children(endpoint_tags.into_iter().enumerate().map(|(i, t)| {
-                            let active = t == tag;
-                            let t_click = t.clone();
-                            div()
-                                .id(("ts-ep", i))
-                                .relative()
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .px_3()
-                                .py_1()
-                                .rounded_full()
-                                .shadow_sm()
-                                .child(adaptive_pill_layer(
-                                    p,
-                                    px(999.),
-                                    active.then_some(sel_chip.tint),
-                                    if active { sel_chip.border } else { p.control_rim() },
-                                ))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .text_xs()
-                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                        .text_color(if active { sel_chip.ink } else { p.ink() })
-                                        .child(t),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_tailscale_endpoint(Some(t_click.clone()));
-                                    this.refresh_tailscale_selection();
-                                    cx.notify();
-                                }))
-                        })))
-                    }),
+                backdrop_heading("Tailscale", p, cx)
+                    .text_size(crate::theme::text_px(26.))
+                    .line_height(crate::theme::text_px(32.))
+                    .font_weight(FontWeight::BOLD),
             )
-            .when(!cert_domains.is_empty(), |el| {
-                let tag_c = tag.clone();
-                let domains_c = cert_domains.clone();
-                el.child(
-                    glass_pill("ts-open-cert".into())
+            .when(multi_endpoint, |el| {
+                el.child(div().flex().gap_1p5().children(endpoint_tags.into_iter().enumerate().map(|(i, t)| {
+                    let active = t == tag;
+                    let t_click = t.clone();
+                    div()
+                        .id(("ts-ep", i))
+                        .relative()
+                        .overflow_hidden()
                         .cursor_pointer()
                         .px_3()
-                        .py_1p5()
+                        .py_1()
+                        .rounded_full()
+                        .shadow_sm()
+                        .child(adaptive_pill_layer(
+                            tools,
+                            px(999.),
+                            active.then_some(sel_chip.tint),
+                            if active { sel_chip.border } else { tools.control_rim() },
+                        ))
                         .child(
                             div()
                                 .relative()
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.ink())
-                                .child("TLS 证书"),
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(if active { sel_chip.ink } else { tools.ink() })
+                                .child(t),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let first = domains_c.first().cloned().unwrap_or_default();
-                            this.tailscale.dialog = Some(TailscaleDialog::Certificate {
-                                tag: tag_c.clone(),
-                                domains: domains_c.clone(),
-                                selected_domain: first,
-                                min_validity_days: 0,
-                                loading: false,
-                                cert_pem: String::new(),
-                                key_pem: String::new(),
-                                reveal_key: false,
-                                error: String::new(),
-                            });
+                            this.select_tailscale_endpoint(Some(t_click.clone()));
+                            this.refresh_tailscale_selection();
                             cx.notify();
-                        })),
-                )
+                        }))
+                })))
             });
+        let cert_button = (!cert_domains.is_empty()).then(|| {
+            let tag_c = tag.clone();
+            let domains_c = cert_domains.clone();
+            glass_pill("ts-open-cert".into())
+                .cursor_pointer()
+                .px_3()
+                .py_1p5()
+                .child(
+                    div()
+                        .relative()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tools.ink())
+                        .child("TLS 证书"),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let first = domains_c.first().cloned().unwrap_or_default();
+                    this.tailscale.dialog = Some(TailscaleDialog::Certificate {
+                        tag: tag_c.clone(),
+                        domains: domains_c.clone(),
+                        selected_domain: first,
+                        min_validity_days: 0,
+                        loading: false,
+                        cert_pem: String::new(),
+                        key_pem: String::new(),
+                        reveal_key: false,
+                        error: String::new(),
+                    });
+                    cx.notify();
+                }))
+        });
+
+        let header = move |title: Div| {
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(title)
+                .children(cert_button)
+        };
 
         let needs_login = backend_state == "NeedsLogin" || !auth_url.is_empty();
         if needs_login {
@@ -2358,7 +2361,7 @@ impl Workspace {
                     .when(!auth_url.is_empty(), |el| {
                         el.child(
                             div()
-                                .rounded(px(12.))
+                                .rounded(px(14.))
                                 .bg(p.fill())
                                 .px_3()
                                 .py_2()
@@ -2416,7 +2419,7 @@ impl Workspace {
                 .gap_4()
                 .pb_6()
                 .text_color(p.ink())
-                .child(header)
+                .child(header(title))
                 .child(login_card);
             return div()
                 .size_full()
@@ -2508,7 +2511,7 @@ impl Workspace {
                                         .px_2p5()
                                         .py(px(3.))
                                         .rounded_full()
-                                        .child(adaptive_pill_layer(
+                                        .child(inset_pill_layer(
                                             p,
                                             px(999.),
                                             Some(p.success_soft()),
@@ -2549,7 +2552,7 @@ impl Workspace {
                                             .px_2p5()
                                             .py(px(3.))
                                             .rounded_full()
-                                            .child(adaptive_pill_layer(
+                                            .child(inset_pill_layer(
                                                 p,
                                                 px(999.),
                                                 None,
@@ -2588,7 +2591,7 @@ impl Workspace {
                                             .px_2p5()
                                             .py(px(3.))
                                             .rounded_full()
-                                            .child(adaptive_pill_layer(
+                                            .child(inset_pill_layer(
                                                 p,
                                                 px(999.),
                                                 None,
@@ -2615,12 +2618,6 @@ impl Workspace {
                 .child(
                     div()
                         .relative()
-                        .rounded(px(16.))
-                        .bg(p.tile())
-                        .border_1()
-                        .border_color(p.line())
-                        .px_3p5()
-                        .py_2p5()
                         .when(!narrow, |d| d.min_w(px(270.)))
                         .child(
                             div()
@@ -2679,106 +2676,56 @@ impl Workspace {
                 ),
         );
 
-        let segmented = {
-            let thumb_bg = p.thumb();
-            let thumb_border = p.thumb_rim();
-            let tab_btn = |id: &'static str,
-                           tab: TailscaleTab,
-                           label: String,
-                           highlight_badge: Option<String>| {
-                let active = self.tailscale.tab == tab;
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .px_3p5()
-                    .py_1p5()
-                    .rounded_full()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        thumb_border
-                    } else {
-                        transparent_black().into()
-                    })
-                    .bg(if active {
-                        thumb_bg
-                    } else {
-                        transparent_black().into()
-                    })
-                    .when(active, |el| el.shadow_sm())
-                    .text_color(if active { p.ink() } else { p.ink().opacity(0.76) })
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(label)
-                    .when_some(highlight_badge, |el, badge| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .rounded_full()
-                                .bg(p.primary_fill())
-                                .text_color(rgb(0xffffff))
-                                .text_xs()
-                                .child(badge),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tailscale.tab = tab;
-                        if tab == TailscaleTab::Taildrop {
-                            this.ensure_taildrop_inbox(cx);
-                        }
-                        cx.notify();
-                    }))
-            };
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
+        let tab_slider = self.segment_slider("tailscale-tabs");
+        tab_slider.prepare(3);
+        let current_tab = self.tailscale.tab;
+        let tabs = tab_slider
+            .track_element(current_tab as usize, true, tab_sel, tools)
+            .children(
+                [
+                    (
+                        "ts-tab-devices",
+                        TailscaleTab::Devices,
+                        "设备",
+                        Some(SharedString::from(format!("{online_count}/{total_count}"))),
+                    ),
+                    ("ts-tab-taildrop", TailscaleTab::Taildrop, "Taildrop", None),
+                    (
+                        "ts-tab-ssh",
+                        TailscaleTab::Ssh,
+                        "SSH 终端",
+                        self.tailscale.ssh_ready.then(|| "1".into()),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, tab, label, badge))| {
                     div()
+                        .id(id)
                         .relative()
-                        .overflow_hidden()
+                        .h(crate::theme::text_px(24.))
                         .flex()
                         .items_center()
-                        .p_1()
+                        .cursor_pointer()
+                        .px(px(11.))
                         .rounded_full()
-                        .border_1()
-                        .border_color(p.control_rim())
-                        .shadow_sm()
-                        .child(crate::glass::control_layer(p, px(999.), true))
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .child(tab_btn(
-                                    "ts-tab-devices",
-                                    TailscaleTab::Devices,
-                                    format!("设备 ({online_count}/{total_count})"),
-                                    None,
-                                ))
-                                .child(tab_btn(
-                                    "ts-tab-taildrop",
-                                    TailscaleTab::Taildrop,
-                                    "Taildrop".into(),
-                                    None,
-                                ))
-                                .child(tab_btn(
-                                    "ts-tab-ssh",
-                                    TailscaleTab::Ssh,
-                                    "SSH 终端".into(),
-                                    self.tailscale.ssh_ready.then(|| "1".into()),
-                                )),
-                        ),
-                )
-        };
+                        .child(tab_slider.slot_measure(index))
+                        .child(super::settings::segment_badge_label(
+                            label,
+                            badge,
+                            tab == current_tab,
+                            tab_sel.ink,
+                            tools,
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tailscale.tab = tab;
+                            if tab == TailscaleTab::Taildrop {
+                                this.ensure_taildrop_inbox(cx);
+                            }
+                            cx.notify();
+                        }))
+                }),
+            );
 
         let body = match self.tailscale.tab {
             TailscaleTab::Devices => self.render_tailscale_devices(&ep, &active_exit_id, narrow, p, tint, cx),
@@ -2795,8 +2742,13 @@ impl Workspace {
             .flex_col()
             .gap_3()
             .text_color(p.ink())
-            .child(header)
-            .child(segmented);
+            .map(|el| {
+                if multi_endpoint {
+                    el.child(header(title)).child(div().flex().child(tabs))
+                } else {
+                    el.child(header(title.child(tabs)))
+                }
+            });
 
         let page_content = div()
             .w_full()
@@ -2894,11 +2846,11 @@ impl Workspace {
                         .overflow_hidden()
                         .flex_1()
                         .min_w(px(180.))
-                        .rounded(px(12.))
+                        .rounded(px(10.))
                         .bg(pill_wash)
                         .border_1()
                         .border_color(p.rim())
-                        .child(card_layer(pill_wash, px(11.), 0.68))
+                        .child(card_layer(pill_wash, px(9.), 0.68))
                         .child(div().relative().child(glass_input("ts-search", input, false, p))),
                 )
             })
@@ -2981,7 +2933,7 @@ impl Workspace {
                             .px_3()
                             .py_2()
                             .when(selected, |el| {
-                                el.child(adaptive_pill_layer(
+                                el.child(inset_pill_layer(
                                     p,
                                     px(14.),
                                     Some(sel_chip.tint),
@@ -3703,7 +3655,7 @@ impl Workspace {
                                             .py_1()
                                             .rounded_full()
                                             .shadow_sm()
-                                            .child(adaptive_pill_layer(
+                                            .child(inset_pill_layer(
                                                 p,
                                                 px(999.),
                                                 selected.then_some(sel_chip.tint),
@@ -3783,7 +3735,7 @@ impl Workspace {
                                     .id("ts-pick-upload")
                                     .relative()
                                     .overflow_hidden()
-                                    .rounded(px(16.))
+                                    .rounded(px(14.))
                                     .px_4()
                                     .py_5()
                                     .bg(p.tile())
@@ -3816,7 +3768,7 @@ impl Workspace {
                                             .items_center()
                                             .justify_center()
                                             .shadow_sm()
-                                            .child(adaptive_pill_layer(
+                                            .child(inset_pill_layer(
                                                 p,
                                                 px(999.),
                                                 None,
@@ -4175,7 +4127,7 @@ impl Workspace {
                                     .px_2p5()
                                     .py_1()
                                     .rounded_full()
-                                    .child(adaptive_pill_layer(p, px(999.), None, p.control_rim()))
+                                    .child(inset_pill_layer(p, px(999.), None, p.control_rim()))
                                     .child(
                                         div()
                                             .relative()
@@ -4196,7 +4148,7 @@ impl Workspace {
                                 .py_1()
                                 .rounded_full()
                                 .shadow_sm()
-                                .child(adaptive_pill_layer(
+                                .child(inset_pill_layer(
                                     p,
                                     px(999.),
                                     selected.then_some(sel_chip.tint),
@@ -4290,7 +4242,7 @@ impl Workspace {
                 .gap_2p5()
                 .child(
                     div()
-                        .rounded(px(12.))
+                        .rounded(px(14.))
                         .overflow_hidden()
                         .bg(rgba(0x0f121ae8))
                         .border_1()

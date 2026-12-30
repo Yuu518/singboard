@@ -273,26 +273,12 @@ pub(super) fn speedtest_action_pill(
         p.ink().opacity(0.78)
     };
     let bg = if is_busy {
-        if light_on_light {
-            rgba(0x0a84ff3d)
-        } else {
-            rgba(p.choose(0x007aff1f, 0x0a84ff29))
-        }
-    } else if light_on_light {
-        rgba(0x0e121c38)
+        rgba(p.choose(0x007aff1f, 0x0a84ff29))
     } else {
         rgba(p.choose(0xffffff33, 0xffffff14))
     };
-    let hover_bg = if light_on_light {
-        rgba(0x141a284d)
-    } else {
-        rgba(p.choose(0xffffff57, 0xffffff26))
-    };
-    let progress_bg = if light_on_light {
-        rgba(0x62afff5c)
-    } else {
-        rgba(p.choose(0x007aff40, 0x62afff57))
-    };
+    let hover_bg = rgba(p.choose(0xffffff57, 0xffffff26));
+    let progress_bg = rgba(p.choose(0x007aff40, 0x62afff57));
     let shadow = BoxShadow {
         color: rgba(p.choose(0x0000001f, 0x00000061)).into(),
         offset: point(px(0.), px(2.)),
@@ -352,7 +338,7 @@ pub(super) fn speedtest_action_pill(
                     .bg(progress_bg),
             )
         })
-        .child(crate::glass::capsule_rim_layer(p.0, 0.85))
+        .child(crate::glass::inset_rim_layer(p))
         .child(
             div()
                 .relative()
@@ -403,7 +389,7 @@ pub(super) fn card_action_pill(
             el.cursor_pointer().hover(move |s| s.bg(hover_bg))
         })
         .when(!active && disabled, |el| el.opacity(0.45))
-        .child(crate::glass::capsule_rim_layer(p.0, 0.85))
+        .child(crate::glass::inset_rim_layer(p))
         .child(
             div()
                 .relative()
@@ -464,7 +450,7 @@ impl SegmentSlider {
                     move |bounds, _, _| {
                         pre_slider.borrow_mut().track = Some(bounds);
                     },
-                    move |_, _, window, _| {
+                    move |_, _, window, cx| {
                         let mut state = paint_slider.borrow_mut();
                         let (Some(track), Some(target)) = (
                             state.track,
@@ -482,6 +468,9 @@ impl SegmentSlider {
                                     Some((std::time::Instant::now(), from_x, from_w));
                             }
                             state.active = Some(active);
+                        }
+                        if cx.reduce_motion() {
+                            state.anim = None;
                         }
                         let (cur_x, cur_w) =
                             if let Some((started, from_x, from_w)) = state.anim {
@@ -581,6 +570,16 @@ pub(super) fn segment_label(
     sel_ink: Rgba,
     p: Palette,
 ) -> Div {
+    segment_badge_label(label, count.map(|n| n.to_string().into()), selected, sel_ink, p)
+}
+
+pub(super) fn segment_badge_label(
+    label: impl Into<SharedString>,
+    badge: Option<SharedString>,
+    selected: bool,
+    sel_ink: Rgba,
+    p: Palette,
+) -> Div {
     let fg = if selected { sel_ink } else { p.ink() };
     let mut row = div()
         .flex()
@@ -596,7 +595,7 @@ pub(super) fn segment_label(
                 .text_color(fg.opacity(0.68))
         })
         .child(label.into());
-    if let Some(n) = count {
+    if let Some(badge) = badge {
         row = row.child(
             div()
                 .flex_none()
@@ -616,7 +615,7 @@ pub(super) fn segment_label(
                 .text_size(crate::theme::text_px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg.opacity(if selected { 0.78 } else { 0.48 }))
-                .child(n.to_string()),
+                .child(badge),
         );
     }
     row
@@ -692,7 +691,7 @@ pub(super) fn action_btn(
         .border_color(p.control_rim())
         .when(disabled, |d| d.opacity(0.6))
         .when(!disabled, |d| d.cursor_pointer())
-        .child(crate::glass::control_layer(p, px(999.), true))
+        .child(crate::glass::inset_layer(p, px(999.), true))
         .child(
             div()
                 .relative()
@@ -797,7 +796,7 @@ pub(super) fn picker(
     let view = cx.weak_entity();
     let change = std::rc::Rc::new(change);
     let palette = Palette::get(cx);
-    let mut dropdown = DropdownBox::new(id, label, palette);
+    let mut dropdown = DropdownBox::new(id, label, palette).inset();
     for (val, label) in options {
         let checked = val == selected;
         let change = change.clone();
@@ -1234,21 +1233,64 @@ fn font_scale_label(scale: f32) -> String {
     }
 }
 
-fn snap_tint(value: f32) -> f32 {
-    let clamped = value.clamp(0., 1.);
-    if (clamped - 0.5).abs() <= 0.012 {
-        return 0.5;
-    }
-    (clamped * 200.).round() / 200.
+fn glass_tint_pos(tint: f32) -> f32 {
+    1. - (1. - tint.clamp(0., 1.)).sqrt()
 }
 
-fn glass_tint_label(tint: f32) -> &'static str {
-    match tint {
+struct TintTrack {
+    left: Pixels,
+    width: Pixels,
+}
+
+impl TintTrack {
+    fn new(area: Bounds<Pixels>) -> Self {
+        Self {
+            left: area.origin.x,
+            width: area.size.width,
+        }
+    }
+
+    fn inset(&self) -> Pixels {
+        px(20.).min(self.width * 0.5)
+    }
+
+    fn thumb_x(&self, pos: f32) -> Pixels {
+        let inset = self.inset();
+        self.left + inset + (self.width - inset * 2.) * pos
+    }
+
+    fn tint_at(&self, x: Pixels) -> f32 {
+        let inset = self.inset();
+        let range = (self.width - inset * 2.).max(px(1.));
+        snap_tint(f32::from(x - self.left - inset) / f32::from(range))
+    }
+
+    fn fill_end(&self, pos: f32) -> Pixels {
+        match pos {
+            0. => self.left,
+            1. => self.left + self.width,
+            _ => self.thumb_x(pos),
+        }
+    }
+}
+
+fn snap_tint(pos: f32) -> f32 {
+    let clamped = pos.clamp(0., 1.);
+    let snapped = if (clamped - 0.5).abs() <= 0.012 {
+        0.5
+    } else {
+        (clamped * 200.).round() / 200.
+    };
+    snapped * (2. - snapped)
+}
+
+fn glass_tint_label(pos: f32) -> &'static str {
+    match pos {
         0. => "通透",
         0.5 => "适中",
-        1. => "模糊",
+        1. => "色调",
         value if value < 0.5 => "偏通透",
-        _ => "偏模糊",
+        _ => "偏浓",
     }
 }
 
@@ -1262,7 +1304,7 @@ fn mode_option_label(mode: &str) -> String {
 }
 
 fn section_header(title: &'static str, palette: crate::theme::Palette, cx: &App) -> Div {
-    crate::glass::backdrop_pill(title, true, palette, cx)
+    crate::glass::section_heading(title, palette, cx)
         .px_1()
         .pb_2()
         .text_xs()
@@ -1473,7 +1515,7 @@ impl Workspace {
                     .border_color(palette.control_rim())
                     .when(restart_disabled, |d| d.opacity(0.6))
                     .when(!restart_disabled, |d| d.cursor_pointer())
-                    .child(crate::glass::control_layer(palette, px(999.), true))
+                    .child(crate::glass::inset_layer(palette, px(999.), true))
                     .child(
                         div()
                             .relative()
@@ -1682,7 +1724,7 @@ impl Workspace {
                             .border_color(palette.control_rim())
                             .when(install_disabled, |d| d.opacity(0.6))
                             .when(!install_disabled, |d| d.cursor_pointer())
-                            .child(crate::glass::control_layer(palette, px(999.), true))
+                            .child(crate::glass::inset_layer(palette, px(999.), true))
                             .child(
                                 div()
                                     .relative()
@@ -2158,10 +2200,11 @@ impl Workspace {
             .clone();
         let tint_bounds = self.settings_layout.tint_bounds.clone();
         let tint_dragging = self.settings_layout.tint_drag.is_some();
+        let tint_pos = glass_tint_pos(tint);
         let tint_motion = self
             .settings_layout
             .tint_motion
-            .update(tint, tint_dragging, window, cx);
+            .update(tint_pos, tint_dragging, window, cx);
         let move_ws = cx.entity().downgrade();
         let up_ws = cx.entity().downgrade();
 
@@ -2198,7 +2241,7 @@ impl Workspace {
                                     .line_height(crate::theme::text_px(17.))
                                     .text_color(palette.muted())
                                     .child(
-                                        "作用于顶部栏、侧栏、卡片和弹窗。往左更通透，偏通透时带折射；往右底色更重、文字更易读。",
+                                        "作用于顶部栏、侧栏、卡片和弹窗。向左更通透，向右增加不透明度，提高内容和控件的对比度。",
                                     ),
                             ),
                     )
@@ -2219,19 +2262,17 @@ impl Workspace {
                                     .role(Role::Slider)
                                     .aria_label(format!(
                                         "玻璃效果 {}，{}%",
-                                        glass_tint_label(tint),
-                                        (100. * tint).round()
+                                        glass_tint_label(tint_pos),
+                                        (100. * tint_pos).round()
                                     ))
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, event: &MouseDownEvent, window, cx| {
-                                        let area = v.settings_layout.tint_bounds.get();
-                                        let left = area.origin.x + px(20.);
-                                        let range = (area.size.width - px(40.)).max(px(1.));
-                                        let thumb_x = left + range * v.glass_tint;
+                                        let track = TintTrack::new(v.settings_layout.tint_bounds.get());
+                                        let thumb_x = track.thumb_x(glass_tint_pos(v.glass_tint));
                                         if (event.position.x - thumb_x).abs() <= px(20.) {
                                             v.settings_layout.tint_drag = Some(event.position.x - thumb_x);
                                         } else {
                                             v.settings_layout.tint_drag = Some(px(0.));
-                                            v.glass_tint = snap_tint(f32::from(event.position.x - left) / f32::from(range));
+                                            v.glass_tint = track.tint_at(event.position.x);
                                         }
                                         if let Some(focus) = v.settings_layout.tint_focus.clone() {
                                             window.focus(&focus, cx);
@@ -2240,16 +2281,17 @@ impl Workspace {
                                         cx.notify();
                                     }))
                                     .capture_key_down(cx.listener(|v, event: &KeyDownEvent, window, cx| {
-                                        let value = match event.keystroke.key.as_str() {
-                                            "left" | "down" => v.glass_tint - 0.05,
-                                            "right" | "up" => v.glass_tint + 0.05,
-                                            "pageup" => v.glass_tint + 0.25,
-                                            "pagedown" => v.glass_tint - 0.25,
+                                        let pos = glass_tint_pos(v.glass_tint);
+                                        let next = match event.keystroke.key.as_str() {
+                                            "left" | "down" => pos - 0.05,
+                                            "right" | "up" => pos + 0.05,
+                                            "pageup" => pos + 0.25,
+                                            "pagedown" => pos - 0.25,
                                             "home" => 0.,
                                             "end" => 1.,
                                             _ => return,
                                         };
-                                        let value = snap_tint(value);
+                                        let value = snap_tint(next);
                                         v.glass_tint = value;
                                         if let Err(error) = crate::service::data_dir().and_then(|dir| Settings::set_glass_tint(&dir, value)) {
                                             v.message(error, true, cx);
@@ -2260,20 +2302,21 @@ impl Workspace {
                                     }))
                                     .child(canvas(|_, _, _| (), move |area, _, window, cx| {
                                         tint_bounds.set(area);
-                                        let range = (area.size.width - px(40.)).max(px(0.));
-                                        let left = area.origin.x + px(20.);
+                                        let track = TintTrack::new(area);
                                         let center = area.origin.y + area.size.height * 0.5;
-                                        let x = left + range * tint;
-                                        let track = |start, end, color| quad(Bounds::new(point(start, center - px(2.)), size(end - start, px(4.))), px(2.), color, px(0.), color, BorderStyle::default());
-                                        window.paint_quad(track(area.origin.x, area.origin.x + area.size.width, palette.fill_strong()));
-                                        window.paint_quad(track(area.origin.x, x, palette.primary_fill()));
+                                        let rail = |end, color| quad(Bounds::new(point(area.origin.x, center - px(2.)), size(end - area.origin.x, px(4.))), px(2.), color, px(0.), color, BorderStyle::default());
+                                        window.paint_quad(rail(area.origin.x + area.size.width, palette.fill_strong()));
+                                        let end = track.fill_end(tint_pos);
+                                        if end > area.origin.x {
+                                            window.paint_quad(rail(end, palette.primary_fill()));
+                                        }
                                         for tick in [0., 0.5, 1.] {
-                                            if (tint - tick).abs() >= 0.055 {
-                                                window.paint_quad(quad(Bounds::new(point(left + range * tick - px(1.75), center + px(9.)), size(px(3.5), px(3.5))), px(1.75), palette.muted().opacity(0.42), px(0.), transparent_black(), BorderStyle::default()));
+                                            if (tint_pos - tick).abs() >= 0.055 {
+                                                window.paint_quad(quad(Bounds::new(point(track.thumb_x(tick) - px(1.75), center + px(9.)), size(px(3.5), px(3.5))), px(1.75), palette.muted().opacity(0.42), px(0.), transparent_black(), BorderStyle::default()));
                                             }
                                         }
                                         crate::glass::paint_slider_thumb(
-                                            point(x, center),
+                                            point(track.thumb_x(tint_pos), center),
                                             tint_motion,
                                             palette,
                                             window,
@@ -2298,9 +2341,7 @@ impl Workspace {
                                                         cx.notify();
                                                         return;
                                                     }
-                                                    let range = (area.size.width - px(40.)).max(px(1.));
-                                                    let left = area.origin.x + px(20.);
-                                                    v.glass_tint = snap_tint(f32::from(event.position.x - grab - left) / f32::from(range));
+                                                    v.glass_tint = track.tint_at(event.position.x - grab);
                                                     cx.stop_propagation();
                                                     cx.notify();
                                                 });
@@ -2444,7 +2485,7 @@ impl Workspace {
                 "个性化",
                 format!(
                     "{} · {}",
-                    glass_tint_label(tint),
+                    glass_tint_label(tint_pos),
                     if self.custom_wallpaper {
                         "已设置背景"
                     } else {
@@ -2460,7 +2501,7 @@ impl Workspace {
             .child(setting_row(
                 "关闭到系统托盘",
                 "关闭主窗口时让面板继续在后台运行。",
-                pill_switch("set-toggle-tray", close_to_tray, palette)
+                pill_switch("set-toggle-tray", close_to_tray, true, palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Ok(dir) = crate::service::data_dir() {
                             if let Err(e) = singboard_core::settings::Settings::edit(&dir, |p| {
@@ -2480,7 +2521,7 @@ impl Workspace {
             .child(setting_row(
                 "开机启动面板",
                 "登录 Windows 后自动启动 singboard。",
-                pill_switch("set-toggle-autolaunch", auto_launch, palette)
+                pill_switch("set-toggle-autolaunch", auto_launch, true, palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match singboard_core::settings::set_auto_launch(!auto_launch) {
                             Ok(()) => {
@@ -2503,7 +2544,7 @@ impl Workspace {
             .child(setting_row(
                 "资源管理器右键发送",
                 "在文件右键菜单添加「通过 Taildrop 发送」，免启动主面板直接传输。",
-                pill_switch("set-toggle-shell-taildrop", shell_taildrop, palette)
+                pill_switch("set-toggle-shell-taildrop", shell_taildrop, true, palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match crate::taildrop_share::set_registered(!shell_taildrop) {
                             Ok(()) => {
@@ -2590,7 +2631,7 @@ impl Workspace {
                             .relative()
                             .w_full()
                             .max_w(px(420.))
-                            .rounded(px(16.))
+                            .rounded(px(18.))
                             .overflow_hidden()
                             .border_1()
                             .border_color(preview_palette.rim())
@@ -2598,9 +2639,9 @@ impl Workspace {
                             .text_color(preview_palette.ink())
                             .child(crate::glass::popover_layer(
                                 preview_palette.popover(tint),
-                                px(15.),
+                                px(17.),
                             ))
-                            .child(crate::glass::grain_layer(px(15.)))
+                            .child(crate::glass::grain_layer(px(17.)))
                             .child(
                                 div()
                                     .relative()
@@ -2634,7 +2675,7 @@ impl Workspace {
                                     )
                                     .child(
                                         div()
-                                            .rounded(px(12.))
+                                            .rounded(px(14.))
                                             .bg(preview_palette.fill())
                                             .p(px(12.))
                                             .flex()
@@ -2703,5 +2744,55 @@ impl Workspace {
             .flex_col()
             .child(self.scroll_pane("settings-scroll", content, cx))
             .when_some(font_preview, |el, overlay| el.child(overlay))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TintTrack, glass_tint_pos, px, snap_tint};
+
+    #[test]
+    fn tint_track_fills_to_the_edges_only_at_the_endpoints() {
+        let track = TintTrack { left: px(50.), width: px(240.) };
+        assert_eq!(track.thumb_x(0.), px(70.));
+        assert_eq!(track.fill_end(0.), px(50.));
+        assert_eq!(track.fill_end(0.25), px(120.));
+        assert_eq!(track.fill_end(0.5), px(170.));
+        assert_eq!(track.thumb_x(1.), px(270.));
+        assert_eq!(track.fill_end(1.), px(290.));
+        for i in 0..=200 {
+            let pos = i as f32 / 200.;
+            assert_eq!(track.tint_at(track.fill_end(pos)), snap_tint(pos));
+        }
+    }
+
+    #[test]
+    fn glass_slider_eases_tint_after_snapping_the_position() {
+        for (pos, tint) in [
+            (-0.1, 0.),
+            (0., 0.),
+            (0.25, 0.4375),
+            (0.49, 0.75),
+            (0.5, 0.75),
+            (0.51, 0.75),
+            (0.75, 0.9375),
+            (1., 1.),
+            (1.1, 1.),
+        ] {
+            assert_eq!(snap_tint(pos), tint);
+        }
+    }
+
+    #[test]
+    fn glass_slider_restores_saved_tints_and_tracks_the_full_range() {
+        assert!((glass_tint_pos(0.25) - 0.1339746).abs() < 0.00001);
+        assert!((glass_tint_pos(0.5) - 0.2928932).abs() < 0.00001);
+        for i in 0..=200 {
+            let pos = i as f32 / 200.;
+            let snapped = if (pos - 0.5).abs() <= 0.012 { 0.5 } else { pos };
+            let tint = snap_tint(pos);
+            assert!((glass_tint_pos(tint) - snapped).abs() < 0.00001);
+            assert_eq!(snap_tint(glass_tint_pos(tint)), tint);
+        }
     }
 }

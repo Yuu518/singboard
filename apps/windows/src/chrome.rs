@@ -98,7 +98,7 @@ impl Overview {
         let target = ws.header_scroll_progress();
         let dt = self.title_tick.elapsed().as_secs_f32().min(0.05);
         self.title_tick = std::time::Instant::now();
-        let blend = 1. - (-16. * dt).exp();
+        let blend = if cx.reduce_motion() { 1. } else { 1. - (-16. * dt).exp() };
         self.title_opacity += (target - self.title_opacity) * blend;
         if (target - self.title_opacity).abs() > 0.002 {
             window.request_animation_frame();
@@ -124,22 +124,24 @@ impl Overview {
         } else {
             (palette.warning_dot(), palette.warning_soft())
         };
+        let sidebar_radius = px(26.);
+        let inner = sidebar_radius - px(1.);
         let mut sidebar = div()
             .absolute()
             .top(px(8.))
             .bottom(px(8.))
             .left(px(8.))
             .w(px(208.))
-            .rounded(px(22.))
+            .rounded(sidebar_radius)
             .overflow_hidden()
             .border_1()
-            .border_color(palette.rim())
-            .shadow(crate::glass::float_shadows(palette.0))
+            .border_color(palette.card_rim())
+            .shadow(crate::glass::card_shadows(palette))
             .flex()
             .flex_col()
             .text_color(palette.ink())
-            .child(crate::glass::floating_layer(palette.floating(tint), px(21.), 0.38))
-            .child(crate::glass::grain_layer(px(21.)))
+            .child(crate::glass::floating_layer(palette.floating(tint), inner, 0.38))
+            .child(crate::glass::grain_layer(inner))
             .child(
                 div()
                     .h(px(48.))
@@ -153,7 +155,9 @@ impl Overview {
                         div()
                             .text_size(crate::theme::text_px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("singboard"),
+                            .child(crate::glass::sidebar_label("brand", palette, |p| {
+                                div().text_color(p.ink()).child("singboard")
+                            })),
                     ),
             );
         let has_tailscale = ws.has_tailscale_endpoints();
@@ -217,14 +221,14 @@ impl Overview {
                     .right(px(8.))
                     .top(px(pill_top))
                     .h(px(pill_h))
-                    .rounded(px(12.))
+                    .rounded(px(14.))
                     .overflow_hidden()
                     .child(crate::glass::nav_pill_layer(
                         nav_sel.bg,
                         nav_sel.border,
                         px(12.),
                         speed,
-                        palette.0,
+                        palette.dark_mix(),
                     )),
             );
         for (i, page, label) in visible_pages {
@@ -239,7 +243,7 @@ impl Overview {
                     .gap(px(8.))
                     .px_3()
                     .h(crate::theme::text_px(35.))
-                    .rounded(px(12.))
+                    .rounded(px(14.))
                     .text_size(crate::theme::text_px(13.))
                     .cursor_pointer()
                     .when(selected, |item| {
@@ -248,30 +252,33 @@ impl Overview {
                     })
                     .when(!selected, |item| item.hover(|s| s.bg(palette.hover())))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                svg()
-                                    .path(match page {
-                                        super::workspace::Page::Overview => "overview",
-                                        super::workspace::Page::Proxies => "proxies",
-                                        super::workspace::Page::Connections => "connections",
-                                        super::workspace::Page::Logs => "logs",
-                                        super::workspace::Page::Rules => "rules",
-                                        super::workspace::Page::Tailscale => "tailscale",
-                                        super::workspace::Page::Config => "config",
-                                        super::workspace::Page::Settings => "settings",
-                                    })
-                                    .size(px(18.))
-                                    .text_color(if selected {
-                                        nav_sel.ink
-                                    } else {
-                                        palette.muted()
-                                    }),
-                            )
-                            .child(label),
+                        crate::glass::sidebar_label(("nav-copy", i), palette, move |p| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .text_color(if selected { nav_sel.ink } else { p.ink() })
+                                .child(
+                                    svg()
+                                        .path(match page {
+                                            super::workspace::Page::Overview => "overview",
+                                            super::workspace::Page::Proxies => "proxies",
+                                            super::workspace::Page::Connections => "connections",
+                                            super::workspace::Page::Logs => "logs",
+                                            super::workspace::Page::Rules => "rules",
+                                            super::workspace::Page::Tailscale => "tailscale",
+                                            super::workspace::Page::Config => "config",
+                                            super::workspace::Page::Settings => "settings",
+                                        })
+                                        .size(px(18.))
+                                        .text_color(if selected {
+                                            nav_sel.ink
+                                        } else {
+                                            p.muted()
+                                        }),
+                                )
+                                .child(label)
+                        }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.workspace.update(cx, |state, cx| state.open(page, cx));
@@ -280,7 +287,7 @@ impl Overview {
             );
         }
         let pill_mix = (1. - tint.clamp(0., 1.)).clamp(0., 1.);
-        let dark_pill = palette.uses_light_ink();
+        let dark_pill = palette.0;
         let pill_bg = if dark_pill {
             Rgba {
                 r: 1.,
@@ -375,7 +382,9 @@ impl Overview {
                             .justify_center()
                             .child(div().size(px(8.)).rounded_full().bg(dot_color)),
                     )
-                    .child(div().min_w_0().truncate().text_color(palette.ink()).child(status_label))
+                    .child(crate::glass::sidebar_label("status", palette, move |p| {
+                        div().min_w_0().truncate().text_color(p.ink()).child(status_label)
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let action = if local_running { "stop" } else { "start" };
                         this.workspace.update(cx, |state, cx| {
@@ -388,6 +397,7 @@ impl Overview {
                     })),
             ),
         );
+        let palette = crate::glass::toolbar_palette(palette, cx);
         let mut bar = div()
             .absolute()
             .left(px(216.))
@@ -409,7 +419,7 @@ impl Overview {
                     .when(opacity > 0.01, |el| {
                         el.child(
                             crate::glass::backdrop_title_pill(page_title, palette, cx)
-                                .mt(px(6. * (1. - opacity)))
+                                .mt(px(if cx.reduce_motion() { 0. } else { 6. * (1. - opacity) }))
                                 .opacity(opacity)
                                 .text_size(crate::theme::text_px(15.))
                                 .font_weight(FontWeight::SEMIBOLD),

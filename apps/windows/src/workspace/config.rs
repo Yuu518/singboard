@@ -1029,7 +1029,7 @@ impl Workspace {
                 .border_1()
                 .border_color(p.rim())
                 .shadow(crate::glass::modal_shadows(p.0))
-                .child(crate::glass::floating_layer(p.popover(tint), px(21.), 0.54))
+                .child(crate::glass::popover_layer(p.popover(tint), px(21.)))
                 .child(crate::glass::grain_layer(px(21.)))
                 .p_5()
                 .flex()
@@ -1112,7 +1112,7 @@ impl Workspace {
                                             .bg(p.fill())
                                             .border_1()
                                             .border_color(p.control_rim())
-                                            .child(crate::glass::control_layer(p, px(999.), true))
+                                            .child(crate::glass::inset_layer(p, px(999.), true))
                                             .child(
                                                 div()
                                                     .relative()
@@ -1344,7 +1344,7 @@ impl Workspace {
                                                 .bg(p.fill())
                                                 .border_1()
                                                 .border_color(p.control_rim())
-                                                .child(crate::glass::control_layer(p, px(999.), true))
+                                                .child(crate::glass::inset_layer(p, px(999.), true))
                                                 .child(
                                                     div()
                                                         .relative()
@@ -1531,7 +1531,9 @@ impl Workspace {
         let has_no_active = !profiles.is_empty() && !profiles.iter().any(|p| p.id == active_id);
         let owner = cx.weak_entity();
 
-        let glass_action = |id: &'static str, label: &'static str| {
+        let tools = crate::glass::toolbar_palette(palette, cx);
+        let glass_action = |id: &'static str, label: &'static str, inset: bool| {
+            let palette = if inset { palette } else { tools };
             div()
                 .id(id)
                 .relative()
@@ -1542,7 +1544,13 @@ impl Workspace {
                 .border_1()
                 .border_color(palette.control_rim())
                 .shadow_sm()
-                .child(crate::glass::control_layer(palette, px(999.), true))
+                .map(|el| {
+                    if inset {
+                        el.child(crate::glass::inset_layer(palette, px(999.), true))
+                    } else {
+                        el.child(crate::glass::control_layer(palette, px(999.), true))
+                    }
+                })
                 .child(
                     div()
                         .relative()
@@ -1575,12 +1583,12 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(glass_action("cfg-add-local", "添加本地配置").on_click(
+                        .child(glass_action("cfg-add-local", "添加本地配置", false).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.open_add_local_dialog(window, cx);
                             }),
                         ))
-                        .child(glass_action("cfg-add-remote", "添加远程配置").on_click(
+                        .child(glass_action("cfg-add-remote", "添加远程配置", false).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.open_add_remote_dialog(window, cx);
                             }),
@@ -1638,7 +1646,7 @@ impl Workspace {
                     .bg(palette.fill())
                     .border_1()
                     .border_color(palette.control_rim())
-                    .child(crate::glass::control_layer(palette, px(999.), true))
+                    .child(crate::glass::inset_layer(palette, px(999.), true))
                     .child(
                         div()
                             .relative()
@@ -1907,12 +1915,12 @@ impl Workspace {
                         div()
                             .flex()
                             .gap_2()
-                            .child(glass_action("cfg-empty-local", "添加本地配置").on_click(
+                            .child(glass_action("cfg-empty-local", "添加本地配置", true).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.open_add_local_dialog(window, cx);
                                 }),
                             ))
-                            .child(glass_action("cfg-empty-remote", "添加远程配置").on_click(
+                            .child(glass_action("cfg-empty-remote", "添加远程配置", true).on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.open_add_remote_dialog(window, cx);
                                 }),

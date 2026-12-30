@@ -51,11 +51,10 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn logs_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn logs_page(&mut self, cx: &mut Context<Self>) -> Div {
         let palette = crate::theme::Palette::get(cx);
         let translucent = true;
         let tint = self.glass_tint;
-        let narrow = f32::from(window.viewport_size().width) < 640.;
 
         let live = self.log_status == "已连接";
         if !self.log_scroll_bound {
@@ -154,25 +153,27 @@ impl Workspace {
             format!("{} / {}", format_num(shown_lines), format_num(total_lines))
         };
 
+        let tools = crate::glass::toolbar_palette(palette, cx);
         let effective_level = self.effective_log_level();
         let level_filtered = effective_level != self.core_level;
-        let level_label = if self.log_level == 0 {
-            format!("跟随核心（{}）", self.core_level)
-        } else {
-            LEVELS[self.log_level].to_owned()
+        let level_dot = match effective_level.as_str() {
+            "error" | "fatal" | "panic" => tools.danger_fill(),
+            "warn" => tools.warning_dot(),
+            "info" => tools.accent(),
+            _ => tools.muted(),
         };
 
         let selected_level = self.log_level;
         let core_lvl = self.core_level.clone();
         let view_weak = cx.weak_entity();
-        let mut level_picker = DropdownBox::new("logs-level", level_label, palette)
-            .anchor(if narrow {
-                Anchor::TopRight
-            } else {
-                Anchor::TopLeft
-            })
-            .min_width(px(138.))
-            .gap(px(8.));
+        let mut level_picker = DropdownBox::new("logs-level", effective_level.clone(), tools)
+            .embedded()
+            .dot(level_dot)
+            .padding_x(px(11.))
+            .gap(px(7.));
+        if self.log_level == 0 {
+            level_picker = level_picker.hint("跟随核心");
+        }
         for (idx, name) in LEVELS.iter().enumerate() {
             let label = if idx == 0 {
                 format!("跟随核心（{core_lvl}）")
@@ -208,102 +209,57 @@ impl Workspace {
             );
 
         let clear_disabled = total_lines == 0 && !paused;
+        let clear_ink = if clear_disabled {
+            tools.muted().opacity(0.55)
+        } else {
+            tools.ink()
+        };
         let actions_block = div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_2()
             .child(
-                playback_button("logs-pause", paused, false, palette, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.apply(Action::Pause, cx))),
+                action_capsule(tools).w(crate::theme::text_px(32.)).child(
+                    playback_button("logs-pause", paused, false, tools, cx)
+                        .on_click(cx.listener(|this, _, _, cx| this.apply(Action::Pause, cx))),
+                ),
             )
             .child(
-                div()
-                    .id("logs-clear")
-                    .relative()
-                    .overflow_hidden()
-                    .h(crate::theme::text_px(32.))
-                    .rounded_full()
-                    .bg(palette.fill())
-                    .border_1()
-                    .border_color(palette.control_rim())
-                    .when(!clear_disabled, |d| d.cursor_pointer().shadow_sm())
-                    .when(clear_disabled, |d| d.opacity(0.55))
-                    .child(crate::glass::control_layer(palette, px(999.), true))
+                action_capsule(tools)
+                    .child(level_picker)
+                    .child(capsule_divider(tools))
                     .child(
-                        div()
-                            .relative()
-                            .h_full()
-                            .px_3()
-                            .rounded_full()
-                            .when(!clear_disabled, |d| d.hover(|s| s.bg(palette.fill_strong())))
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if clear_disabled {
-                                palette.muted()
-                            } else {
-                                palette.ink()
-                            })
-                            .child("清空"),
-                    )
-                    .when(!clear_disabled, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| this.apply(Action::Clear, cx)))
-                    }),
+                        capsule_action("logs-clear", "清空", clear_ink).when(
+                            !clear_disabled,
+                            |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(tools.fill_strong()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply(Action::Clear, cx)
+                                    }))
+                            },
+                        ),
+                    ),
             );
 
-        let toolbar = if narrow {
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(title_block)
-                        .child(actions_block),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().children(self.filter.clone()))
-                        .child(div().flex_none().max_w(px(176.)).child(level_picker)),
-                )
-        } else {
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(title_block)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(level_picker)
-                                .child(actions_block),
-                        ),
-                )
-                .child(div().w_full().children(self.filter.clone()))
-        };
+        let toolbar = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(title_block)
+                    .child(actions_block),
+            )
+            .child(div().w_full().children(self.filter.clone()));
 
         let banner = if paused {
             Some(
@@ -603,6 +559,7 @@ impl Workspace {
             }
         } else {
             let entity = cx.entity();
+            let fades = self.log_row_fades(rows.len(), log_row_h, 6., cx);
             let list_el = list(self.log_list.clone(), move |idx, window, cx| {
                 let p = crate::theme::Palette::get(cx);
                 let this = entity.read(cx);
@@ -613,8 +570,13 @@ impl Workspace {
                 let Some(entry) = source.get(src_idx) else {
                     return div().into_any_element();
                 };
+                let edge = fades
+                    .iter()
+                    .find(|row| row.0 == idx)
+                    .map_or(1., |row| row.1);
                 if entry.marker {
                     return div()
+                        .opacity(edge)
                         .w_full()
                         .h(px(log_row_h))
                         .px(px(14.))
@@ -644,6 +606,7 @@ impl Workspace {
                 let entity_click = entity.clone();
                 div()
                     .id(("log-row", seq))
+                    .opacity(edge)
                     .w_full()
                     .px(px(14.))
                     .flex()
@@ -749,7 +712,7 @@ impl Workspace {
                         .border_1()
                         .border_color(palette.control_rim())
                         .shadow_md()
-                        .child(crate::glass::control_layer(palette, px(999.), true))
+                        .child(crate::glass::inset_layer(palette, px(999.), true))
                         .child(
                             div()
                                 .relative()

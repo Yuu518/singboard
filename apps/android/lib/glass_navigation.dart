@@ -138,7 +138,13 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     _last = elapsed;
     final prior = _position.value;
     final still = MediaQuery.disableAnimationsOf(context);
-    _position.step(dt);
+    if (still) {
+      _press.target = _glow.target = _offset.target = 0;
+      _scaleX.target = _scaleY.target = 1;
+      _position.snap();
+    } else {
+      _position.step(dt);
+    }
     _speed.target =
         !still && (_pointer != null || _releasing || _externalPage != null)
         ? (_position.value - prior) / dt / math.max(1, widget.items.length - 1)
@@ -222,8 +228,16 @@ class _GlassBottomNavState extends State<GlassBottomNav>
     super.dispose();
   }
 
+  final _barKey = GlobalKey();
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => GlassControlBuilder(
+    boundsKey: _barKey,
+    sampleContent: false,
+    builder: _buildBar,
+  );
+
+  Widget _buildBar(BuildContext context) {
     final c = SingboardColors.of(context), scope = GlassScope.of(context);
     final inset = MediaQuery.viewPaddingOf(context);
     final margin = MediaQuery.sizeOf(context).width < 360
@@ -291,6 +305,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 460),
           child: LayoutBuilder(
+            key: _barKey,
             builder: (_, constraints) {
               final width = constraints.maxWidth,
                   tabWidth = (width - 8) / math.max(1, widget.items.length);
@@ -326,11 +341,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                   (2 * box.center.dx / math.max(1.0, width) - 1 + .32 * flow)
                       .clamp(-1.0, 1.0);
               final pillSurface = ColoredBox(
-                color: Color.lerp(
-                  navSel.bg,
-                  Colors.white.withValues(alpha: c.dark ? .04 : .07),
-                  press,
-                )!,
+                color: navSel.bg,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
@@ -368,7 +379,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                   final still = MediaQuery.disableAnimationsOf(context);
                   _scaleX.target = still ? 1.0 : 1.24;
                   _scaleY.target = still ? 1.0 : 1.32;
-                  _glow.target = _press.target = 1;
+                  _glow.target = _press.target = still ? 0 : 1;
                   _animate();
                 },
                 onPointerMove: (e) {
@@ -388,7 +399,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                     HapticFeedback.selectionClick();
                     _triggerBounce(snapped, 5.5);
                   }
-                  _offset.target = _offset.value + dx;
+                  _offset.target = MediaQuery.disableAnimationsOf(context) ? 0 : _offset.value + dx;
                   _offset.snap();
                   _animate();
                 },
@@ -425,23 +436,25 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                   amount: 9.6,
                                   spread: 0.055,
                                   depth: 0.28,
-                                  contrast: 0.38,
+                                  contrast: 0.22,
+                                  wash: barSurface,
                                   lightShift: lightShift,
                                   child: CustomPaint(
-                                    foregroundPainter: _GlassRimPainter(
-                                      radius: barR,
-                                      dark: c.dark,
-                                      darkMix: scope.darkMix,
-                                      floating: true,
-                                      specular: _glassOptics(scope.tint).specular,
-                                      lightShift: lightShift,
-                                    ),
+                                    foregroundPainter: ui.ImageFilter.isShaderFilterSupported && !scope.highContrast
+                                        ? null
+                                        : _GlassRimPainter(
+                                            radius: barR,
+                                            dark: c.dark,
+                                            darkMix: scope.darkMix,
+                                            floating: true,
+                                            specular: _glassOptics(scope.tint).specular,
+                                            lightShift: lightShift,
+                                          ),
                                     child: Stack(
                                       fit: StackFit.expand,
                                       children: [
                                         DecoratedBox(
                                           decoration: BoxDecoration(
-                                            color: barSurface,
                                             image: scope.grain,
                                             borderRadius: BorderRadius.circular(
                                               barR,
@@ -474,14 +487,6 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                               ),
                             ),
                           ),
-                          Positioned.fill(
-                            child: ExcludeSemantics(
-                              child: ClipPath(
-                                clipper: _NavPillClip(pill, outside: true),
-                                child: row(false),
-                              ),
-                            ),
-                          ),
                           Positioned.fromRect(
                             rect: box,
                             child: CustomPaint(
@@ -501,23 +506,6 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                 child: Stack(
                                   clipBehavior: Clip.none,
                                   children: [
-                                    Positioned.fill(child: pillSurface),
-                                    Positioned(
-                                      left: -box.left,
-                                      top: -box.top,
-                                      width: width,
-                                      height: barH,
-                                      child: ExcludeSemantics(
-                                        child: Transform.scale(
-                                          scale: 1.0 + 0.035 * press,
-                                          origin: Offset(
-                                            box.center.dx - width * .5,
-                                            box.center.dy - barH * .5,
-                                          ),
-                                          child: row(true),
-                                        ),
-                                      ),
-                                    ),
                                     if (press > 0.005)
                                       Positioned.fill(
                                         child: IgnorePointer(
@@ -564,6 +552,7 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                                           ),
                                         ),
                                       ),
+                                    Positioned.fill(child: pillSurface),
                                     if (press > 0.005)
                                       Positioned.fill(
                                         child: IgnorePointer(
@@ -589,6 +578,15 @@ class _GlassBottomNavState extends State<GlassBottomNav>
                               ),
                             ),
                           ),
+                          for (final selected in const [false, true])
+                            Positioned.fill(
+                              child: ExcludeSemantics(
+                                child: ClipPath(
+                                  clipper: _NavPillClip(pill, outside: !selected),
+                                  child: row(selected),
+                                ),
+                              ),
+                            ),
                           Positioned.fill(
                             child: Padding(
                               padding: const EdgeInsets.all(4),

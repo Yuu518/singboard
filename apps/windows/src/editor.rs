@@ -755,22 +755,10 @@ impl Render for Editor {
                 )
             });
 
-        let editor_card = div()
-            .relative()
+        let editor_card = crate::workspace::glass_card(palette, true, tint)
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(18.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(palette.rim())
-            .shadow(crate::glass::card_shadows(palette.0))
-            .child(crate::glass::card_layer(
-                palette.card_tinted(true, tint),
-                px(17.),
-                0.44,
-            ))
-            .child(crate::glass::grain_layer(px(17.)))
             .child(
                 div()
                     .relative()
@@ -794,7 +782,7 @@ impl Render for Editor {
                             .flex_1()
                             .min_h(px(160.))
                             .w_full()
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .overflow_hidden()
                             .bg(if palette.0 {
                                 rgba(0x10131e58)

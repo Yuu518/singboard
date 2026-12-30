@@ -154,7 +154,95 @@ pub(super) fn nearest_target(
     ((next - current_y).abs() >= 1.0).then_some(next)
 }
 
+const ROW_FADE_MAX: f32 = 80.;
+
+fn row_edge_opacity(top: f32, height: f32, viewport: f32) -> f32 {
+    if height <= 0. || viewport <= 0. {
+        return 1.;
+    }
+    let visible = (top + height).min(viewport) - top.max(0.);
+    smoothstep(0., 1., visible / height.min(ROW_FADE_MAX).min(viewport))
+}
+
+fn faded_rows(
+    start: usize,
+    top: f32,
+    count: usize,
+    viewport: f32,
+    height: impl Fn(usize) -> f32,
+) -> Vec<(usize, f32)> {
+    let mut rows = Vec::new();
+    let mut y = top;
+    for ix in start..count {
+        if y >= viewport {
+            break;
+        }
+        let row = height(ix);
+        let opacity = row_edge_opacity(y, row, viewport);
+        if opacity < 1. {
+            rows.push((ix, opacity));
+        }
+        y += row;
+    }
+    rows
+}
+
+pub(super) fn list_row_opacity(
+    scroll: &UniformListScrollHandle,
+    ix: usize,
+    row_height: f32,
+    cx: &App,
+) -> f32 {
+    if cx.global::<crate::theme::Appearance>().accessibility.high_contrast {
+        return 1.;
+    }
+    let state = scroll.0.borrow();
+    let handle = &state.base_handle;
+    row_edge_opacity(
+        ix as f32 * row_height + f32::from(handle.offset().y),
+        row_height,
+        f32::from(handle.bounds().size.height),
+    )
+}
+
 impl Workspace {
+    pub(super) fn log_row_fades(
+        &self,
+        count: usize,
+        row_height: f32,
+        padding: f32,
+        cx: &App,
+    ) -> Vec<(usize, f32)> {
+        let viewport = f32::from(self.log_list.viewport_bounds().size.height);
+        if viewport <= 0.
+            || cx.global::<crate::theme::Appearance>().accessibility.high_contrast
+        {
+            return Vec::new();
+        }
+        let height = |ix: usize| {
+            self.log_list
+                .bounds_for_item(ix)
+                .map_or(row_height, |b| f32::from(b.size.height))
+        };
+        if self.log_list.is_following_tail() {
+            let mut start = count;
+            let mut top = viewport - padding;
+            while start > 0 && top > 0. {
+                start -= 1;
+                top -= height(start);
+            }
+            return faded_rows(start, top.min(padding), count, viewport, height);
+        }
+        let scroll = self.log_list.logical_scroll_top();
+        faded_rows(
+            scroll.item_ix,
+            padding - f32::from(scroll.offset_in_item),
+            count,
+            viewport,
+            height,
+        )
+    }
+
     fn scroll_metrics(&self, kind: ScrollTarget) -> Option<(f32, f32)> {
         match kind {
             ScrollTarget::Page => Some((
@@ -308,7 +396,7 @@ impl Workspace {
         if done {
             self.scroll_motion = None;
         } else {
-            window.request_animation_frame();
+            window.request_scroll_animation_frame();
         }
     }
 
@@ -479,6 +567,11 @@ impl Workspace {
                             .child(body),
                     ),
             )
+            .child(crate::glass::page_edge_layer(
+                -f32::from(self.page_scroll.offset().y),
+                crate::theme::Palette::get(cx),
+                cx,
+            ))
             .child(
                 div()
                     .absolute()
@@ -491,9 +584,25 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_OVERSCROLL, WHEEL_OMEGA, damped_overscroll, ease_ios, ease_spring_pop, nearest_target,
-        smoothstep, step_spring,
+        MAX_OVERSCROLL, WHEEL_OMEGA, damped_overscroll, ease_ios, ease_spring_pop, faded_rows,
+        nearest_target, row_edge_opacity, smoothstep, step_spring,
     };
+
+    #[test]
+    fn only_rows_cut_by_the_list_edge_fade() {
+        assert_eq!(faded_rows(0, 0., 10, 100., |_| 25.), vec![]);
+        let faded = faded_rows(2, -10., 20, 100., |_| 25.);
+        assert_eq!(faded.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2, 6]);
+        assert!(faded.iter().all(|r| r.1 > 0. && r.1 < 1.));
+        assert_eq!(faded_rows(8, 60., 10, 100., |_| 20.), vec![]);
+        assert_eq!(row_edge_opacity(-25., 25., 100.), 0.);
+        assert_eq!(row_edge_opacity(0., 25., 0.), 1.);
+        assert_eq!(row_edge_opacity(-100., 400., 300.), 1.);
+        let fades: Vec<f32> = (0..=25)
+            .map(|cut| row_edge_opacity(-(cut as f32), 25., 100.))
+            .collect();
+        assert!(fades.windows(2).all(|w| w[1] < w[0]));
+    }
 
     #[test]
     fn nearest_scroll_never_moves_visible_items_and_uses_minimal_delta() {

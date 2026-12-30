@@ -65,6 +65,7 @@ class _BackdropToneFilterState extends State<_BackdropToneFilter> {
   @override
   Widget build(BuildContext context) {
     final dm = widget.darkMix.clamp(0.0, 1.0);
+    if (dm <= 0.001) return widget.child;
     if (ui.ImageFilter.isShaderFilterSupported) {
       _ensureShader();
       final shader = _shader;
@@ -79,9 +80,9 @@ class _BackdropToneFilterState extends State<_BackdropToneFilter> {
     double lerp(double a, double b) => a + (b - a) * dm;
     return ColorFiltered(
       colorFilter: ColorFilter.matrix([
-        lerp(0.91, 0.68), 0.0, 0.0, 0, lerp(22.95, 0.0),
-        0.0, lerp(0.91, 0.68), 0.0, 0, lerp(22.95, 0.0),
-        0.0, 0.0, lerp(0.91, 0.68), 0, lerp(22.95, 0.0),
+        lerp(1.0, 0.68), 0.0, 0.0, 0, 0,
+        0.0, lerp(1.0, 0.68), 0.0, 0, 0,
+        0.0, 0.0, lerp(1.0, 0.68), 0, 0,
         0, 0, 0, 1, 0,
       ]),
       child: widget.child,
@@ -93,12 +94,14 @@ class GlassEnvironment extends StatefulWidget {
   final double tint;
   final String? wallpaperPath;
   final int wallpaperRevision;
+  final bool highContrast;
   final Widget child;
   const GlassEnvironment({
     super.key,
     required this.tint,
     required this.wallpaperPath,
     required this.wallpaperRevision,
+    this.highContrast = false,
     required this.child,
   });
 
@@ -107,14 +110,29 @@ class GlassEnvironment extends StatefulWidget {
 }
 
 class _GlassEnvironmentState extends State<GlassEnvironment>
-    with SingleTickerProviderStateMixin {
-  bool _lightConflict = false, _darkConflict = false;
-  bool _lightBusy = false, _darkBusy = false;
-  bool? _lightInkLight, _darkInkLight;
+    with TickerProviderStateMixin {
+  final _light = ValueNotifier<_GlassLight>((position: Offset.zero, strength: 0));
+  int? _lightPointer;
+  Offset _lightPosition = Offset.zero;
+  late final AnimationController _lightFade = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 110),
+    reverseDuration: const Duration(milliseconds: 220),
+  )..addListener(_updateLight);
+
+  void _updateLight() {
+    _light.value = (position: _lightPosition, strength: _lightFade.value);
+  }
+
+  void _releaseLight(PointerEvent event) {
+    if (_lightPointer != event.pointer) return;
+    _lightPointer = null;
+    _lightFade.reverse();
+  }
+
+  Color? _lightInkSample;
   Color? _lightInkColor, _darkInkColor;
-  Color? _lightModalInkColor, _darkModalInkColor;
-  bool? _lightToneLight, _darkToneLight;
-  bool? _lightHeaderToneLight, _darkHeaderToneLight;
+  Color? _lightModalInkColor;
   Color? _lightNavRgb, _darkNavRgb;
   List<int>? _defaultLightSample;
   List<int>? _defaultDarkSample;
@@ -158,6 +176,10 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _lightPointer = null;
+      _lightFade.value = 0;
+    }
     final nextDark = Theme.of(context).brightness == Brightness.dark;
     if (!_themeInitialized) {
       _themeInitialized = true;
@@ -195,6 +217,8 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
   @override
   void dispose() {
     _revision++;
+    _lightFade.dispose();
+    _light.dispose();
     _themeAnim.dispose();
     _disposeLater(_sourceImage);
     _disposeLater(_lightTonedImage);
@@ -360,12 +384,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
                         0, 0, 0.68, 0, 0,
                         0, 0, 0, 1, 0,
                       ])
-                    : const ColorFilter.matrix([
-                        0.91, 0, 0, 0, 22.95,
-                        0, 0.91, 0, 0, 22.95,
-                        0, 0, 0.91, 0, 22.95,
-                        0, 0, 0, 1, 0,
-                      ]),
+                    : null,
             );
           }
         } else {
@@ -420,13 +439,9 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
 
   Future<void> _sample() async {
     final revision = ++_revision, path = widget.wallpaperPath;
-    _lightConflict = _darkConflict = false;
-    _lightBusy = _darkBusy = false;
-    _lightInkLight = _darkInkLight = null;
+    _lightInkSample = null;
     _lightInkColor = _darkInkColor = null;
-    _lightModalInkColor = _darkModalInkColor = null;
-    _lightToneLight = _darkToneLight = null;
-    _lightHeaderToneLight = _darkHeaderToneLight = null;
+    _lightModalInkColor = null;
     _lightNavRgb = _darkNavRgb = null;
     if (path == null || path.isEmpty) {
       final oldSource = _sourceImage;
@@ -480,70 +495,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
         decodedSource.dispose();
         return;
       }
-      ({double mean, double stdDev, double p20, double p80, double headerMean})
-      analyze(bool darkMode) {
-        double lin(double v) => v <= .04045
-            ? v / 12.92
-            : math.pow((v + .055) / 1.055, 2.4).toDouble();
-
-        final w = image!.width, h = image.height;
-        final total = w * h;
-        final lumas = <double>[];
-        var sum = 0.0;
-        final hx1 = (w * 65 ~/ 100).clamp(1, w);
-        final hy0 = (h * 6 ~/ 100).clamp(0, h - 1);
-        final hy1 = (h * 24 ~/ 100).clamp(hy0 + 1, h);
-        var headerSum = 0.0;
-        var headerCount = 0;
-        for (var y = 0; y < h; y++) {
-          for (var x = 0; x < w; x++) {
-            final idx = (y * w + x) * 4;
-            if (idx + 2 >= bytes.lengthInBytes) continue;
-            final sr = bytes.getUint8(idx) / 255.0;
-            final sg = bytes.getUint8(idx + 1) / 255.0;
-            final sb = bytes.getUint8(idx + 2) / 255.0;
-            final (r, g, b) = darkMode
-                ? _nightToneMap(sr, sg, sb)
-                : (sr * 0.91 + 0.09, sg * 0.91 + 0.09, sb * 0.91 + 0.09);
-            final l = .2126 * lin(r) + .7152 * lin(g) + .0722 * lin(b);
-            lumas.add(l);
-            sum += l;
-            if (x < hx1 && y >= hy0 && y < hy1) {
-              headerSum += l;
-              headerCount++;
-            }
-          }
-        }
-        if (lumas.isEmpty || total == 0) {
-          final fallback = darkMode ? 0.0 : 1.0;
-          return (
-            mean: fallback,
-            stdDev: 0.0,
-            p20: fallback,
-            p80: fallback,
-            headerMean: fallback,
-          );
-        }
-        final mean = sum / lumas.length;
-        var sq = 0.0;
-        for (final l in lumas) {
-          final d = l - mean;
-          sq += d * d;
-        }
-        final stdDev = math.sqrt(sq / lumas.length);
-        lumas.sort();
-        final p20 = lumas[(lumas.length * 20 ~/ 100).clamp(0, lumas.length - 1)];
-        final p80 = lumas[(lumas.length * 80 ~/ 100).clamp(0, lumas.length - 1)];
-        final headerMean = headerCount > 0 ? headerSum / headerCount : mean;
-        return (
-          mean: mean,
-          stdDev: stdDev,
-          p20: p20,
-          p80: p80,
-          headerMean: headerMean,
-        );
-      }
-
       Color sampleBottom(bool darkMode) {
         final w = image!.width, h = image.height;
         final x0 = (w * 10 ~/ 100).clamp(0, w - 1);
@@ -560,7 +511,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
             final b0 = bytes.getUint8(idx + 2) / 255.0;
             final (r, g, b) = darkMode
                 ? _nightToneMap(r0, g0, b0)
-                : (r0 * 0.91 + 0.09, g0 * 0.91 + 0.09, b0 * 0.91 + 0.09);
+                : (r0, g0, b0);
             sr += r * 255.0;
             sg += g * 255.0;
             sb += b * 255.0;
@@ -585,8 +536,6 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       );
       final sampleW = image.width;
       final sampleH = image.height;
-      final light = analyze(false);
-      final dark = analyze(true);
       final lightInk = _computeAdaptiveInk(sampleBytes, sampleW, sampleH, false);
       final darkInk = _computeAdaptiveInk(sampleBytes, sampleW, sampleH, true);
       final lightNav = sampleBottom(false);
@@ -605,26 +554,10 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       _disposeLater(oldLightToned);
       _disposeLater(oldDarkToned);
       setState(() {
-        _lightConflict = light.mean <= .179;
-        _darkConflict = dark.mean > .179;
-        _lightInkLight = lightInk.light;
-        _darkInkLight = darkInk.light;
+        _lightInkSample = lightInk.sample;
         _lightInkColor = lightInk.color;
         _darkInkColor = darkInk.color;
         _lightModalInkColor = lightInk.modalColor;
-        _darkModalInkColor = darkInk.modalColor;
-        _lightToneLight = light.mean > .179;
-        _darkToneLight = dark.mean > .179;
-        _lightHeaderToneLight = light.headerMean > .179;
-        _darkHeaderToneLight = dark.headerMean > .179;
-        _lightBusy =
-            (light.p80 - light.p20) >= 0.16 ||
-            light.stdDev >= 0.11 ||
-            light.p20 < 0.28;
-        _darkBusy =
-            (dark.p80 - dark.p20) >= 0.16 ||
-            dark.stdDev >= 0.11 ||
-            dark.p80 > 0.24;
         _lightNavRgb = lightNav;
         _darkNavRgb = darkNav;
       });
@@ -648,7 +581,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
     if (w <= 0 || h <= 0) return null;
     final rect = Offset.zero & Size(w.toDouble(), h.toDouble());
     ui.FragmentShader? toneShader;
-    if (ui.ImageFilter.isShaderFilterSupported) {
+    if (dark && ui.ImageFilter.isShaderFilterSupported) {
       final prog = await _BackdropToneFilter.loadProgram();
       if (prog != null) {
         toneShader = prog.fragmentShader()..setFloat(2, dark ? 1.0 : 0.0);
@@ -676,12 +609,7 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
                   0, 0, 0.68, 0, 0,
                   0, 0, 0, 1, 0,
                 ])
-              : const ColorFilter.matrix([
-                  0.91, 0, 0, 0, 22.95,
-                  0, 0.91, 0, 0, 22.95,
-                  0, 0, 0.91, 0, 22.95,
-                  0, 0, 0, 1, 0,
-                ]),
+              : null,
       );
     }
     toneShader?.dispose();
@@ -884,38 +812,26 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       rawSample: true,
     );
     setState(() {
-      _lightInkLight = lightInk.light;
-      _darkInkLight = darkInk.light;
+      _lightInkSample = lightInk.sample;
       _lightInkColor = lightInk.color;
       _darkInkColor = darkInk.color;
       _lightModalInkColor = lightInk.modalColor;
-      _darkModalInkColor = darkInk.modalColor;
     });
   }
 
-  ({bool light, Color color, Color modalColor}) _computeAdaptiveInk(
+  ({Color sample, Color color, Color modalColor}) _computeAdaptiveInk(
     List<int> bytes,
     int w,
     int h,
     bool darkMode, {
     bool rawSample = false,
   }) {
-    double lin(double v) => v <= .04045
-        ? v / 12.92
-        : math.pow((v + .055) / 1.055, 2.4).toDouble();
-    const t = 0.25;
-    final ta = darkMode
-        ? (0.14 + 0.22 * t + 0.46 * t * t)
-        : (0.05 + 0.16 * t + 0.59 * t * t);
-    final tr = darkMode ? 0.055 : 1.0;
-    final tg = darkMode ? 0.067 : 1.0;
-    final tb = darkMode ? 0.102 : 1.0;
-    final lumas = <double>[];
+    final samples = <(double, Color)>[];
     final cx0 = w * 6 ~/ 100;
     final cx1 = math.min(w, math.max(cx0 + 1, w * 94 ~/ 100));
     final cy0 = h * 12 ~/ 100;
     final cy1 = math.min(h, math.max(cy0 + 1, h * 84 ~/ 100));
-    var sum = 0.0, sr = 0.0, sg = 0.0, sb = 0.0;
+    var sr = 0.0, sg = 0.0, sb = 0.0;
     var pixelCount = 0;
     for (var y = 0; y < h; y++) {
       final inY = y >= cy0 && y < cy1;
@@ -929,35 +845,28 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
             ? (r0, g0, b0)
             : darkMode
             ? _nightToneMap(r0, g0, b0)
-            : (r0 * 0.91 + 0.09, g0 * 0.91 + 0.09, b0 * 0.91 + 0.09);
+            : (r0, g0, b0);
         sr += r;
         sg += g;
         sb += b;
         pixelCount++;
-        final cr = r * (1 - ta) + tr * ta;
-        final cg = g * (1 - ta) + tg * ta;
-        final cb = b * (1 - ta) + tb * ta;
-        final l = .2126 * lin(cr) + .7152 * lin(cg) + .0722 * lin(cb);
+        if (darkMode) continue;
+        final rgb = Color.from(alpha: 1, red: r, green: g, blue: b);
+        final luma = rgb.computeLuminance();
         final weight = (inY && x >= cx0 && x < cx1) ? 2 : 1;
         for (var k = 0; k < weight; k++) {
-          lumas.add(l);
-          sum += l;
+          samples.add((luma, rgb));
         }
       }
     }
-    if (lumas.isEmpty || pixelCount == 0) {
+    if (pixelCount == 0) {
       final fallback = darkMode
           ? const Color(0xFFF3F5FA)
           : const Color(0xFF1C1C1E);
-      return (light: darkMode, color: fallback, modalColor: fallback);
+      return (sample: Colors.white, color: fallback, modalColor: fallback);
     }
-    final mean = sum / lumas.length;
-    lumas.sort();
-    final p30 = lumas[(lumas.length * 30 ~/ 100).clamp(0, lumas.length - 1)];
-    final p80 = lumas[(lumas.length * 80 ~/ 100).clamp(0, lumas.length - 1)];
-    final isLight = !darkMode
-        ? (mean <= 0.34 || p30 < 0.22 || (p30 < 0.30 && (p80 - p30) >= 0.24))
-        : true;
+    samples.sort((a, b) => a.$1.compareTo(b.$1));
+    final p30 = darkMode ? Colors.black : samples[samples.length * 30 ~/ 100].$2;
     final avgColor = Color.fromARGB(
       255,
       (sr / pixelCount * 255).round().clamp(0, 255),
@@ -977,30 +886,44 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
       math.min(hsl.saturation * 0.30, 0.22),
       0.105,
     ).toColor();
-    final color = isLight ? lightColor : darkColor;
-    final modalColor = darkMode ? lightColor : darkColor;
-    return (light: isLight, color: color, modalColor: modalColor);
+    return (sample: p30, color: lightColor, modalColor: darkMode ? lightColor : darkColor);
+  }
+
+  bool? _useLightInk(double tint) {
+    if (widget.highContrast) return false;
+    final sample = _lightInkSample;
+    if (sample == null) return null;
+    final wash = Colors.white.withValues(alpha: GlassScope.lightCardBase(tint));
+    return _glassSurface(sample, wash, false).computeLuminance() < .18;
   }
 
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final inkLight = dark ? _darkInkLight : _lightInkLight;
-    final inkColor = dark ? _darkInkColor : _lightInkColor;
-    Widget body = widget.child;
-    if (_hasCustomWallpaper && inkLight == true) {
-      body = DefaultTextStyle.merge(
-        style: const TextStyle(
-          shadows: [
-            Shadow(color: Color(0x7D000000), offset: Offset(0, 1), blurRadius: 4.5),
-          ],
-        ),
-        child: body,
-      );
-    }
+    final lightInk = _useLightInk(widget.tint.clamp(0.0, 1.0));
+    final lightColor = lightInk == true ? _lightInkColor : _lightModalInkColor;
+    final darkInk = _darkInkColor == null ? null : true;
+    final inkLight = dark ? darkInk : lightInk;
+    final inkColor = dark ? _darkInkColor : lightColor;
+    final still = MediaQuery.disableAnimationsOf(context);
     return AnimatedBuilder(
       animation: _themeAnim,
-      child: body,
+      child: Listener(
+        onPointerDown: still ? null : (event) {
+          if (_lightPointer != null) return;
+          _lightPointer = event.pointer;
+          _lightPosition = event.position;
+          _lightFade.forward();
+        },
+        onPointerMove: still ? null : (event) {
+          if (_lightPointer != event.pointer) return;
+          _lightPosition = event.position;
+          _updateLight();
+        },
+        onPointerUp: _releaseLight,
+        onPointerCancel: _releaseLight,
+        child: widget.child,
+      ),
       builder: (_, child) {
         final dm = _themeAnim.value.clamp(0.0, 1.0);
         return GlassScope(
@@ -1008,25 +931,22 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
           darkMix: dm,
           wallpaperPath: widget.wallpaperPath,
           wallpaperRevision: widget.wallpaperRevision,
-          contrastingBackdrop: dark ? _darkConflict : _lightConflict,
-          busyBackdrop: dark ? _darkBusy : _lightBusy,
           adaptiveInkLight: inkLight,
           adaptiveInkColor: inkColor,
-          lightAdaptiveInkLight: _lightInkLight,
-          darkAdaptiveInkLight: _darkInkLight,
-          lightAdaptiveInkColor: _lightInkColor,
+          lightAdaptiveInkLight: lightInk,
+          darkAdaptiveInkLight: darkInk,
+          lightAdaptiveInkColor: lightColor,
           darkAdaptiveInkColor: _darkInkColor,
-          modalInkColor: dark ? _darkModalInkColor : _lightModalInkColor,
+          modalInkColor: dark ? _darkInkColor : _lightModalInkColor,
           lightModalInkColor: _lightModalInkColor,
-          darkModalInkColor: _darkModalInkColor,
-          backdropToneLight: dark ? _darkToneLight : _lightToneLight,
-          headerToneLight: dark ? _darkHeaderToneLight : _lightHeaderToneLight,
+          darkModalInkColor: _darkInkColor,
           navBackdropRgb: dark ? _darkNavRgb : _lightNavRgb,
           sourceWallpaper: _sourceImage,
           lightTonedWallpaper: _lightTonedImage,
           darkTonedWallpaper: _darkTonedImage,
           blurredWallpaper: _blurredImage,
           prevBlurredWallpaper: _prevBlurredImage,
+          highContrast: widget.highContrast,
           child: child!,
         );
       },
@@ -1034,45 +954,143 @@ class _GlassEnvironmentState extends State<GlassEnvironment>
   }
 }
 
-typedef _GlassOptics = ({double refraction, double spread, double specular});
+typedef _GlassLight = ({Offset position, double strength});
 
-_GlassOptics _glassOptics(double tint, {bool floating = true}) {
+mixin _GlassLightResponse on RenderProxyBox {
+  ValueNotifier<_GlassLight>? _source;
+  double _shift = 0;
+  double _intensity = 0;
+  Offset? _lastOrigin;
+  bool _lightDirty = false;
+
+  set lightSource(ValueNotifier<_GlassLight>? value) {
+    if (_source == value) return;
+    if (attached) _source?.removeListener(_onLightChanged);
+    _source = value;
+    if (attached) _source?.addListener(_onLightChanged);
+    markNeedsPaint();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _source?.addListener(_onLightChanged);
+  }
+
+  @override
+  void detach() {
+    _source?.removeListener(_onLightChanged);
+    super.detach();
+  }
+
+  void _onLightChanged() {
+    final origin = _lastOrigin;
+    if (origin == null || !hasSize || size.isEmpty) return;
+    if (_resolveLight(origin)) markNeedsPaint();
+  }
+
+  bool _resolveLight(Offset global) {
+    _lastOrigin = global;
+    final light = _source?.value;
+    var intensity = 0.0;
+    var shift = 0.0;
+    if (light != null && light.strength > 0 && global.isFinite) {
+      final delta = light.position - size.center(global);
+      final dx = math.max(delta.dx.abs() - size.width / 2, 0.0);
+      final dy = math.max(delta.dy.abs() - size.height / 2, 0.0);
+      final t = (1 - math.sqrt(dx * dx + dy * dy) / 144).clamp(0.0, 1.0);
+      intensity = light.strength * t * t * (3 - 2 * t);
+      shift = intensity * (delta.dx / math.max(64.0, size.width / 2)).clamp(-1.0, 1.0);
+    }
+    if ((intensity - _intensity).abs() < 0.01 && (shift - _shift).abs() < 0.01 &&
+        (intensity > 0 || _intensity == 0)) {
+      return false;
+    }
+    _intensity = intensity;
+    _shift = shift;
+    _lightDirty = true;
+    return true;
+  }
+}
+
+typedef _GlassOptics = ({
+  double refraction,
+  double spread,
+  double specular,
+  double squircleN,
+  bool floating,
+  bool card,
+});
+typedef _WallpaperMaterial = ({
+  ui.Image clear,
+  double density,
+  Color wash,
+  double clarity,
+});
+
+_GlassOptics _glassOptics(double tint, {bool floating = true, bool panel = false, bool card = false}) {
   final t = tint.clamp(0.0, 1.0);
   final loss = t * (0.35 + 0.30 * t);
   return (
+    floating: floating,
+    card: card,
+    squircleN: panel ? 2.4 : 2.0,
     refraction: 1.0 - loss * (floating ? 0.85 : 1.0),
     spread: 1.0 - loss * (floating ? 0.92 : 1.1),
-    specular: 1.0 - t * (0.10 + 0.20 * t) * (floating ? 0.8 : 1.0),
+    specular: (floating ? 1.0 : 0.81) * (1.0 - t * (0.10 + 0.20 * t) * (floating ? 0.8 : 1.0)),
   );
+}
+
+double _glassScatter(double alpha, double darkMix) {
+  final u = ((alpha - .82) / .06).clamp(0.0, 1.0);
+  return (.14 - .07 * darkMix) * (1 - u * u * (3 - 2 * u));
+}
+
+Color _glassSurface(Color sample, Color wash, bool dark) {
+  final scatter = _glassScatter(wash.a, dark ? 1 : 0);
+  final level = .2126 * sample.r + .7152 * sample.g + .0722 * sample.b;
+  final transmission = dark ? 1 - .16 * (level + wash.a) : 1.0;
+  double channel(double value, double pigment) {
+    final diffuse = (pigment + (2 * value - level - pigment) * scatter).clamp(0.0, 1.0);
+    return value * transmission * (1 - wash.a) + diffuse * wash.a;
+  }
+  return Color.from(
+    alpha: 1,
+    red: channel(sample.r, wash.r),
+    green: channel(sample.g, wash.g),
+    blue: channel(sample.b, wash.b),
+  );
+}
+
+double _glassClarity(double tint) {
+  final u = (1.0 - tint * 4.0).clamp(0.0, 1.0);
+  return u * u * (3.0 - 2.0 * u);
 }
 
 double _glassBlurSigma(double tint) {
   final t = tint.clamp(0.0, 1.0);
-  return 0.8 + t * (2.0 + t * (6.4 + 4.8 * t));
+  return 0.8 + t * (2.0 + t * (6.4 + 4.8 * t)) - 0.40 * _glassClarity(t);
 }
 
 double _glassFloatingBlurSigma(double tint) =>
-    0.28 + 0.82 * _glassBlurSigma(tint);
+    0.28 + 0.82 * _glassBlurSigma(tint) - 0.10 * _glassClarity(tint);
 
 double _glassSaturation(double tint) => 1.10 + 0.12 * tint;
-
-double _glassContrast(GlassScope scope, double strength) {
-  final polarity = scope._lightSmoked ? -1.0 : 1.0 - 2.0 * scope.darkMix;
-  return polarity * strength * (1.0 - 0.7 * scope.tint);
-}
 
 class _WallpaperGlass extends StatelessWidget {
   final ui.Image image;
   final ui.Image? prevImage;
   final double radius;
-  final _GlassOptics? optics;
+  final _GlassOptics optics;
+  final Color wash;
   final Widget child;
 
   const _WallpaperGlass({
     required this.image,
     this.prevImage,
     required this.radius,
-    this.optics,
+    required this.optics,
+    required this.wash,
     required this.child,
   });
 
@@ -1080,19 +1098,26 @@ class _WallpaperGlass extends StatelessWidget {
   Widget build(BuildContext context) {
     final screenSize = MediaQuery.sizeOf(context);
     final scope = GlassScope.of(context);
-    final c = SingboardColors.of(context);
     final dm = scope.darkMix;
+    final darkWallpaper = Theme.of(context).brightness == Brightness.dark;
     final crossfade = prevImage != null && dm > 0.001 && dm < 0.999
-        ? (c.dark ? dm : 1.0 - dm)
+        ? (darkWallpaper ? dm : 1.0 - dm)
         : 1.0;
+    final clear = darkWallpaper ? scope.darkTonedWallpaper : scope.lightTonedWallpaper;
     return _BlurredWallpaperBox(
+      material: (
+        clear: clear ?? image,
+        density: MediaQuery.devicePixelRatioOf(context),
+        wash: wash,
+        clarity: scope._clarity,
+      ),
       image: image,
       prevImage: crossfade < 0.999 ? prevImage : null,
       crossfade: crossfade,
       radius: radius,
       optics: optics,
       darkMix: dm,
-      contrast: _glassContrast(scope, scope.busyBackdrop ? 0.23 : 0.16),
+      contrast: 0.12,
       screenSize: screenSize,
       child: RepaintBoundary(child: child),
     );
@@ -1103,8 +1128,9 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
   final ui.Image image;
   final ui.Image? prevImage;
   final double crossfade;
+  final _WallpaperMaterial material;
   final double radius;
-  final _GlassOptics? optics;
+  final _GlassOptics optics;
   final double darkMix;
   final double contrast;
   final Size screenSize;
@@ -1113,6 +1139,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
     required this.image,
     this.prevImage,
     this.crossfade = 1.0,
+    required this.material,
     required this.radius,
     required this.optics,
     required this.darkMix,
@@ -1121,18 +1148,22 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
     required super.child,
   });
 
+  ValueNotifier<_GlassLight>? _lightSource(BuildContext context) =>
+      optics.card ? null : context.findAncestorStateOfType<_GlassEnvironmentState>()?._light;
+
   @override
   _RenderBlurredWallpaper createRenderObject(BuildContext context) =>
       _RenderBlurredWallpaper(
         image: image,
         prevImage: prevImage,
         crossfade: crossfade,
+        material: material,
         radius: radius,
         optics: optics,
         darkMix: darkMix,
         contrast: contrast,
         screenSize: screenSize,
-      );
+      )..lightSource = _lightSource(context);
 
   @override
   void updateRenderObject(
@@ -1140,9 +1171,11 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
     _RenderBlurredWallpaper renderObject,
   ) {
     renderObject
+      ..lightSource = _lightSource(context)
       ..image = image
       ..prevImage = prevImage
       ..crossfade = crossfade
+      ..material = material
       ..radius = radius
       ..optics = optics
       ..darkMix = darkMix
@@ -1151,7 +1184,7 @@ class _BlurredWallpaperBox extends SingleChildRenderObjectWidget {
   }
 }
 
-class _RenderBlurredWallpaper extends RenderProxyBox {
+class _RenderBlurredWallpaper extends RenderProxyBox with _GlassLightResponse {
   static Future<ui.FragmentProgram>? _programFuture;
   static ui.FragmentProgram? _cachedProgram;
   static bool _loadFailed = false;
@@ -1160,14 +1193,16 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     required ui.Image image,
     ui.Image? prevImage,
     double crossfade = 1.0,
+    required _WallpaperMaterial material,
     required double radius,
-    required _GlassOptics? optics,
+    required _GlassOptics optics,
     required double darkMix,
     required double contrast,
     required Size screenSize,
   }) : _image = image,
        _prevImage = prevImage,
        _crossfade = crossfade,
+       _material = material,
        _radius = radius,
        _optics = optics,
        _darkMix = darkMix,
@@ -1205,6 +1240,14 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  _WallpaperMaterial _material;
+  set material(_WallpaperMaterial value) {
+    if (_material == value) return;
+    _material = value;
+    _cachedGlobal = null;
+    markNeedsPaint();
+  }
+
   double _crossfade;
   set crossfade(double value) {
     if ((_crossfade - value).abs() < 0.002) return;
@@ -1219,8 +1262,8 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
     markNeedsPaint();
   }
 
-  _GlassOptics? _optics;
-  set optics(_GlassOptics? value) {
+  _GlassOptics _optics;
+  set optics(_GlassOptics value) {
     if (_optics == value) return;
     _optics = value;
     markNeedsPaint();
@@ -1321,13 +1364,13 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
       math.min(size.width, size.height) * 0.5,
     );
     final useShader =
-        optics != null &&
         optics.refraction > 0.02 &&
-        size.width > 48 &&
-        size.height > 48 &&
-        clampedRadius >= 6;
+        size.shortestSide >= 16 &&
+        clampedRadius > 0;
     final shader = useShader ? _obtainShader() : null;
+    _resolveLight(global);
     final unchanged =
+        !_lightDirty &&
         _picture != null &&
         _cachedGlobal != null &&
         _cachedOffset == offset &&
@@ -1346,6 +1389,7 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
         _cachedContrast == _contrast &&
         _cachedScreenSize == screenSize;
     if (!unchanged) {
+      _lightDirty = false;
       final scale = math.max(
         screenSize.width / imgW,
         screenSize.height / imgH,
@@ -1388,17 +1432,26 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
           paint,
         );
         canvas.restore();
+        final wash = _material.wash;
+        if (wash.a > 0.0) {
+          canvas.drawRRect(rrect, Paint()..color = wash.withValues(alpha: wash.a * alpha));
+        }
       }
       if (shader != null) {
         if (prevImage != null && crossfade < 0.999) {
           drawFallbackImage(prevImage, 1.0);
         }
-        final rim = math.min(
-          clampedRadius,
-          math.min(16.0, math.min(size.width, size.height) * 0.26),
-        );
-        final amount = math.min(rim * 0.54, 9.0) * optics!.refraction;
-        final spread = 0.055 * optics.spread;
+        final floating = optics.floating;
+        final thickness = (size.shortestSide / 240).clamp(0.0, 1.0);
+        final panel = optics.squircleN > 2 && clampedRadius < size.shortestSide * .5;
+        final rim = math.min(clampedRadius, math.min(
+          floating ? 22.0 : (panel ? 18.0 : 16.0),
+          size.shortestSide * (floating ? 0.36 : 0.26),
+        ));
+        final reach = panel ? math.min(rim, 16.0) * .90 : rim;
+        final amount = reach * (floating ? 0.60 : 0.49 + 0.05 * thickness) * optics.refraction;
+        final spread = (floating ? 0.062 : 0.055) * optics.spread;
+        final wash = _material.wash;
         shader
           ..setFloat(0, size.width)
           ..setFloat(1, size.height)
@@ -1410,10 +1463,21 @@ class _RenderBlurredWallpaper extends RenderProxyBox {
           ..setFloat(7, rim)
           ..setFloat(8, amount)
           ..setFloat(9, spread)
-          ..setFloat(10, optics.specular)
+          ..setFloat(10, optics.specular * (1 + 0.12 * _intensity))
           ..setFloat(11, darkMix)
           ..setFloat(12, _contrast)
-          ..setImageSampler(0, image, filterQuality: FilterQuality.low);
+          ..setFloat(13, _material.density)
+          ..setFloat(14, _shift)
+          ..setFloat(15, floating ? 0.22 + 0.14 * thickness : 0.065 + 0.065 * thickness)
+          ..setFloat(16, wash.r)
+          ..setFloat(17, wash.g)
+          ..setFloat(18, wash.b)
+          ..setFloat(19, wash.a)
+          ..setFloat(20, panel ? optics.squircleN : 2.0)
+          ..setFloat(21, _material.clarity)
+          ..setFloat(22, floating || size.shortestSide < 48 ? 1 : 0)
+          ..setImageSampler(0, image, filterQuality: FilterQuality.low)
+          ..setImageSampler(1, _material.clear, filterQuality: FilterQuality.low);
         final localRRect = RRect.fromRectAndRadius(
           Offset.zero & size,
           Radius.circular(clampedRadius),
@@ -1490,18 +1554,24 @@ class _WallpaperGlassLayer extends Layer {
 class _GlassFilter extends StatefulWidget {
   final Widget child;
   final double blur, radius, rim, amount, spread, depth, specular, lightShift;
-  final double opacity, contrast;
+  final double opacity, contrast, squircleN;
+  final bool card, popover;
+  final Color wash;
   const _GlassFilter({
     required this.child,
     required this.blur,
     this.radius = 32,
     this.rim = 24,
+    this.squircleN = 2.0,
+    this.card = false,
+    this.popover = false,
     this.amount = 24,
     this.spread = .06,
     this.depth = 0,
     this.specular = 1.0,
     this.lightShift = 0.0,
-    this.contrast = 0.18,
+    this.contrast = 0.14,
+    this.wash = Colors.transparent,
     this.opacity = 1.0,
   });
 
@@ -1559,35 +1629,39 @@ class _GlassFilterState extends State<_GlassFilter> {
         if (widget.blur <= 0) return widget.child;
       }
     }
-    final opacity = widget.opacity.clamp(0.0, 1.0);
+    final visibility = context.dependOnInheritedWidgetOfExactType<_GlassVisibility>()?.opacity ?? 1.0;
+    final opacity = widget.opacity.clamp(0.0, 1.0) * visibility;
+    final blur = widget.blur * visibility;
+    final clarity = widget.blur > 0 && !widget.popover ? scope._clarity : 0.0;
     final saturation = 1.0 +
         (widget.blur > 0 ? _glassSaturation(tint) - 1.0 : 0.04) * opacity;
     if (shader != null) {
-      final darkMix = scope.darkMix * opacity;
       final effectiveSpecular =
           widget.specular * (widget.blur > 0 ? optics.specular : 1.0);
-      final shaderBlur = widget.blur > 2.6 ? 1.2 : widget.blur;
-      final preBlur = widget.blur > 2.6
-          ? math.sqrt(math.max(0.0, widget.blur * widget.blur - 1.44))
+      final prefilter = widget.squircleN <= 2 && blur > 2.6;
+      final shaderBlur = prefilter ? 1.2 : blur;
+      final preBlur = prefilter
+          ? math.sqrt(math.max(0.0, blur * blur - 1.44))
           : 0.0;
       return _GlassLensBackdrop(
         shader: shader,
+        lightSource: widget.card ? null : context.findAncestorStateOfType<_GlassEnvironmentState>()?._light,
+        clarity: clarity,
         density: MediaQuery.devicePixelRatioOf(context),
         radius: widget.radius,
         rim: widget.rim,
-        amount: effectiveAmount,
+        amount: effectiveAmount * visibility,
         spread: widget.spread * (widget.blur > 0 ? optics.spread : 1.0),
-        depth: widget.depth,
-        specular: effectiveSpecular,
-        darkMix: darkMix,
+        depth: widget.depth * visibility,
+        specular: effectiveSpecular * visibility,
+        darkMix: scope.darkMix,
         lightShift: widget.lightShift,
         shaderBlur: shaderBlur,
         preBlur: preBlur,
         saturation: saturation,
-        contrast: widget.blur > 0
-            ? _glassContrast(scope, widget.contrast) * opacity
-            : 0.0,
-        squircleN: 2.0,
+        contrast: widget.blur > 0 ? widget.contrast * opacity : 0.0,
+        squircleN: widget.squircleN,
+        wash: widget.wash,
         child: widget.child,
       );
     }
@@ -1619,15 +1693,20 @@ class _GlassFilterState extends State<_GlassFilter> {
     if (widget.blur > 0) {
       filter = ui.ImageFilter.compose(
         outer: filter,
-        inner: ui.ImageFilter.blur(sigmaX: widget.blur, sigmaY: widget.blur),
+        inner: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
       );
     }
-    return BackdropFilter(filter: filter, child: widget.child);
+    return BackdropFilter(
+      filter: filter,
+      child: ColoredBox(color: widget.wash, child: widget.child),
+    );
   }
 }
 
 class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
   const _GlassLensBackdrop({
+    required this.lightSource,
+    required this.clarity,
     required this.shader,
     required this.density,
     required this.radius,
@@ -1643,9 +1722,12 @@ class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
     required this.saturation,
     required this.contrast,
     required this.squircleN,
+    required this.wash,
     required super.child,
   });
 
+  final ValueNotifier<_GlassLight>? lightSource;
+  final double clarity;
   final ui.FragmentShader shader;
   final double density;
   final double radius;
@@ -1661,10 +1743,12 @@ class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
   final double saturation;
   final double contrast;
   final double squircleN;
+  final Color wash;
 
   @override
   _RenderGlassLensFilter createRenderObject(BuildContext context) =>
       _RenderGlassLensFilter(
+        clarity: clarity,
         shader: shader,
         density: density,
         radius: radius,
@@ -1680,7 +1764,8 @@ class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
         saturation: saturation,
         contrast: contrast,
         squircleN: squircleN,
-      );
+        wash: wash,
+      )..lightSource = lightSource;
 
   @override
   void updateRenderObject(
@@ -1688,6 +1773,8 @@ class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
     _RenderGlassLensFilter renderObject,
   ) {
     renderObject
+      ..lightSource = lightSource
+      ..clarity = clarity
       ..shader = shader
       ..density = density
       ..radius = radius
@@ -1702,11 +1789,12 @@ class _GlassLensBackdrop extends SingleChildRenderObjectWidget {
       ..preBlur = preBlur
       ..saturation = saturation
       ..contrast = contrast
-      ..squircleN = squircleN;
+      ..squircleN = squircleN
+      ..wash = wash;
   }
 }
 
-class _RenderGlassLensFilter extends RenderProxyBox {
+class _RenderGlassLensFilter extends RenderProxyBox with _GlassLightResponse {
   _RenderGlassLensFilter({
     required ui.FragmentShader shader,
     required double density,
@@ -1723,6 +1811,8 @@ class _RenderGlassLensFilter extends RenderProxyBox {
     required double saturation,
     required double contrast,
     required double squircleN,
+    required double clarity,
+    required Color wash,
   }) : _shader = shader,
        _density = density,
        _radius = radius,
@@ -1737,7 +1827,9 @@ class _RenderGlassLensFilter extends RenderProxyBox {
        _preBlur = preBlur,
        _saturation = saturation,
        _contrast = contrast,
-       _squircleN = squircleN;
+       _squircleN = squircleN,
+       _clarity = clarity,
+       _wash = wash;
 
   bool _disposed = false;
   bool _dirty = true;
@@ -1857,6 +1949,22 @@ class _RenderGlassLensFilter extends RenderProxyBox {
     markNeedsPaint();
   }
 
+  Color _wash;
+  set wash(Color value) {
+    if (_wash == value) return;
+    _wash = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
+  double _clarity;
+  set clarity(double value) {
+    if (_clarity == value) return;
+    _clarity = value;
+    _dirty = true;
+    markNeedsPaint();
+  }
+
   double _squircleN;
   set squircleN(double value) {
     if (_squircleN == value) return;
@@ -1883,7 +1991,9 @@ class _RenderGlassLensFilter extends RenderProxyBox {
     if (!global.dx.isFinite || !global.dy.isFinite) {
       return null;
     }
+    _resolveLight(global);
     final unchanged =
+        !_lightDirty &&
         !_dirty &&
         _cachedFilter != null &&
         _cachedGlobal != null &&
@@ -1891,6 +2001,7 @@ class _RenderGlassLensFilter extends RenderProxyBox {
         (global.dx - _cachedGlobal!.dx).abs() < 0.01 &&
         (global.dy - _cachedGlobal!.dy).abs() < 0.01;
     if (!unchanged) {
+      _lightDirty = false;
       final d = _density > 0 ? _density : 1.0;
       _shader
         ..setFloat(2, d)
@@ -1898,10 +2009,10 @@ class _RenderGlassLensFilter extends RenderProxyBox {
         ..setFloat(4, _rim)
         ..setFloat(5, _amount)
         ..setFloat(6, _spread)
-        ..setFloat(7, _depth)
-        ..setFloat(8, _specular)
+        ..setFloat(7, _shaderBlur > 0 ? _depth * (1 + 0.6 * (size.shortestSide / 240).clamp(0.0, 1.0)) : _depth)
+        ..setFloat(8, _specular * (1 + 0.12 * _intensity))
         ..setFloat(9, _darkMix)
-        ..setFloat(10, _lightShift)
+        ..setFloat(10, _lightShift + _shift)
         ..setFloat(11, _shaderBlur)
         ..setFloat(12, _saturation)
         ..setFloat(13, _squircleN)
@@ -1909,7 +2020,12 @@ class _RenderGlassLensFilter extends RenderProxyBox {
         ..setFloat(15, global.dy * d)
         ..setFloat(16, size.width * d)
         ..setFloat(17, size.height * d)
-        ..setFloat(18, _contrast);
+        ..setFloat(18, _contrast)
+        ..setFloat(19, _wash.r)
+        ..setFloat(20, _wash.g)
+        ..setFloat(21, _wash.b)
+        ..setFloat(22, _wash.a)
+        ..setFloat(23, _clarity);
       ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
       if (_preBlur > 0.25) {
         filter = ui.ImageFilter.compose(

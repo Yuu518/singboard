@@ -3521,7 +3521,8 @@ fn playback_button(
         .role(Role::Button)
         .aria_label(label)
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
-        .size(px(if topology { 28. } else { 32. }))
+        .when(topology, |d| d.size(px(28.)))
+        .when(!topology, |d| d.size_full())
         .flex_none()
         .rounded_full()
         .flex()
@@ -3532,7 +3533,9 @@ fn playback_button(
             d.bg(palette.primary_soft())
                 .border_1()
                 .border_color(palette.selection_border().opacity(0.6))
-                .child(crate::glass::control_layer(palette, px(999.), false))
+        })
+        .when(topology && paused, |d| {
+            d.child(crate::glass::control_layer(palette, px(999.), false))
         })
         .when(topology && !paused, |d| {
             d.bg(palette.fill())
@@ -3559,6 +3562,49 @@ fn playback_button(
         )
 }
 
+fn action_capsule(palette: crate::theme::Palette) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .h(crate::theme::text_px(32.))
+        .p(px(2.))
+        .rounded_full()
+        .bg(palette.fill())
+        .border_1()
+        .border_color(palette.control_rim())
+        .shadow_sm()
+        .flex()
+        .items_center()
+        .child(crate::glass::control_layer(palette, px(999.), true))
+}
+
+fn capsule_divider(palette: crate::theme::Palette) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(px(1.))
+        .h(px(14.))
+        .mx(px(2.))
+        .bg(palette.line())
+}
+
+fn capsule_action(id: &'static str, label: impl Into<SharedString>, ink: gpui::Rgba) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .h_full()
+        .px(px(11.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .child(label.into())
+}
+
 fn popover_card(palette: crate::theme::Palette, tint: f32) -> Div {
     div()
         .relative()
@@ -3572,47 +3618,187 @@ fn popover_card(palette: crate::theme::Palette, tint: f32) -> Div {
         .child(crate::glass::grain_layer(px(21.)))
 }
 
-fn glass_card(palette: crate::theme::Palette, translucent: bool, tint: f32) -> Div {
+pub(crate) fn glass_card(palette: crate::theme::Palette, translucent: bool, tint: f32) -> Div {
+    let radius = px(22.);
+    let inner = radius - px(1.);
     div()
         .relative()
-        .rounded(px(18.))
+        .rounded(radius)
         .overflow_hidden()
         .when(!translucent, |el| el.bg(palette.card(false)))
         .border_1()
-        .border_color(palette.rim())
-        .shadow(crate::glass::card_shadows(palette.0))
+        .border_color(palette.card_rim())
+        .shadow(crate::glass::card_shadows(palette))
         .when(translucent, |el| {
             el.child(crate::glass::card_layer(
                 palette.card_tinted(true, tint),
-                px(17.),
+                inner,
                 0.44,
             ))
         })
-        .child(crate::glass::grain_layer(px(17.)))
+        .child(crate::glass::grain_layer(inner))
 }
 
 fn pill_switch(
     id: impl Into<ElementId>,
     on: bool,
+    enabled: bool,
     palette: crate::theme::Palette,
 ) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .w(px(40.))
-        .h(px(22.))
-        .p(px(2.))
+        .w(px(SWITCH_WIDTH))
+        .h(px(SWITCH_HEIGHT))
         .rounded_full()
-        .cursor_pointer()
-        .bg(if on {
-            palette.primary_fill()
-        } else {
-            palette.toggle_off()
-        })
-        .flex()
-        .items_center()
-        .when(on, |el| el.justify_end())
-        .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
+        .when(enabled, |el| el.cursor_pointer())
+        .child(SwitchTrack { on, enabled, palette })
+}
+
+const SWITCH_WIDTH: f32 = 40.;
+const SWITCH_HEIGHT: f32 = 22.;
+
+struct SwitchMotion {
+    tick: Option<std::time::Instant>,
+    position: f32,
+    press: f32,
+    pressed: bool,
+}
+
+impl SwitchMotion {
+    fn new(on: bool) -> Self {
+        Self {
+            tick: None,
+            position: if on { 1. } else { 0. },
+            press: 0.,
+            pressed: false,
+        }
+    }
+
+    fn settled(&self, on: bool) -> bool {
+        let position = if on { 1. } else { 0. };
+        let press = if self.pressed { 1. } else { 0. };
+        self.position == position && self.press == press
+    }
+
+    fn advance(&mut self, on: bool, dt: f32) -> f32 {
+        let position = if on { 1. } else { 0. };
+        let press = if self.pressed { 1. } else { 0. };
+        let start = self.position;
+        self.position += (position - self.position) * (1. - (-20. * dt).exp());
+        self.press += (press - self.press) * (1. - (-27. * dt).exp());
+        let speed = (self.position - start) / dt;
+        if (self.position - position).abs() < 0.002 {
+            self.position = position;
+        }
+        if (self.press - press).abs() < 0.002 {
+            self.press = press;
+        }
+        speed / (1.5 + speed.abs()) * self.press
+    }
+
+    fn update(&mut self, on: bool, window: &mut Window, cx: &App) -> (f32, f32, f32) {
+        if cx.reduce_motion() {
+            self.position = if on { 1. } else { 0. };
+            self.press = if self.pressed { 1. } else { 0. };
+        }
+        if self.settled(on) {
+            self.tick = None;
+            return (self.position, self.press, 0.);
+        }
+        let now = std::time::Instant::now();
+        let dt = self.tick.map_or(0.016, |last| {
+            now.duration_since(last).as_secs_f32().clamp(0.001, 0.05)
+        });
+        self.tick = Some(now);
+        let flow = self.advance(on, dt);
+        window.request_animation_frame();
+        (self.position, self.press, flow)
+    }
+}
+
+#[derive(IntoElement)]
+struct SwitchTrack {
+    on: bool,
+    enabled: bool,
+    palette: crate::theme::Palette,
+}
+
+impl RenderOnce for SwitchTrack {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { on, enabled, palette } = self;
+        let motion = window.use_keyed_state("switch-motion", cx, |_, _| SwitchMotion::new(on));
+        let press = motion.clone();
+        div()
+            .size_full()
+            .when(enabled, |el| {
+                el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    press.update(cx, |motion, cx| {
+                        motion.pressed = true;
+                        cx.notify();
+                    });
+                })
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let (position, press, flow) =
+                            motion.update(cx, |motion, cx| motion.update(on, window, cx));
+                        let radius = bounds.size.height * 0.5;
+                        window.paint_quad(quad(
+                            bounds,
+                            radius,
+                            crate::theme::lerp_rgba(
+                                palette.toggle_off(),
+                                palette.success_dot(),
+                                position,
+                            ),
+                            px(0.),
+                            transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                        let travel = bounds.size.width - bounds.size.height;
+                        crate::glass::paint_switch_thumb(
+                            point(
+                                bounds.origin.x + radius + travel * position,
+                                bounds.origin.y + radius,
+                            ),
+                            (press, flow),
+                            palette,
+                            window,
+                            cx,
+                        );
+                        if !motion.read(cx).pressed {
+                            return;
+                        }
+                        let release = motion.clone();
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                release_switch(&release, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.pressed_button != Some(MouseButton::Left)
+                            {
+                                release_switch(&motion, cx);
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+fn release_switch(motion: &Entity<SwitchMotion>, cx: &mut App) {
+    motion.update(cx, |motion, cx| {
+        if motion.pressed {
+            motion.pressed = false;
+            cx.notify();
+        }
+    });
 }
 
 #[derive(IntoElement)]
@@ -3621,10 +3807,13 @@ pub(super) struct DropdownBox {
     anchor: Anchor,
     palette: crate::theme::Palette,
     width: Option<Pixels>,
-    min_width: Option<Pixels>,
     full_width: bool,
     padding_x: Pixels,
     gap: Pixels,
+    embedded: bool,
+    inset: bool,
+    dot: Option<gpui::Rgba>,
+    hint: Option<SharedString>,
     label: SharedString,
     items: Vec<(SharedString, bool, std::rc::Rc<dyn Fn(&mut Window, &mut App)>)>,
 }
@@ -3640,10 +3829,13 @@ impl DropdownBox {
             anchor: Anchor::TopLeft,
             palette,
             width: None,
-            min_width: None,
             full_width: true,
             padding_x: px(12.),
             gap: px(0.),
+            embedded: false,
+            inset: false,
+            dot: None,
+            hint: None,
             label: label.into(),
             items: Vec::new(),
         }
@@ -3660,12 +3852,6 @@ impl DropdownBox {
         self
     }
 
-    pub(super) fn min_width(mut self, min_width: Pixels) -> Self {
-        self.min_width = Some(min_width);
-        self.full_width = false;
-        self
-    }
-
     pub(super) fn padding_x(mut self, padding_x: Pixels) -> Self {
         self.padding_x = padding_x;
         self
@@ -3673,6 +3859,27 @@ impl DropdownBox {
 
     pub(super) fn gap(mut self, gap: Pixels) -> Self {
         self.gap = gap;
+        self
+    }
+
+    pub(super) fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self.full_width = false;
+        self
+    }
+
+    pub(super) fn inset(mut self) -> Self {
+        self.inset = true;
+        self
+    }
+
+    pub(super) fn dot(mut self, dot: gpui::Rgba) -> Self {
+        self.dot = Some(dot);
+        self
+    }
+
+    pub(super) fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
         self
     }
 
@@ -3736,6 +3943,8 @@ impl RenderOnce for DropdownBox {
         let anchor = self.anchor;
         let id = self.id;
         let palette = self.palette;
+        let embedded = self.embedded;
+        let inset = self.inset;
         let active_bg = palette.fill_strong();
         let trigger_variant = ButtonCustomVariant::new(cx)
             .color(transparent_black().into())
@@ -3748,9 +3957,14 @@ impl RenderOnce for DropdownBox {
         let trigger = Button::new(id)
             .custom(trigger_variant)
             .w_full()
-            .h(crate::theme::text_px(32.))
+            .map(|b| {
+                if embedded {
+                    b.h_full().rounded(px(999.))
+                } else {
+                    b.h(crate::theme::text_px(32.)).rounded(px(10.))
+                }
+            })
             .px(self.padding_x)
-            .rounded(px(10.))
             .child(
                 div()
                     .w_full()
@@ -3758,7 +3972,19 @@ impl RenderOnce for DropdownBox {
                     .items_center()
                     .justify_between()
                     .gap(self.gap)
+                    .when_some(self.dot, |d, dot| {
+                        d.child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
+                    })
                     .child(div().min_w_0().truncate().text_sm().child(self.label))
+                    .when_some(self.hint, |d, hint| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(palette.muted())
+                                .child(hint),
+                        )
+                    })
                     .child(
                         svg()
                             .path("select-caret")
@@ -3791,6 +4017,7 @@ impl RenderOnce for DropdownBox {
             let has_checked = items.iter().any(|(_, checked, _)| *checked);
             let gap = match anchor {
                 Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => px(-4.),
+                _ if embedded => px(7.),
                 _ => px(4.),
             };
 
@@ -3910,21 +4137,29 @@ impl RenderOnce for DropdownBox {
             .relative()
             .when_some(self.width, |d, w| d.w(w))
             .when(self.full_width, |d| d.w_full())
-            .when_some(self.min_width, |d, w| d.min_w(w))
-            .h(crate::theme::text_px(32.))
+            .when(embedded, |d| d.flex_none().h_full())
+            .when(!embedded, |d| d.h(crate::theme::text_px(32.)))
             .child(
                 div()
                     .relative()
                     .size_full()
                     .overflow_hidden()
-                    .rounded(px(10.))
-                    .bg(palette.fill())
-                    .border_1()
-                    .border_color(palette.control_rim())
+                    .when(embedded, |d| d.rounded_full())
+                    .when(!embedded, |d| {
+                        d.rounded(px(10.))
+                            .bg(palette.fill())
+                            .border_1()
+                            .border_color(palette.control_rim())
+                    })
                     .on_prepaint(move |bounds, _, _| {
                         measure_cell.set(bounds);
                     })
-                    .child(crate::glass::control_layer(palette, px(9.), false))
+                    .when(!embedded && inset, |d| {
+                        d.child(crate::glass::inset_layer(palette, px(9.), false))
+                    })
+                    .when(!embedded && !inset, |d| {
+                        d.child(crate::glass::control_layer(palette, px(9.), false))
+                    })
                     .child(trigger),
             )
             .children(menu)
@@ -4026,7 +4261,7 @@ impl Render for Workspace {
             Page::Overview => self.overview_page(window, cx).pt(px(48.)),
             Page::Proxies => self.proxy_page(window, cx).pt(px(48.)),
             Page::Connections => self.connections_page(cx).pt(px(48.)).px(px(20.)).pb(px(16.)),
-            Page::Logs => self.logs_page(window, cx).pt(px(48.)).px(px(20.)).pb(px(16.)),
+            Page::Logs => self.logs_page(cx).pt(px(48.)).px(px(20.)).pb(px(16.)),
             Page::Rules => self.rules_page(cx).pt(px(48.)).px(px(20.)).pb(px(16.)),
             Page::Tailscale => self.tailscale_page(window, cx).pt(px(48.)),
             Page::Config => self.config_page(window, cx).pt(px(48.)),
@@ -4040,5 +4275,37 @@ impl Render for Workspace {
                 window.on_next_frame(move |_, cx| { let _ = entity.update(cx, |_, cx| cx.notify()); });
             }))
             .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SwitchMotion;
+
+    #[test]
+    fn switch_thumb_slides_and_releases_without_overshoot() {
+        let mut motion = SwitchMotion::new(false);
+        motion.pressed = true;
+        for _ in 0..30 {
+            assert_eq!(motion.advance(false, 1. / 60.), 0.);
+        }
+        assert_eq!((motion.position, motion.press), (0., 1.));
+        assert!(motion.settled(false));
+
+        motion.pressed = false;
+        assert!(!motion.settled(true));
+        let mut last = motion.position;
+        for _ in 0..60 {
+            let flow = motion.advance(true, 1. / 60.);
+            assert!((0. ..1.).contains(&flow));
+            assert!((last..=1.).contains(&motion.position));
+            assert!((0. ..=1.).contains(&motion.press));
+            last = motion.position;
+        }
+        assert_eq!((motion.position, motion.press), (1., 0.));
+        assert!(motion.settled(true));
+
+        assert!(motion.advance(false, 1. / 60.) <= 0.);
+        assert!(motion.position < 1.);
     }
 }

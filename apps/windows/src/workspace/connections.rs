@@ -323,9 +323,9 @@ impl Workspace {
 
         let conn_slider = self.segment_slider("connections-tabs");
         conn_slider.prepare(2);
-        let conn_sel = crate::glass::nav_selection_style(palette, self.glass_tint, cx);
+        let (tools, conn_sel) = crate::glass::floating_tabs(cx);
         let tabs = conn_slider
-            .track_element(usize::from(self.history), true, conn_sel, palette)
+            .track_element(usize::from(self.history), true, conn_sel, tools)
             .child(
                 div()
                     .id("conn-tab-active")
@@ -342,7 +342,7 @@ impl Workspace {
                         Some(active_count),
                         !self.history,
                         conn_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.history {
@@ -366,7 +366,7 @@ impl Workspace {
                         Some(closed_count),
                         self.history,
                         conn_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.history {
@@ -375,56 +375,32 @@ impl Workspace {
                     })),
             );
 
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .relative()
-                    .overflow_hidden()
-                    .h(crate::theme::text_px(28.))
-                    .px_3()
-                    .rounded_full()
-                    .bg(palette.fill())
-                    .border_1()
-                    .border_color(palette.control_rim())
-                    .shadow_sm()
-                    .flex()
-                    .items_center()
-                    .child(crate::glass::control_layer(palette, px(999.), true))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.ink())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .child(div().text_color(palette.muted()).child("↓"))
-                                    .child(total("downloadTotal")),
-                            )
-                            .child(div().text_color(palette.muted()).child("·"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .child(div().text_color(palette.muted()).child("↑"))
-                                    .child(total("uploadTotal")),
-                            ),
-                    ),
-            )
-            .child(
-                playback_button("conn-pause", paused, false, palette, cx)
+        let traffic = crate::glass::backdrop_plain(
+            "traffic",
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .whitespace_nowrap()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .children([("↓", "downloadTotal"), ("↑", "uploadTotal")].map(|(arrow, key)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().opacity(0.9).child(arrow))
+                        .child(total(key))
+                })),
+            palette,
+            cx,
+        );
+        let mut actions = div().flex().items_center().gap_2().child(
+            action_capsule(tools).w(crate::theme::text_px(32.)).child(
+                playback_button("conn-pause", paused, false, tools, cx)
                     .on_click(cx.listener(|this, _, _, cx| this.apply(Action::Pause, cx))),
-            );
+            ),
+        );
         if !self.history && active_count > 0 {
             let cmd = if query.is_empty() {
                 Command::DisconnectAll
@@ -437,38 +413,20 @@ impl Workspace {
                         .collect(),
                 }
             };
+            let label = if query.is_empty() {
+                "断开全部".to_owned()
+            } else {
+                format!("断开筛选结果 ({active_count})")
+            };
             actions = actions.child(
-                div()
-                    .id("conn-disconnect-all")
-                    .relative()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .rounded_full()
-                    .bg(palette.danger_soft())
-                    .border_1()
-                    .border_color(palette.control_rim())
-                    .shadow_sm()
-                    .child(crate::glass::control_layer(palette, px(999.), false))
-                    .child(
-                        div()
-                            .relative()
-                            .px_3()
-                            .py(px(5.))
-                            .rounded_full()
-                            .bg(palette.danger_soft())
-                            .hover(|s| s.bg(palette.danger_soft()))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.danger())
-                            .child(if query.is_empty() {
-                                "断开全部".to_owned()
-                            } else {
-                                format!("断开筛选结果 ({active_count})")
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply(Action::Confirm(cmd.clone()), cx);
-                    })),
+                action_capsule(tools).child(
+                    capsule_action("conn-disconnect-all", label, tools.danger())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(tools.danger_soft()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply(Action::Confirm(cmd.clone()), cx);
+                        })),
+                ),
             );
         }
 
@@ -491,12 +449,19 @@ impl Workspace {
                     )
                     .child(tabs),
             )
-            .child(actions);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(traffic)
+                    .child(actions),
+            );
 
         let selected = self.connection_sort();
         let history = self.history;
         let weak = cx.weak_entity();
-        let mut picker = DropdownBox::new("conn-sort", SORTS[selected].1, palette)
+        let mut picker = DropdownBox::new("conn-sort", SORTS[selected].1, tools)
             .anchor(Anchor::TopRight)
             .width(px(102.))
             .padding_x(px(10.))
@@ -564,7 +529,7 @@ impl Workspace {
                                 uniform_list(
                             "connections-list",
                             count,
-                            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 let p = crate::theme::Palette::get(cx);
                                 range
                                     .filter_map(|idx| rows.get(idx).map(|row| (idx, row)))
@@ -616,6 +581,12 @@ impl Workspace {
                                         let row_detail = r.clone();
 
                                         let row_h = (56. * crate::theme::effective_text_scale(cx) + 16.).ceil();
+                                        let edge = scrolling::list_row_opacity(
+                                            &this.page_list_scroll,
+                                            idx,
+                                            row_h,
+                                            cx,
+                                        );
                                         let mut row = div()
                                             .id(("conn-row", idx))
                                             .w_full()
@@ -625,8 +596,8 @@ impl Workspace {
                                             .items_center()
                                             .gap_3()
                                             .mx_1()
-                                            .rounded(px(12.))
-                                            .when(!is_live, |el| el.opacity(0.5))
+                                            .rounded(px(14.))
+                                            .opacity(edge * if is_live { 1. } else { 0.5 })
                                             .hover(|s| s.bg(p.hover()))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -760,7 +731,7 @@ impl Workspace {
                                             row = row.child(
                                                 div()
                                                     .id(("conn-close", idx))
-                                                    .size(px(24.))
+                                                    .size(px(28.))
                                                     .flex_none()
                                                     .rounded_full()
                                                     .flex()

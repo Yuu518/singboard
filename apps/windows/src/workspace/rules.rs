@@ -786,7 +786,6 @@ fn is_rule_disabled(rule: &Value) -> bool {
 }
 
 fn render_rule_switch(
-    id: impl Into<ElementId>,
     enabled: bool,
     toggling: bool,
     uuid: String,
@@ -798,38 +797,22 @@ fn render_rule_switch(
     } else {
         "重新启用此规则"
     };
-    div()
-        .id(id)
+    pill_switch(format!("rule-toggle-{uuid}"), enabled, !toggling, p)
         .role(Role::Button)
         .aria_label(label)
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx))
-        .flex_none()
-        .w(px(34.))
-        .h(px(20.))
-        .p(px(2.))
-        .rounded_full()
-        .bg(if enabled {
-            p.primary_fill()
-        } else {
-            p.toggle_off()
-        })
-        .flex()
-        .items_center()
-        .when(enabled, |el| el.justify_end())
         .when(toggling, |el| {
             el.opacity(0.55).on_click(|_, _, cx| cx.stop_propagation())
         })
         .when(!toggling, |el| {
-            el.cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.apply(
-                        Action::Run(Command::ToggleRule { uuid: uuid.clone() }),
-                        cx,
-                    );
-                }))
+            el.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.apply(
+                    Action::Run(Command::ToggleRule { uuid: uuid.clone() }),
+                    cx,
+                );
+            }))
         })
-        .child(div().size(px(16.)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
         .into_any_element()
 }
 
@@ -1207,9 +1190,9 @@ impl Workspace {
         let seg_active = usize::from(has_providers && self.show_providers);
         let tab_slider = self.segment_slider("rules-tabs");
         tab_slider.prepare(seg_count);
-        let tab_sel = crate::glass::nav_selection_style(palette, self.glass_tint, cx);
+        let (tools, tab_sel) = crate::glass::floating_tabs(cx);
         let mut tabs = tab_slider
-            .track_element(seg_active, true, tab_sel, palette)
+            .track_element(seg_active, true, tab_sel, tools)
             .child(
                 div()
                     .id("rules-tab-rules")
@@ -1226,7 +1209,7 @@ impl Workspace {
                         Some(self.rules.len()),
                         !self.show_providers,
                         tab_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.show_providers {
@@ -1251,7 +1234,7 @@ impl Workspace {
                         Some(self.providers.len()),
                         self.show_providers,
                         tab_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.show_providers {
@@ -1309,16 +1292,16 @@ impl Workspace {
                                     "rules-update-all-spin",
                                     px(13.),
                                     if spinning {
-                                        palette.accent()
+                                        tools.accent()
                                     } else {
-                                        palette.ink().opacity(0.78)
+                                        tools.ink().opacity(0.78)
                                     },
                                     spinning,
                                 ),
                                 label,
                                 spinning,
                                 disabled,
-                                palette,
+                                tools,
                             )
                             .aria_label(if spinning {
                                 "正在更新全部规则提供商"
@@ -1445,7 +1428,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .p(px(6.))
+            .p(px(4.))
             .flex()
             .flex_col()
             .when(has_pre_collapse, |el| {
@@ -1457,7 +1440,7 @@ impl Workspace {
                         .mb(px(4.))
                         .px(px(12.))
                         .h(crate::theme::text_px(32.))
-                        .rounded(px(10.))
+                        .rounded(px(14.))
                         .bg(palette.hover())
                         .border_1()
                         .border_color(palette.line())
@@ -1548,9 +1531,11 @@ impl Workspace {
                                     cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                         let p = crate::theme::Palette::get(cx);
                                         range
-                                            .filter_map(|idx| visible_rows.get(idx).copied())
-                                            .filter(|&i| i < this.providers.len())
-                                            .map(|i| {
+                                            .filter_map(|pos| {
+                                                visible_rows.get(pos).copied().map(|i| (pos, i))
+                                            })
+                                            .filter(|&(_, i)| i < this.providers.len())
+                                            .map(|(pos, i)| {
                                                 let (name, item) = &this.providers[i];
                                                 let rule_count =
                                                     item["ruleCount"].as_u64().unwrap_or(0);
@@ -1609,10 +1594,16 @@ impl Workspace {
                                                     .ceil();
                                                 let mut line = div()
                                                     .id(("rp-line", i))
+                                                    .opacity(scrolling::list_row_opacity(
+                                                        &this.page_list_scroll,
+                                                        pos,
+                                                        rp_row_h,
+                                                        cx,
+                                                    ))
                                                     .w_full()
                                                     .h(px(rp_row_h))
                                                     .px(px(10.))
-                                                    .rounded(px(12.))
+                                                    .rounded(px(14.))
                                                     .flex()
                                                     .items_center()
                                                     .gap_3()
@@ -1632,7 +1623,7 @@ impl Workspace {
                                                         div()
                                                             .size(px(30.))
                                                             .flex_none()
-                                                            .rounded(px(9.))
+                                                            .rounded(px(8.))
                                                             .bg(p.fill())
                                                             .flex()
                                                             .items_center()
@@ -2120,7 +2111,7 @@ impl Workspace {
                                                                 .max_w(px(340.))
                                                                 .h(crate::theme::text_px(22.))
                                                                 .px(px(8.))
-                                                                .rounded(px(7.))
+                                                                .rounded(px(8.))
                                                                 .bg(p.hover())
                                                                 .border_1()
                                                                 .border_color(p.line())
@@ -2151,7 +2142,7 @@ impl Workspace {
                                                                     div()
                                                                         .flex_none()
                                                                         .px(px(4.))
-                                                                        .rounded(px(4.))
+                                                                        .rounded(px(6.))
                                                                         .bg(p.fill())
                                                                         .text_size(
                                                                             crate::theme::text_px(
@@ -2251,6 +2242,18 @@ impl Workspace {
 
                                                 div()
                                                     .id(("rule-entry", i))
+                                                    .opacity(
+                                                        scrolling::list_row_opacity(
+                                                            &this.page_list_scroll,
+                                                            pos,
+                                                            rule_row_h,
+                                                            cx,
+                                                        ) * if !is_disabled && is_shadowed {
+                                                            0.58
+                                                        } else {
+                                                            1.
+                                                        },
+                                                    )
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -2261,7 +2264,7 @@ impl Workspace {
                                                     .h(px(rule_row_h))
                                                     .pl(px(10.))
                                                     .pr(px(12.))
-                                                    .rounded(px(12.))
+                                                    .rounded(px(14.))
                                                     .border_1()
                                                     .border_color(if is_winner {
                                                         p.selection_border()
@@ -2271,9 +2274,6 @@ impl Workspace {
                                                     .when(is_winner, |el| el.bg(p.primary_soft()))
                                                     .when(!is_winner && is_final, |el| {
                                                         el.bg(p.fill())
-                                                    })
-                                                    .when(!is_disabled && is_shadowed, |el| {
-                                                        el.opacity(0.58)
                                                     })
                                                     .hover(|s| {
                                                         s.bg(if is_winner {
@@ -2320,7 +2320,6 @@ impl Workspace {
                                                     .when(any_toggleable, |el| {
                                                         el.child(match uuid {
                                                             Some(toggle_uuid) => render_rule_switch(
-                                                                ("rule-toggle", i),
                                                                 !is_disabled,
                                                                 is_toggling,
                                                                 toggle_uuid,
@@ -2328,7 +2327,7 @@ impl Workspace {
                                                                 cx,
                                                             ),
                                                             None => div()
-                                                                .w(px(34.))
+                                                                .w(px(SWITCH_WIDTH))
                                                                 .flex_none()
                                                                 .into_any_element(),
                                                         })
@@ -2550,7 +2549,12 @@ impl Workspace {
             .gap_3();
 
         if let Some(toggle_uuid) = inspect_uuid {
-            let toggle = pill_switch("rule-inspect-toggle", !inspect_disabled, palette)
+            let toggle = pill_switch(
+                "rule-inspect-toggle",
+                !inspect_disabled,
+                !inspect_toggling,
+                palette,
+            )
                 .role(Role::Button)
                 .aria_label(if inspect_disabled {
                     "重新启用此规则"
@@ -2570,7 +2574,7 @@ impl Workspace {
                 });
             body = body.child(
                 div()
-                    .rounded(px(12.))
+                    .rounded(px(14.))
                     .bg(palette.fill())
                     .px_3()
                     .py(px(10.))
@@ -2621,7 +2625,7 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .bg(palette.fill())
                             .p_3()
                             .flex()
@@ -3144,7 +3148,7 @@ impl Workspace {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .bg(palette.fill())
                             .p(px(4.))
                             .overflow_hidden()
@@ -3157,8 +3161,12 @@ impl Workspace {
                                         uniform_list(
                                             "rule-detail-entries",
                                             d.shown.len(),
-                                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                                                 let p = crate::theme::Palette::modal(cx);
+                                                let row_h = f32::from(
+                                                    crate::theme::text_px(30.)
+                                                        .to_pixels(window.rem_size()),
+                                                );
                                                 let d = match (
                                                     &this.rule_browser.detail,
                                                     &this.leaving_dialog,
@@ -3188,6 +3196,11 @@ impl Workspace {
                                                         let copy_value = item.value.clone();
                                                         Some(
                                                             div()
+                                                                .opacity(
+                                                                    scrolling::list_row_opacity(
+                                                                        &d.scroll, pos, row_h, cx,
+                                                                    ),
+                                                                )
                                                                 .w_full()
                                                                 .h(crate::theme::text_px(30.))
                                                                 .when(group_break, |el| {
@@ -3202,7 +3215,7 @@ impl Workspace {
                                                                         ))
                                                                         .size_full()
                                                                         .px(px(8.))
-                                                                        .rounded(px(7.))
+                                                                        .rounded(px(10.))
                                                                         .cursor_pointer()
                                                                         .hover(|s| s.bg(p.hover()))
                                                                         .flex()

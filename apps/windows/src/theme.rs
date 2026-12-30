@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
+    NONCLIENTMETRICSW, SPI_GETHIGHCONTRAST, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
 };
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -17,6 +18,39 @@ pub fn text_scale() -> f32 {
         .and_then(|key| key.get_value::<u32, _>("TextScaleFactor"))
         .unwrap_or(100);
     (raw as f32 / 100.).clamp(1., 2.25)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Accessibility {
+    pub reduce_transparency: bool,
+    pub high_contrast: bool,
+}
+
+impl Accessibility {
+    fn read() -> Self {
+        let transparency = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("EnableTransparency"))
+            .unwrap_or(1);
+        let mut contrast: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
+        contrast.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                0,
+            )
+        };
+        Self {
+            reduce_transparency: transparency == 0,
+            high_contrast: ok != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0,
+        }
+    }
+
+    pub fn solid(self) -> bool {
+        self.reduce_transparency || self.high_contrast
+    }
 }
 
 pub fn text_px(size: f32) -> Rems {
@@ -68,7 +102,7 @@ pub fn effective_text_scale(cx: &App) -> f32 {
     (text_scale() * user).clamp(0.9, 2.25)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct AdaptiveInk {
     pub light: bool,
     pub rgb: u32,
@@ -83,6 +117,7 @@ pub struct Appearance {
     pub font_transition_at: Option<std::time::Instant>,
     pub theme_transition: Option<(std::time::Instant, PaletteBase, PaletteBase)>,
     pub theme_progress: f32,
+    pub accessibility: Accessibility,
     wallpaper: bool,
     adaptive_ink: Option<AdaptiveInk>,
     modal_ink: Option<AdaptiveInk>,
@@ -98,6 +133,7 @@ impl Default for Appearance {
             font_transition_at: None,
             theme_transition: None,
             theme_progress: 1.0,
+            accessibility: Accessibility::default(),
             wallpaper: false,
             adaptive_ink: None,
             modal_ink: None,
@@ -195,9 +231,10 @@ impl Appearance {
         Ok(())
     }
 
-    pub fn sync_text_scale(window: &Window, wallpaper: bool, cx: &mut App) {
+    pub fn sync_system(window: &Window, wallpaper: bool, cx: &mut App) {
         let next = effective_text_scale(cx);
-        if (cx.global::<Self>().text_scale - next).abs() > 0.001 {
+        let state = cx.global::<Self>();
+        if (state.text_scale - next).abs() > 0.001 || state.accessibility != Accessibility::read() {
             Self::apply(window, wallpaper, cx);
         }
     }
@@ -238,6 +275,7 @@ impl Appearance {
             let initialized = theme.text_scale > 0.0;
             theme.wallpaper = wallpaper;
             theme.text_scale = scale;
+            theme.accessibility = Accessibility::read();
             theme.dark = match theme.mode {
                 Mode::Light => false,
                 Mode::Dark => true,
@@ -263,7 +301,9 @@ impl Appearance {
         theme.font_family = system_ui_font().into();
         theme.font_size = px(16. * scale);
         theme.mono_font_size = px(13. * scale);
-        let palette = Palette::from_base(PaletteBase(dark, wallpaper, adaptive_ink));
+        let mut palette = Palette::from_base(PaletteBase(dark, wallpaper, adaptive_ink));
+        palette.4 = cx.global::<Self>().accessibility.high_contrast;
+        let theme = Theme::global_mut(cx);
         theme.foreground = Hsla::from(palette.ink());
         theme.muted_foreground = Hsla::from(palette.muted());
         theme.caret = Hsla::from(palette.accent());
@@ -296,7 +336,7 @@ impl Appearance {
     }
 }
 
-fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
+pub fn lerp_rgba(a: Rgba, b: Rgba, t: f32) -> Rgba {
     let t = t.clamp(0., 1.);
     Rgba {
         r: a.r + (b.r - a.r) * t,
@@ -336,11 +376,11 @@ impl PaletteBase {
     fn muted(self) -> Rgba {
         if let Some(ink) = self.2 {
             let alpha = if ink.light {
-                if self.0 { 0xc4 } else { 0xe0 }
+                if self.0 { 0xe6 } else { 0xeb }
             } else if self.1 {
-                0xe0
+                0xeb
             } else {
-                0xc4
+                0xd1
             };
             rgba((ink.rgb << 8) | alpha)
         } else if self.1 {
@@ -446,18 +486,10 @@ impl PaletteBase {
         }
     }
     fn fill(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0x0c101c38)
-        } else {
-            rgba(self.choose(0x7676801f, 0x94a6c822))
-        }
+        rgba(self.choose(0x7676801f, 0x94a6c822))
     }
     fn fill_strong(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0x0c101c52)
-        } else {
-            rgba(self.choose(0x76768033, 0x94a6c838))
-        }
+        rgba(self.choose(0x76768033, 0x94a6c838))
     }
     fn line(self) -> Rgba {
         if self.uses_light_ink() {
@@ -467,25 +499,13 @@ impl PaletteBase {
         }
     }
     fn rim(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0xffffff38)
-        } else {
-            rgba(self.choose(0x00000010, 0xffffff22))
-        }
+        rgba(self.choose(0x00000010, 0xffffff22))
     }
     fn control_rim(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0xffffff42)
-        } else {
-            rgba(self.choose(0x00000010, 0xffffff28))
-        }
+        rgba(self.choose(0x00000010, 0xffffff28))
     }
     fn segment_track(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0x080b143d)
-        } else {
-            rgba(self.choose(0x3c3c430f, 0x06091254))
-        }
+        rgba(self.choose(0x3c3c430f, 0x06091254))
     }
     fn thumb(self) -> Rgba {
         if !self.0 && self.uses_light_ink() {
@@ -502,11 +522,7 @@ impl PaletteBase {
         }
     }
     fn tile(self) -> Rgba {
-        if !self.0 && self.uses_light_ink() {
-            rgba(0x0c101c33)
-        } else {
-            rgba(self.choose(0xffffff38, 0x1b22344d))
-        }
+        rgba(self.choose(0xffffff38, 0x1b22344d))
     }
     fn toggle_off(self) -> Rgba {
         rgba(self.choose(0x7878803d, 0x94a6c83d))
@@ -518,79 +534,54 @@ impl PaletteBase {
             rgb(self.choose(0xffffff, 0x141824))
         }
     }
+    fn glass_density(self, tint: f32) -> f32 {
+        let t = tint.clamp(0., 1.);
+        if self.0 {
+            t * (0.22 + 0.46 * t) / 0.68
+        } else {
+            t * (0.16 + 0.59 * t) / 0.75
+        }
+    }
+    fn glass_wash(self, tint: f32, dark_rgb: u32) -> Rgba {
+        let density = self.glass_density(tint);
+        if self.0 {
+            self.glass_rgb(dark_rgb, 0.14 + 0.68 * density)
+        } else {
+            self.glass_rgb(0xffffff, 0.05 + 0.75 * density)
+        }
+    }
     fn card_tinted(self, translucent: bool, tint: f32) -> Rgba {
         if !translucent {
             return self.card(false);
         }
-        let t = tint.clamp(0., 1.);
-        if self.0 {
-            self.glass_rgb(0x0e111a, 0.14 + 0.22 * t + 0.46 * t * t)
-        } else if self.uses_light_ink() {
-            self.glass_rgb(0x0e121c, 0.15 + 0.22 * t + 0.35 * t * t)
-        } else {
-            self.glass_rgb(0xffffff, 0.05 + 0.16 * t + 0.59 * t * t)
-        }
+        self.glass_wash(tint, 0x0e111a)
     }
     fn floating(self, tint: f32) -> Rgba {
-        let t = tint.clamp(0., 1.);
-        if self.0 {
-            self.glass_rgb(0x1c2029, 0.14 + 0.30 * t + 0.38 * t * t)
-        } else if self.uses_light_ink() {
-            self.glass_rgb(0x101420, 0.14 + 0.26 * t + 0.34 * t * t)
-        } else {
-            self.glass_rgb(0xffffff, 0.05 + 0.30 * t + 0.45 * t * t)
-        }
+        self.glass_wash(tint, 0x1c2029)
     }
-    fn control_glass(self, tint: f32, extra: f32) -> Rgba {
-        let t = tint.clamp(0., 1.);
-        if self.0 {
-            self.glass_rgb(0x0b0e18, (0.14 + 0.20 * t + 0.46 * t * t + extra).clamp(0.14, 0.82))
-        } else if self.uses_light_ink() {
-            self.glass_rgb(0x0c101a, (0.16 + 0.20 * t + 0.36 * t * t + extra).clamp(0.16, 0.80))
-        } else {
-            self.glass_rgb(0xffffff, (0.07 + 0.16 * t + 0.53 * t * t + extra).clamp(0.07, 0.80))
-        }
+    fn control_glass(self, tint: f32) -> Rgba {
+        self.glass_wash(tint, 0x0b0e18)
     }
     fn control_extra_fill(self) -> Rgba {
         if self.0 {
             rgba(0x05070e48)
-        } else if self.uses_light_ink() {
-            rgba(0x080b142c)
         } else {
             self.fill()
         }
     }
-    fn adaptive_pill_glass(self, tint: f32, extra: f32) -> Rgba {
-        let t = tint.clamp(0., 1.);
-        if self.0 {
-            self.glass_rgb(0x1c2029, (0.14 + 0.30 * t + 0.38 * t * t + extra).clamp(0.14, 0.84))
-        } else if self.uses_light_ink() {
-            self.glass_rgb(0x101420, (0.16 + 0.24 * t + 0.34 * t * t + extra).clamp(0.16, 0.80))
-        } else {
-            self.glass_rgb(0xffffff, (0.07 + 0.24 * t + 0.49 * t * t + extra).clamp(0.07, 0.80))
-        }
-    }
-    fn backdrop_pill_glass(self, tint: f32, extra: f32) -> Rgba {
-        let t = tint.clamp(0., 1.);
-        if self.0 {
-            self.adaptive_pill_glass(t, extra)
-        } else if self.uses_light_ink() {
-            self.glass_rgb(0x101420, (0.22 + 0.20 * t + 0.34 * t * t + extra).clamp(0.22, 0.80))
-        } else {
-            self.glass_rgb(0xffffff, (0.07 + 0.16 * t + 0.53 * t * t + extra).clamp(0.07, 0.80))
-        }
-    }
     fn popover(self, tint: f32) -> Rgba {
-        let t = tint.clamp(0., 1.);
+        let density = self.glass_density(tint);
         if self.0 {
-            self.glass_rgb(0x161b28, (0.34 + 0.24 * t + 0.30 * t * t).max(0.62))
+            self.glass_rgb(0x161b28, 0.62 + 0.26 * density)
         } else {
-            self.glass_rgb(0xffffff, (0.26 + 0.24 * t + 0.34 * t * t).max(0.58))
+            self.glass_rgb(0xffffff, 0.58 + 0.26 * density)
         }
     }
     fn glass_rgb(self, rgb_hex: u32, alpha: f32) -> Rgba {
-        let alpha = (alpha.clamp(0., 1.) * 255.).round() as u32;
-        rgba((rgb_hex << 8) | alpha)
+        Rgba {
+            a: alpha.clamp(0., 1.),
+            ..rgb(rgb_hex)
+        }
     }
 }
 
@@ -614,11 +605,17 @@ fn apply_editor_highlight_theme(theme: &mut Theme, palette: Palette) {
 }
 
 #[derive(Clone, Copy)]
-pub struct Palette(pub bool, bool, Option<AdaptiveInk>, Option<(PaletteBase, f32)>);
+pub struct Palette(
+    pub bool,
+    bool,
+    Option<AdaptiveInk>,
+    Option<(PaletteBase, f32)>,
+    bool,
+);
 
 impl Palette {
     pub(crate) fn from_base(base: PaletteBase) -> Self {
-        Self(base.0, base.1, base.2, None)
+        Self(base.0, base.1, base.2, None, false)
     }
     fn base(self) -> PaletteBase {
         PaletteBase(self.0, self.1, self.2)
@@ -635,14 +632,44 @@ impl Palette {
         let transition = appearance
             .theme_transition
             .map(|(_, prev, _)| (prev, appearance.theme_progress));
-        Self(appearance.dark, appearance.wallpaper, appearance.adaptive_ink, transition)
+        Self(
+            appearance.dark,
+            appearance.wallpaper,
+            appearance.adaptive_ink,
+            transition,
+            appearance.accessibility.high_contrast,
+        )
+    }
+    pub fn control(mut self, light_ink: bool) -> Self {
+        let ink = Some(AdaptiveInk {
+            light: light_ink,
+            rgb: if light_ink { 0xf9fafe } else { 0x121318 },
+        });
+        self.2 = ink;
+        if let Some((prev, _)) = &mut self.3 {
+            prev.2 = ink;
+        }
+        self
     }
     pub fn modal(cx: &App) -> Self {
         let appearance = cx.global::<Appearance>();
         let transition = appearance
             .theme_transition
             .map(|(_, _, prev_modal)| (prev_modal, appearance.theme_progress));
-        Self(appearance.dark, appearance.wallpaper, appearance.modal_ink, transition)
+        Self(
+            appearance.dark,
+            appearance.wallpaper,
+            appearance.modal_ink,
+            transition,
+            appearance.accessibility.high_contrast,
+        )
+    }
+    fn strengthen(self, color: Rgba, alpha: f32) -> Rgba {
+        if self.4 {
+            Rgba { a: alpha, ..self.ink() }
+        } else {
+            color
+        }
     }
     pub fn uses_light_ink(self) -> bool {
         self.base().uses_light_ink()
@@ -667,7 +694,7 @@ impl Palette {
         self.blend(PaletteBase::ink)
     }
     pub fn muted(self) -> Rgba {
-        self.blend(PaletteBase::muted)
+        self.strengthen(self.blend(PaletteBase::muted), 0.94)
     }
     pub fn accent(self) -> Rgba {
         self.blend(PaletteBase::accent)
@@ -751,13 +778,18 @@ impl Palette {
         self.blend(PaletteBase::fill_strong)
     }
     pub fn line(self) -> Rgba {
-        self.blend(PaletteBase::line)
+        self.strengthen(self.blend(PaletteBase::line), 0.45)
     }
     pub fn rim(self) -> Rgba {
-        self.blend(PaletteBase::rim)
+        self.strengthen(self.blend(PaletteBase::rim), 0.70)
+    }
+    pub fn card_rim(self) -> Rgba {
+        let mut rim = self.blend(PaletteBase::rim);
+        rim.a *= if self.1 { 0. } else { 0.32 };
+        self.strengthen(rim, 0.70)
     }
     pub fn control_rim(self) -> Rgba {
-        self.blend(PaletteBase::control_rim)
+        self.strengthen(self.blend(PaletteBase::control_rim), 0.75)
     }
     pub fn segment_track(self) -> Rgba {
         self.blend(PaletteBase::segment_track)
@@ -786,16 +818,16 @@ impl Palette {
     pub fn popover(self, tint: f32) -> Rgba {
         self.blend(|b| b.popover(tint))
     }
-    pub fn control_glass(self, tint: f32, extra: f32) -> Rgba {
-        self.blend(|b| b.control_glass(tint, extra))
+    pub fn control_glass(self, tint: f32) -> Rgba {
+        self.blend(|b| b.control_glass(tint))
     }
     pub fn control_extra_fill(self) -> Rgba {
         self.blend(PaletteBase::control_extra_fill)
     }
-    pub fn adaptive_pill_glass(self, tint: f32, extra: f32) -> Rgba {
-        self.blend(|b| b.adaptive_pill_glass(tint, extra))
+    pub fn adaptive_pill_glass(self, tint: f32) -> Rgba {
+        self.floating(tint)
     }
-    pub fn backdrop_pill_glass(self, tint: f32, extra: f32) -> Rgba {
-        self.blend(|b| b.backdrop_pill_glass(tint, extra))
+    pub fn backdrop_pill_glass(self, tint: f32) -> Rgba {
+        self.floating(tint)
     }
 }

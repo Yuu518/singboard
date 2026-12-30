@@ -125,8 +125,6 @@ Widget _popoverGlassScope(BuildContext context, Widget child) {
     darkMix: scope.darkMix,
     wallpaperPath: scope.wallpaperPath,
     wallpaperRevision: scope.wallpaperRevision,
-    contrastingBackdrop: scope.contrastingBackdrop,
-    busyBackdrop: scope.busyBackdrop,
     adaptiveInkLight: scope.adaptiveInkLight,
     adaptiveInkColor: scope.adaptiveInkColor,
     lightAdaptiveInkLight: scope.lightAdaptiveInkLight,
@@ -136,20 +134,28 @@ Widget _popoverGlassScope(BuildContext context, Widget child) {
     modalInkColor: scope.modalInkColor,
     lightModalInkColor: scope.lightModalInkColor,
     darkModalInkColor: scope.darkModalInkColor,
-    backdropToneLight: scope.backdropToneLight,
-    headerToneLight: scope.headerToneLight,
     navBackdropRgb: scope.navBackdropRgb,
     sourceWallpaper: scope.sourceWallpaper,
     lightTonedWallpaper: scope.lightTonedWallpaper,
     darkTonedWallpaper: scope.darkTonedWallpaper,
     blurredWallpaper: scope.blurredWallpaper,
     prevBlurredWallpaper: scope.prevBlurredWallpaper,
+    highContrast: scope.highContrast,
     inPopover: true,
     child: DefaultTextStyle.merge(
       style: const TextStyle(shadows: []),
       child: child,
     ),
   );
+}
+
+class _GlassVisibility extends InheritedWidget {
+  final double opacity;
+
+  const _GlassVisibility(this.opacity, {required super.child});
+
+  @override
+  bool updateShouldNotify(_GlassVisibility old) => old.opacity != opacity;
 }
 
 Future<T?> showGlassDialog<T>({
@@ -161,6 +167,7 @@ Future<T?> showGlassDialog<T>({
   final navigator = Navigator.of(context, rootNavigator: true);
   final themes = InheritedTheme.capture(from: context, to: navigator.context);
   final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  final backdropBlur = 4 + 8 * GlassScope.of(context).tint.clamp(0.0, 1.0);
   CurvedAnimation? fade, zoom;
   final route = RawDialogRoute<T>(
     requestFocus: requestFocus,
@@ -198,8 +205,8 @@ Future<T?> showGlassDialog<T>({
               child: ClipRect(
                 child: BackdropFilter(
                   filter: ui.ImageFilter.blur(
-                    sigmaX: opacity * 8,
-                    sigmaY: opacity * 8,
+                    sigmaX: opacity * backdropBlur,
+                    sigmaY: opacity * backdropBlur,
                   ),
                   child: const SizedBox.expand(),
                 ),
@@ -209,7 +216,10 @@ Future<T?> showGlassDialog<T>({
           Positioned.fill(
             child: Opacity(
               opacity: opacity,
-              child: Transform.scale(scale: .92 + .08 * scale, child: child),
+              child: _GlassVisibility(
+                opacity,
+                child: Transform.scale(scale: .92 + .08 * scale, child: child),
+              ),
             ),
           ),
         ],
@@ -319,6 +329,7 @@ Future<T?> showGlassSheet<T>({
   final navigator = Navigator.of(context, rootNavigator: true);
   final themes = InheritedTheme.capture(from: context, to: navigator.context);
   final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  final backdropBlur = 4 + 8 * GlassScope.of(context).tint.clamp(0.0, 1.0);
   final dark = SingboardColors.of(context).dark;
   CurvedAnimation? fade, slide;
   final route = RawDialogRoute<T>(
@@ -376,8 +387,8 @@ Future<T?> showGlassSheet<T>({
               child: ClipRect(
                 child: BackdropFilter(
                   filter: ui.ImageFilter.blur(
-                    sigmaX: opacity * 14,
-                    sigmaY: opacity * 14,
+                    sigmaX: opacity * backdropBlur,
+                    sigmaY: opacity * backdropBlur,
                   ),
                   child: ColoredBox(
                     color: Colors.black.withValues(
@@ -393,7 +404,7 @@ Future<T?> showGlassSheet<T>({
               opacity: opacity,
               child: FractionalTranslation(
                 translation: Offset(0, 0.16 * (1 - offset)),
-                child: child,
+                child: _GlassVisibility(opacity, child: child),
               ),
             ),
           ),
@@ -563,6 +574,7 @@ class _GlassToastState extends State<_GlassToast>
   late final time = AnimationController(
     vsync: this,
     duration: const Duration(seconds: 5),
+    animationBehavior: AnimationBehavior.preserve,
   );
   late final fade = _feedbackCurve(
     motion,
@@ -585,6 +597,10 @@ class _GlassToastState extends State<_GlassToast>
     if (closing) return;
     closing = true;
     time.stop();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      widget.close();
+      return;
+    }
     motion.reverse().then((_) {
       if (mounted) widget.close();
     });
@@ -687,6 +703,9 @@ class _GlassToastState extends State<_GlassToast>
         },
       ),
     );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return Padding(padding: const EdgeInsets.only(bottom: 8), child: content);
+    }
     return AnimatedBuilder(
       animation: motion,
       child: content,
@@ -698,7 +717,10 @@ class _GlassToastState extends State<_GlassToast>
             opacity: fade.value,
             child: Transform.translate(
               offset: Offset(0, -8 * (1 - k)),
-              child: Transform.scale(scale: .96 + .04 * k, child: child),
+              child: _GlassVisibility(
+                fade.value,
+                child: Transform.scale(scale: .96 + .04 * k, child: child),
+              ),
             ),
           ),
         );

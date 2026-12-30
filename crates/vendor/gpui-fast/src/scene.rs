@@ -964,9 +964,10 @@ pub struct PaintLiquidGlass {
     pub depth: f32,
     pub specular: f32,
     pub saturation: f32,
+    pub clarity: f32,
     pub light_dir: [f32; 2],
     pub squircle_n: f32,
-    pub dark: bool,
+    pub dark_mix: f32,
 }
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -974,7 +975,7 @@ pub struct PaintLiquidGlass {
 #[expect(missing_docs)]
 pub struct LiquidGlass {
     pub order: DrawOrder,
-    pub dark: PaddedBool32,
+    pub dark_mix: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
@@ -989,7 +990,7 @@ pub struct LiquidGlass {
     pub squircle_n: f32,
     pub light_dir: [f32; 2],
     pub opacity: f32,
-    pub _pad: f32,
+    pub clarity: f32,
 }
 
 impl From<LiquidGlass> for Primitive {

@@ -1501,7 +1501,6 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
-    pub(crate) glyph_shadow: Option<Hsla>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -1589,6 +1588,7 @@ pub(crate) struct InputRateTracker {
     inputs_per_second: u32,
     sustain_until: Instant,
     sustain_duration: Duration,
+    scroll_frame_pending: bool,
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
@@ -1625,7 +1625,7 @@ impl FramePacer {
 
 fn minimum_frame_interval(
     should_throttle: bool,
-    inactive_without_high_rate_input: bool,
+    limit_inactive_frame: bool,
     inactive_frame_interval: Option<Duration>,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
@@ -1637,7 +1637,7 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
+        inactive_frame_interval.filter(|_| limit_inactive_frame),
         low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
         thermal_frame_interval.filter(|_| {
             matches!(
@@ -1659,6 +1659,7 @@ impl Default for InputRateTracker {
             inputs_per_second: 60,
             sustain_until: Instant::now(),
             sustain_duration: Duration::from_secs(1),
+            scroll_frame_pending: false,
         }
     }
 }
@@ -2215,7 +2216,10 @@ impl Window {
 
                 // Keep presenting briefly after high-rate input to prevent display
                 // underclocking, but subject to the same power limits as redraws.
-                let high_rate_input = input_rate_tracker.borrow_mut().is_high_rate();
+                let (high_rate_input, scroll_frame_pending) = {
+                    let input = input_rate_tracker.borrow();
+                    (input.is_high_rate(), input.scroll_frame_pending)
+                };
                 let has_next_frame_callbacks = !next_frame_callbacks.borrow().is_empty();
                 let has_demand_besides_animation = invalidator.is_dirty()
                     || force_render
@@ -2227,13 +2231,13 @@ impl Window {
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
-                let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                let limit_inactive_frame =
+                    should_throttle && !active.get() && !high_rate_input && !scroll_frame_pending;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
                     should_throttle,
-                    inactive_without_high_rate_input,
+                    limit_inactive_frame,
                     inactive_frame_interval,
                     low_power_frame_interval,
                     thermal_frame_interval,
@@ -2282,7 +2286,7 @@ impl Window {
                             && animation_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
-                        } else if inactive_without_high_rate_input
+                        } else if limit_inactive_frame
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
@@ -2297,6 +2301,9 @@ impl Window {
                     return;
                 }
 
+                if scroll_frame_pending {
+                    input_rate_tracker.borrow_mut().scroll_frame_pending = false;
+                }
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
                 if !pending_next_frame_callbacks.is_empty() {
                     handle
@@ -2720,7 +2727,6 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
-            glyph_shadow: None,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -3359,6 +3365,12 @@ impl Window {
         let entity = self.current_view();
         crate::fast::layers::invalidate::note_animation_frame(self, entity);
         self.on_next_frame(move |_, cx| cx.notify(entity));
+    }
+
+    #[doc(hidden)]
+    pub fn request_scroll_animation_frame(&self) {
+        self.input_rate_tracker.borrow_mut().scroll_frame_pending = true;
+        self.request_animation_frame();
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -5521,11 +5533,6 @@ impl Window {
     }
 
     #[expect(missing_docs)]
-    pub fn set_glyph_shadow(&mut self, shadow: Option<Hsla>) {
-        self.glyph_shadow = shadow;
-    }
-
-    #[expect(missing_docs)]
     pub fn paint_liquid_glass(&mut self, glass: crate::PaintLiquidGlass) {
         self.invalidator.debug_assert_paint();
         self.note_native_view_placement();
@@ -5538,7 +5545,7 @@ impl Window {
         let snapped_bounds = self.snap_bounds(glass.bounds);
         let primitive = crate::LiquidGlass {
             order: 0,
-            dark: glass.dark.into(),
+            dark_mix: glass.dark_mix.clamp(0., 1.),
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
             corner_radii: glass.corner_radii.scale(sf),
@@ -5553,7 +5560,7 @@ impl Window {
             squircle_n: glass.squircle_n.clamp(2.0, 6.0),
             light_dir: glass.light_dir,
             opacity,
-            _pad: 0.0,
+            clarity: glass.clarity.clamp(0., 1.),
         };
         self.next_frame.scene.insert_primitive(primitive);
     }
@@ -5764,76 +5771,41 @@ impl Window {
                 size: tile.bounds.size.map(Into::into),
             };
             let content_mask = self.snapped_content_mask();
-            let transformation = crate::fast::glyph_transform::current(self);
-
-            if let Some(shadow) = self.glyph_shadow
-                && color.l >= 0.45
-                && color.a > 0.15
-            {
-                let base_a = color.a * element_opacity;
-                let offsets = [
-                    (0.0f32, 1.05f32, 1.0f32),
-                    (-0.85, 0.55, 0.62),
-                    (0.85, 0.55, 0.62),
-                    (0.0, -0.55, 0.48),
-                ];
-                for (ox, oy, weight) in offsets {
-                    let shadow_color = shadow.opacity(base_a * weight);
-                    let shadow_bounds = Bounds {
-                        origin: bounds.origin
-                            + point(
-                                ScaledPixels(ox * scale_factor),
-                                ScaledPixels(oy * scale_factor),
-                            ),
-                        size: bounds.size,
-                    };
-                    if subpixel_rendering {
-                        self.next_frame.scene.insert_primitive(SubpixelSprite {
-                            order: 0,
-                            pad: 0,
-                            bounds: shadow_bounds,
-                            content_mask,
-                            color: shadow_color,
-                            tile: tile.clone(),
-                            transformation,
-                        });
-                    } else {
-                        self.next_frame.scene.insert_primitive(MonochromeSprite {
-                            order: 0,
-                            animation: SpriteAnimationId::NONE,
-                            bounds: shadow_bounds,
-                            content_mask,
-                            color: shadow_color,
-                            tile: tile.clone(),
-                            transformation,
-                        });
-                    }
-                }
-            }
-
-            if subpixel_rendering {
-                self.next_frame.scene.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
-                    tile,
-                    transformation,
-                });
-            } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask,
-                    color: color.opacity(element_opacity),
-                    tile,
-                    transformation,
-                });
-            }
+            self.paint_glyph_tile(bounds, content_mask, tile, color.opacity(element_opacity), &params);
         }
         Ok(())
+    }
+
+    pub(crate) fn paint_glyph_tile(
+        &mut self,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        tile: AtlasTile,
+        color: Hsla,
+        params: &RenderGlyphParams,
+    ) {
+        let transformation = crate::fast::glyph_transform::current(self);
+        if params.subpixel_rendering {
+            self.next_frame.scene.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation,
+            });
+        } else {
+            self.next_frame.scene.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation,
+            });
+        }
     }
 
     pub(crate) fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
@@ -6758,6 +6730,9 @@ impl Window {
                 PlatformInput::ModifiersChanged(modifiers_changed)
             }
             PlatformInput::Scroll(scroll_wheel) => {
+                if scroll_wheel.delta.pixel_delta(px(1.)) != Point::default() {
+                    self.input_rate_tracker.borrow_mut().scroll_frame_pending = true;
+                }
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
                 PlatformInput::Scroll(scroll_wheel)
@@ -9702,6 +9677,65 @@ mod tests {
                 assert_eq!(window.insets(), crate::WindowInsets::default());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn inactive_scroll_frames_stop_bypassing_the_limit_when_motion_ends(cx: &mut TestAppContext) {
+        struct ScrollView {
+            draws: Rc<Cell<usize>>,
+            moving: bool,
+        }
+
+        impl Render for ScrollView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.draws.set(self.draws.get() + 1);
+                if std::mem::take(&mut self.moving) {
+                    window.request_scroll_animation_frame();
+                }
+                div().size_full().on_scroll(cx.listener(|view, _, _, cx| {
+                    view.moving = true;
+                    cx.notify();
+                }))
+            }
+        }
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let draws = Rc::new(Cell::new(0));
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    inactive_frame_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| ScrollView { draws: draws.clone(), moving: false }),
+            )
+            .unwrap();
+        let mut platform = cx.test_window(window.into());
+        platform.simulate_active_status_change(false);
+        platform.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+        for delta in [
+            crate::ScrollDelta::Lines(point(0., -3.)),
+            crate::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+        ] {
+            let before = draws.get();
+            platform.simulate_input(PlatformInput::Scroll(crate::ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta,
+                ..Default::default()
+            }));
+            platform.simulate_frame_request(RequestFrameOptions::default());
+            assert_eq!(draws.get(), before + 1);
+            platform.simulate_frame_request(RequestFrameOptions::default());
+            assert_eq!(draws.get(), before + 2);
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            platform.simulate_frame_request(RequestFrameOptions::default());
+            assert_eq!(draws.get(), before + 2);
+        }
     }
 
     #[test]

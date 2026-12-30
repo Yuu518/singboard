@@ -7,7 +7,15 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart'
-    show AnnotationResult, ContainerLayer, Layer, RenderProxyBox, ShaderMaskLayer;
+    show
+        AnnotationResult,
+        BoxHitTestResult,
+        ContainerLayer,
+        Layer,
+        PipelineOwner,
+        RenderProxyBox,
+        RenderRepaintBoundary,
+        ShaderMaskLayer;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart' show HapticFeedback;
 
@@ -193,14 +201,17 @@ class GlassBackdropActionPill extends StatelessWidget {
         ? c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark))
         : (c.dark ? const Color(0x42121724) : const Color(0x52FFFFFF));
     final bg = active ? Color.alphaBlend(c.primarySoft, baseBg) : baseBg;
-    final rimPainter = _GlassRimPainter(
-      radius: 999,
-      dark: c.dark,
-      darkMix: scope.darkMix,
-      floating: true,
-      specular: optics.specular,
-      borderColor: active ? c.selectionBorder.withValues(alpha: 0.6) : null,
-    );
+    final wallpaper = scope.blurredWallpaper;
+    final rimPainter = wallpaper != null && !active && !scope.highContrast
+        ? null
+        : _GlassRimPainter(
+            radius: 999,
+            dark: c.dark,
+            darkMix: scope.darkMix,
+            floating: true,
+            specular: optics.specular,
+            borderColor: active ? c.selectionBorder.withValues(alpha: 0.6) : null,
+          );
     final interactive = !disabled && onTap != null;
     final inner = CustomPaint(
       foregroundPainter: rimPainter,
@@ -208,7 +219,7 @@ class GlassBackdropActionPill extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: bg,
+            color: wallpaper == null ? bg : null,
             image: scope.hasWallpaper ? scope.grain : null,
             borderRadius: BorderRadius.circular(999),
           ),
@@ -246,13 +257,13 @@ class GlassBackdropActionPill extends StatelessWidget {
         ),
       ),
     );
-    final wallpaper = scope.blurredWallpaper;
     final glass = wallpaper != null
         ? _WallpaperGlass(
             image: wallpaper,
             prevImage: scope.prevBlurredWallpaper,
             radius: 999,
             optics: optics,
+            wash: bg,
             child: inner,
           )
         : inner;
@@ -389,8 +400,6 @@ class SpeedtestActionPill extends StatelessWidget {
         ? (lightOnLight
               ? const Color(0x3D0A84FF)
               : (c.dark ? const Color(0x290A84FF) : const Color(0x1F007AFF)))
-        : lightOnLight
-        ? const Color(0x380E121C)
         : (c.dark ? const Color(0x14FFFFFF) : const Color(0x33FFFFFF));
     final fillGradient = LinearGradient(
       begin: Alignment.centerLeft,
@@ -507,6 +516,7 @@ class SingboardColors {
   final bool wallpaper;
   final bool? adaptiveInkLight;
   final Color? adaptiveInkColor;
+  final bool highContrast;
   final double? _mix;
   final SingboardColors? _lightPeer;
   final SingboardColors? _darkPeer;
@@ -515,6 +525,7 @@ class SingboardColors {
     this.wallpaper = false,
     this.adaptiveInkLight,
     this.adaptiveInkColor,
+    this.highContrast = false,
     double? darkMix,
     SingboardColors? lightPeer,
     SingboardColors? darkPeer,
@@ -530,6 +541,7 @@ class SingboardColors {
     final scope = context.dependOnInheritedWidgetOfExactType<GlassScope>();
     final hasWallpaper = scope?.hasWallpaper ?? false;
     final inPopover = scope?.inPopover ?? false;
+    final highContrast = scope?.highContrast ?? false;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final dm = scope?.darkMix ?? (dark ? 1.0 : 0.0);
     final effLight = inPopover ? dark : scope?.adaptiveInkLight;
@@ -538,6 +550,7 @@ class SingboardColors {
       final lightPeer = SingboardColors(
         false,
         wallpaper: hasWallpaper,
+        highContrast: highContrast,
         adaptiveInkLight: inPopover ? false : scope.lightAdaptiveInkLight,
         adaptiveInkColor: inPopover
             ? scope.lightModalInkColor
@@ -546,6 +559,7 @@ class SingboardColors {
       final darkPeer = SingboardColors(
         true,
         wallpaper: hasWallpaper,
+        highContrast: highContrast,
         adaptiveInkLight: inPopover ? true : scope.darkAdaptiveInkLight,
         adaptiveInkColor: inPopover
             ? scope.darkModalInkColor
@@ -554,6 +568,7 @@ class SingboardColors {
       return SingboardColors(
         dark,
         wallpaper: hasWallpaper,
+        highContrast: highContrast,
         adaptiveInkLight: effLight,
         adaptiveInkColor: effColor,
         darkMix: dm,
@@ -564,6 +579,7 @@ class SingboardColors {
     return SingboardColors(
       dark,
       wallpaper: hasWallpaper,
+      highContrast: highContrast,
       adaptiveInkLight: effLight,
       adaptiveInkColor: effColor,
       darkMix: dm,
@@ -627,11 +643,13 @@ class SingboardColors {
   );
   Color get muted => _blend(
     (c) => c.muted,
-    adaptiveInkColor != null
+    highContrast
+        ? ink.withValues(alpha: 0.98)
+        : adaptiveInkColor != null
         ? adaptiveInkColor!.withValues(
             alpha: usesLightInk
-                ? (dark ? 0.77 : 0.88)
-                : (wallpaper ? 0.88 : 0.77),
+                ? (dark ? 0.90 : 0.92)
+                : (wallpaper ? 0.92 : 0.82),
           )
         : wallpaper
         ? (dark ? const Color(0xCCD8E0F0) : const Color(0xFF3E3E44))
@@ -709,25 +727,21 @@ class SingboardColors {
   );
   Color get fill => _blend(
     (c) => c.fill,
-    _lightInkOnLightGlass
-        ? const Color(0x380C101C)
-        : (dark ? const Color(0x2294A6C8) : const Color(0x1F767680)),
+    dark ? const Color(0x2294A6C8) : const Color(0x1F767680),
   );
   Color get fillStrong => _blend(
     (c) => c.fillStrong,
-    _lightInkOnLightGlass
-        ? const Color(0x520C101C)
-        : (dark ? const Color(0x3894A6C8) : const Color(0x33767680)),
+    dark ? const Color(0x3894A6C8) : const Color(0x33767680),
   );
   Color get hairline => _blend(
     (c) => c.hairline,
-    usesLightInk ? const Color(0x24FFFFFF) : const Color(0x1F3C3C43),
+    highContrast
+        ? ink.withValues(alpha: 0.45)
+        : usesLightInk ? const Color(0x24FFFFFF) : const Color(0x1F3C3C43),
   );
   Color get segmentTrack => _blend(
     (c) => c.segmentTrack,
-    _lightInkOnLightGlass
-        ? const Color(0x3D080B14)
-        : (dark ? const Color(0x54060912) : const Color(0x0F3C3C43)),
+    dark ? const Color(0x54060912) : const Color(0x0F3C3C43),
   );
   Color get segmentThumb => _blend(
     (c) => c.segmentThumb,
@@ -743,21 +757,15 @@ class SingboardColors {
   );
   Color get tile => _blend(
     (c) => c.tile,
-    _lightInkOnLightGlass
-        ? const Color(0x330C101C)
-        : (dark ? const Color(0x4D1B2234) : const Color(0x38FFFFFF)),
+    dark ? const Color(0x4D1B2234) : const Color(0x38FFFFFF),
   );
   Color get glassRgb => _blend(
     (c) => c.glassRgb,
-    _lightInkOnLightGlass
-        ? const Color(0xFF0E121C)
-        : (dark ? const Color(0xFF0E111A) : const Color(0xFFFFFFFF)),
+    dark ? const Color(0xFF0E111A) : const Color(0xFFFFFFFF),
   );
   Color get floatingGlassRgb => _blend(
     (c) => c.floatingGlassRgb,
-    _lightInkOnLightGlass
-        ? const Color(0xFF101420)
-        : (dark ? const Color(0xFF1C2029) : const Color(0xFFFFFFFF)),
+    dark ? const Color(0xFF1C2029) : const Color(0xFFFFFFFF),
   );
   Color get popoverGlassRgb => _blend(
     (c) => c.popoverGlassRgb,
@@ -765,13 +773,7 @@ class SingboardColors {
   );
   Color get controlGlassRgb => _blend(
     (c) => c.controlGlassRgb,
-    _lightInkOnLightGlass
-        ? const Color(0xFF0C101A)
-        : (dark ? const Color(0xFF0B0E18) : const Color(0xFFFFFFFF)),
-  );
-  Color get backdropVeil => _blend(
-    (c) => c.backdropVeil,
-    dark ? const Color(0x00000000) : const Color(0x17FFFFFF),
+    dark ? const Color(0xFF0B0E18) : const Color(0xFFFFFFFF),
   );
   Color get chartInk => _blend(
     (c) => c.chartInk,
@@ -793,13 +795,19 @@ class SingboardColors {
         ];
 }
 
+const glassSolidFloor = 0.88;
+const glassSolidAlphaMax = 0.96;
+
+double liftGlassAlpha(double alpha, double base, double floor, double max) {
+  if (floor <= base || alpha >= max) return alpha;
+  return max - (max - alpha) * (max - floor) / (max - base);
+}
+
 class GlassScope extends InheritedWidget {
   final double tint;
   final double darkMix;
   final String? wallpaperPath;
   final int wallpaperRevision;
-  final bool contrastingBackdrop;
-  final bool busyBackdrop;
   final bool? adaptiveInkLight;
   final Color? adaptiveInkColor;
   final bool? lightAdaptiveInkLight;
@@ -809,14 +817,13 @@ class GlassScope extends InheritedWidget {
   final Color? modalInkColor;
   final Color? lightModalInkColor;
   final Color? darkModalInkColor;
-  final bool? backdropToneLight;
-  final bool? headerToneLight;
   final Color? navBackdropRgb;
   final ui.Image? sourceWallpaper;
   final ui.Image? lightTonedWallpaper;
   final ui.Image? darkTonedWallpaper;
   final ui.Image? blurredWallpaper;
   final ui.Image? prevBlurredWallpaper;
+  final bool highContrast;
   final bool inPopover;
 
   const GlassScope({
@@ -825,8 +832,6 @@ class GlassScope extends InheritedWidget {
     this.darkMix = 0.0,
     required this.wallpaperPath,
     required this.wallpaperRevision,
-    this.contrastingBackdrop = false,
-    this.busyBackdrop = false,
     this.adaptiveInkLight,
     this.adaptiveInkColor,
     this.lightAdaptiveInkLight,
@@ -836,69 +841,54 @@ class GlassScope extends InheritedWidget {
     this.modalInkColor,
     this.lightModalInkColor,
     this.darkModalInkColor,
-    this.backdropToneLight,
-    this.headerToneLight,
     this.navBackdropRgb,
     this.sourceWallpaper,
     this.lightTonedWallpaper,
     this.darkTonedWallpaper,
     this.blurredWallpaper,
     this.prevBlurredWallpaper,
+    this.highContrast = false,
     this.inPopover = false,
     required super.child,
   });
 
   bool get hasWallpaper => wallpaperPath != null && wallpaperPath!.isNotEmpty;
-  DecorationImage? get grain => tint < .65 ? null : const DecorationImage(
-    image: AssetImage('assets/glass_grain.png'),
-    fit: BoxFit.none,
-    alignment: Alignment.topLeft,
-    repeat: ImageRepeat.repeat,
-    filterQuality: FilterQuality.low,
-  );
-  double alpha(double raw, double floor) {
-    final t = tint.clamp(0.0, 1.0);
-    return contrastingBackdrop ? math.min(raw + 0.04 * t, math.max(floor, 0.84)) : raw;
+  DecorationImage? get grain {
+    if (tint <= .65) return null;
+    final u = ((tint - .65) / .35).clamp(0.0, 1.0);
+    return DecorationImage(
+      image: const AssetImage('assets/glass_grain.png'),
+      opacity: u * u * (3 - 2 * u),
+      fit: BoxFit.none,
+      alignment: Alignment.topLeft,
+      repeat: ImageRepeat.repeat,
+      filterQuality: FilterQuality.low,
+    );
   }
-  bool get _lightSmoked =>
-      !inPopover && (lightAdaptiveInkLight ?? adaptiveInkLight) == true;
+  double get _clarity => highContrast || inPopover ? 0 : _glassClarity(tint);
+  double _legible(double alpha, double base) => highContrast
+      ? liftGlassAlpha(alpha, base, glassSolidFloor, glassSolidAlphaMax)
+      : alpha;
+  static double _lightDensity(double t) => t * (.16 + .59 * t) / .75;
+  static double _darkDensity(double t) => t * (.22 + .46 * t) / .68;
+  static double lightCardBase(double t) => .05 + .75 * _lightDensity(t);
+
   double cardAlpha(bool dark) {
     final t = tint.clamp(0.0, 1.0);
-    final lightBase = _lightSmoked
-        ? 0.15 + 0.22 * t + 0.35 * t * t + (busyBackdrop ? 0.05 * (1.0 - 0.5 * t) : 0.0)
-        : 0.05 + 0.16 * t + 0.59 * t * t;
-    final lightA = alpha(lightBase, 0.84);
-    final darkA = alpha(0.14 + 0.22 * t + 0.46 * t * t, 0.84);
+    final lightA = _legible(lightCardBase(t), 0.05);
+    final darkA = _legible(.14 + .68 * _darkDensity(t), .14);
     return lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0);
   }
-  double floatingAlpha(bool dark) {
-    final t = tint.clamp(0.0, 1.0);
-    final lightBase = _lightSmoked
-        ? 0.14 + 0.26 * t + 0.34 * t * t + (busyBackdrop ? 0.04 * (1.0 - 0.5 * t) : 0.0)
-        : 0.05 + 0.30 * t + 0.45 * t * t;
-    final lightA = alpha(lightBase, 0.82);
-    final darkA = alpha(0.14 + 0.30 * t + 0.38 * t * t, 0.84);
-    return lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0);
-  }
+  double floatingAlpha(bool dark) => cardAlpha(dark);
+  double _solid(double alpha) => highContrast ? math.max(alpha, glassSolidFloor) : alpha;
   double popoverAlpha(bool dark) {
     final t = tint.clamp(0.0, 1.0);
-    final lightA = math.max(0.26 + 0.24 * t + 0.34 * t * t, 0.58);
-    final darkA = math.max(0.34 + 0.24 * t + 0.30 * t * t, 0.62);
-    return lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0);
+    final lightA = .58 + .26 * _lightDensity(t);
+    final darkA = .62 + .26 * _darkDensity(t);
+    return _solid(lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0));
   }
-  double controlAlphaFor(bool dark) {
-    final t = tint.clamp(0.0, 1.0);
-    final lightBase = _lightSmoked
-        ? 0.16 + 0.20 * t + 0.36 * t * t + (busyBackdrop ? 0.04 * (1.0 - 0.5 * t) : 0.0)
-        : 0.07 + 0.16 * t + 0.53 * t * t;
-    final lightA = alpha(lightBase, 0.80);
-    final darkA = alpha(0.14 + 0.20 * t + 0.46 * t * t, 0.82);
-    return lightA + (darkA - lightA) * darkMix.clamp(0.0, 1.0);
-  }
-  double get controlAlpha {
-    final t = tint.clamp(0.0, 1.0);
-    return alpha(0.07 + 0.16 * t + 0.53 * t * t, 0.80);
-  }
+  double controlAlphaFor(bool dark) => cardAlpha(dark);
+  double get controlAlpha => controlAlphaFor(darkMix >= .5);
 
   Color backdropInk(SingboardColors c) => c.ink;
 
@@ -906,173 +896,68 @@ class GlassScope extends InheritedWidget {
 
   Color backdropMuted(SingboardColors c) => c.muted;
 
-  List<Shadow>? backdropShadows() {
-    if (!hasWallpaper) return null;
-    if (adaptiveInkLight == true || darkMix >= 0.5) {
-      return const [
-        Shadow(color: Color(0x7D000000), offset: Offset(0, 1), blurRadius: 6),
-      ];
-    }
-    return null;
-  }
-
-  ({Color bg, Color border}) _ensurePillContrast(
-    Color ink,
-    bool lightInk,
-    Color surfaceRgb,
-    double h,
-    double s,
-    Color bg,
-    Color border,
-  ) {
-    double ratio(Color bgColor) {
-      final l1 = ink.computeLuminance();
-      final l2 = bgColor.computeLuminance();
-      final hi = math.max(l1, l2);
-      final lo = math.min(l1, l2);
-      return (hi + 0.05) / (lo + 0.05);
+  Color _selectionInk(Color surface, {required bool accent}) {
+    final luma = surface.computeLuminance() + .05;
+    final light = 1.05 / luma > luma / .05;
+    final limit = light ? Colors.white : Colors.black;
+    final target = highContrast ? 7.2 : (accent ? 4.9 : 7.0);
+    final ink = accent
+        ? (light ? const Color(0xFF32A9FF) : const Color(0xFF006BCF))
+        : (light ? const Color(0xFFF9FAFE) : const Color(0xFF121318));
+    double ratio(Color color) {
+      final value = color.computeLuminance() + .05;
+      return light ? value / luma : luma / value;
     }
 
-    if (ratio(Color.alphaBlend(bg, surfaceRgb)) >= 7.0) {
-      return (bg: bg, border: border);
-    }
-    final tintS = s < 0.08 ? 0.0 : math.min(s * 0.28, 0.18);
-    final target = HSLColor.fromAHSL(
-      1.0,
-      h,
-      tintS,
-      lightInk ? 0.10 : 0.96,
-    ).toColor();
-    var lo = 0.0;
-    var hi = 1.0;
-    for (var i = 0; i < 10; i++) {
-      final mid = (lo + hi) * 0.5;
-      final blended = Color.alphaBlend(target.withValues(alpha: mid), surfaceRgb);
-      if (ratio(blended) >= 7.0) {
+    if (ratio(ink) >= target) return ink;
+    if (!accent || ratio(limit) <= target) return limit;
+    var lo = 0.0, hi = 1.0;
+    for (var i = 0; i < 9; i++) {
+      final mid = (lo + hi) * .5;
+      if (ratio(Color.lerp(ink, limit, mid)!) >= target) {
         hi = mid;
       } else {
         lo = mid;
       }
     }
-    final a = hi.clamp(0.45, 0.94);
-    return (
-      bg: target.withValues(alpha: a),
-      border: Colors.white.withValues(
-        alpha: lightInk ? (0.30 + 0.14 * a) : (0.45 + 0.30 * a),
-      ),
-    );
+    return Color.lerp(ink, limit, hi)!;
+  }
+
+  ({Color bg, Color border, Color ink}) _selectionStyle(
+    SingboardColors c,
+    Color surface, {
+    bool bottom = false,
+  }) {
+    final fallback = c.dark ? const Color(0xFF0E1626) : const Color(0xFFE7F0FA);
+    final backdrop = Color.alphaBlend(surface, navBackdropRgb ?? fallback);
+    final bg = Color.lerp(
+      const Color(0x99D6D6E0),
+      bottom ? const Color(0x85000000) : const Color(0x99000000),
+      darkMix,
+    )!;
+    final border = Color.lerp(const Color(0x2635353B), const Color(0x38FFFFFF), darkMix)!;
+    final ink = _selectionInk(Color.alphaBlend(bg, backdrop), accent: bottom);
+    return (bg: bg, border: border, ink: ink);
   }
 
   ({Color bg, Color border, Color ink}) navSelectionStyle(
     SingboardColors c, {
     required double barAlpha,
-  }) {
-    if (!c.dark && c.usesLightInk) {
-      return (
-        bg: const Color(0x24FFFFFF),
-        border: const Color(0x66FFFFFF),
-        ink: c.ink,
-      );
-    }
-    final fallback = c.dark
-        ? const Color(0xFF0E1626)
-        : const Color(0xFFE7F0FA);
-    final backdrop = hasWallpaper ? (navBackdropRgb ?? fallback) : fallback;
-    final surface = c.floatingGlassRgb.withValues(alpha: barAlpha.clamp(0.0, 1.0));
-    final surfaceRgb = Color.alphaBlend(surface, backdrop);
-    final luma = surfaceRgb.computeLuminance();
-    final hsl = HSLColor.fromColor(surfaceRgb);
-    final h = hsl.hue;
-    final s = hsl.saturation;
-    final tintS = s < 0.08 ? 0.0 : math.min(s * 0.30, 0.18);
-
-    Color bg;
-    Color border;
-    if (!c.dark) {
-      if (luma >= 0.68) {
-        final base = HSLColor.fromAHSL(
-          1.0,
-          h,
-          math.min(s * 0.42, 0.22),
-          0.24,
-        ).toColor();
-        final a = 0.11 + 0.05 * ((luma - 0.68) / 0.32).clamp(0.0, 1.0);
-        bg = base.withValues(alpha: a);
-        border = base.withValues(alpha: (a * 1.45).clamp(0.0, 1.0));
-      } else {
-        final base = HSLColor.fromAHSL(1.0, h, tintS, 0.96).toColor();
-        final darkness = ((0.68 - luma) / 0.68).clamp(0.0, 1.0);
-        final a = 0.56 + 0.26 * darkness;
-        bg = base.withValues(alpha: a);
-        border = Colors.white.withValues(alpha: 0.42 + 0.30 * darkness);
-      }
-    } else if (luma < 0.42) {
-      final base = HSLColor.fromAHSL(
-        1.0,
-        h,
-        math.min(s * 0.35, 0.20),
-        0.88,
-      ).toColor();
-      final a = 0.18 + 0.10 * (1.0 - (luma / 0.42).clamp(0.0, 1.0));
-      bg = base.withValues(alpha: a);
-      border = base.withValues(alpha: math.min(a + 0.12, 0.42));
-    } else {
-      final base = HSLColor.fromAHSL(1.0, h, tintS, 0.12).toColor();
-      final lightness = ((luma - 0.42) / 0.58).clamp(0.0, 1.0);
-      final a = 0.66 + 0.20 * lightness;
-      bg = base.withValues(alpha: a);
-      border = Colors.white.withValues(alpha: 0.26 + 0.12 * lightness);
-    }
-
-    final ink = c.ink;
-    final safe = _ensurePillContrast(
-      ink,
-      c.dark,
-      surfaceRgb,
-      h,
-      s,
-      bg,
-      border,
-    );
-    return (bg: safe.bg, border: safe.border, ink: ink);
-  }
+  }) => _selectionStyle(c, c.floatingGlassRgb.withValues(alpha: barAlpha));
 
   ({Color bg, Color ink}) bottomNavSelectionStyle(
     SingboardColors c, {
     required Color barSurface,
   }) {
-    final fallback = c.dark
-        ? const Color(0xFF0E1626)
-        : const Color(0xFFE7F0FA);
-    final backdrop = hasWallpaper ? (navBackdropRgb ?? fallback) : fallback;
-    final surface = Color.alphaBlend(barSurface, backdrop);
-    final luma = surface.computeLuminance();
-    if (c.dark || c.usesLightInk) {
-      final alpha = (0.50 + 0.24 * luma).clamp(0.50, 0.68);
-      return (
-        bg: Colors.black.withValues(alpha: alpha),
-        ink: c.dark ? const Color(0xFF32A9FF) : const Color(0xFF82C4FF),
-      );
-    }
-
-    final bg = const Color(0xFF25252B).withValues(alpha: 0.14 + 0.04 * luma);
-    final selected = Color.alphaBlend(bg, surface).computeLuminance();
-    const accent = Color(0xFF006BCF);
-    final ratio = (selected + 0.05) / (accent.computeLuminance() + 0.05);
-    return (
-      bg: bg,
-      ink: ratio >= 3.2 ? accent : const Color(0xFF004FA8),
-    );
+    final style = _selectionStyle(c, barSurface, bottom: true);
+    return (bg: style.bg, ink: style.ink);
   }
 
   Color adaptivePillBg(SingboardColors c, {Color? tintOverlay}) {
     final t = tint.clamp(0.0, 1.0);
-    final smoked = !c.dark && c.usesLightInk;
     final base = Color.lerp(
       c.fill,
-      c.floatingGlassRgb.withValues(
-        alpha: smoked ? (busyBackdrop ? 0.28 : 0.24) : 0.24,
-      ),
+      c.floatingGlassRgb.withValues(alpha: 0.24),
       1.0 - t,
     )!;
     return tintOverlay == null ? base : Color.alphaBlend(tintOverlay, base);
@@ -1095,66 +980,7 @@ class GlassScope extends InheritedWidget {
 
   ({Color bg, Color border, Color ink}) adaptiveSelectionChip(
     SingboardColors c,
-  ) {
-    if (!c.dark && c.usesLightInk) {
-      return (
-        bg: const Color(0x24FFFFFF),
-        border: const Color(0x66FFFFFF),
-        ink: c.ink,
-      );
-    }
-    final fallback = c.dark ? const Color(0xFF0E1626) : const Color(0xFFE7F0FA);
-    final backdrop = hasWallpaper ? (navBackdropRgb ?? fallback) : fallback;
-    final t = tint.clamp(0.0, 1.0);
-    final cardAlpha = (0.12 + 0.24 * t + 0.38 * t * t).clamp(0.0, 1.0);
-    final surface = c.glassRgb.withValues(alpha: cardAlpha);
-    final surfaceRgb = Color.alphaBlend(surface, backdrop);
-    final luma = surfaceRgb.computeLuminance();
-    final hsl = HSLColor.fromColor(surfaceRgb);
-    final h = hsl.hue;
-    final s = hsl.saturation;
-    final tintS = s < 0.08 ? 0.0 : math.min(s * 0.36, 0.24);
-
-    Color bg;
-    Color border;
-    if (!c.dark) {
-      if (luma >= 0.22) {
-        final base = HSLColor.fromAHSL(1.0, h, math.min(s * 0.50, 0.30), 0.22).toColor();
-        final a = 0.16 + 0.08 * ((luma - 0.22) / 0.78).clamp(0.0, 1.0);
-        bg = base.withValues(alpha: a);
-        border = base.withValues(alpha: math.min(a * 1.7, 0.44));
-      } else {
-        final base = HSLColor.fromAHSL(1.0, h, tintS, 0.92).toColor();
-        final darkness = ((0.22 - luma) / 0.22).clamp(0.0, 1.0);
-        final a = 0.34 + 0.18 * darkness;
-        bg = base.withValues(alpha: a);
-        border = Colors.white.withValues(alpha: 0.42 + 0.22 * darkness);
-      }
-    } else if (luma < 0.42) {
-      final base = HSLColor.fromAHSL(1.0, h, math.min(s * 0.40, 0.24), 0.88).toColor();
-      final a = 0.17 + 0.08 * (1.0 - (luma / 0.42).clamp(0.0, 1.0));
-      bg = base.withValues(alpha: a);
-      border = base.withValues(alpha: math.min(a + 0.14, 0.44));
-    } else {
-      final base = HSLColor.fromAHSL(1.0, h, tintS, 0.12).toColor();
-      final lightness = ((luma - 0.42) / 0.58).clamp(0.0, 1.0);
-      final a = 0.56 + 0.20 * lightness;
-      bg = base.withValues(alpha: a);
-      border = Colors.white.withValues(alpha: 0.28 + 0.14 * lightness);
-    }
-
-    final ink = c.ink;
-    final safe = _ensurePillContrast(
-      ink,
-      c.dark,
-      surfaceRgb,
-      h,
-      s,
-      bg,
-      border,
-    );
-    return (bg: safe.bg, border: safe.border, ink: ink);
-  }
+  ) => _selectionStyle(c, c.glassRgb.withValues(alpha: cardAlpha(c.dark)));
 
   static GlassScope of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<GlassScope>() ??
@@ -1169,8 +995,6 @@ class GlassScope extends InheritedWidget {
   bool updateShouldNotify(GlassScope old) =>
       tint != old.tint ||
       (darkMix - old.darkMix).abs() > 0.001 ||
-      contrastingBackdrop != old.contrastingBackdrop ||
-      busyBackdrop != old.busyBackdrop ||
       adaptiveInkLight != old.adaptiveInkLight ||
       adaptiveInkColor != old.adaptiveInkColor ||
       lightAdaptiveInkLight != old.lightAdaptiveInkLight ||
@@ -1180,8 +1004,6 @@ class GlassScope extends InheritedWidget {
       modalInkColor != old.modalInkColor ||
       lightModalInkColor != old.lightModalInkColor ||
       darkModalInkColor != old.darkModalInkColor ||
-      backdropToneLight != old.backdropToneLight ||
-      headerToneLight != old.headerToneLight ||
       navBackdropRgb != old.navBackdropRgb ||
       wallpaperPath != old.wallpaperPath ||
       wallpaperRevision != old.wallpaperRevision ||
@@ -1190,6 +1012,7 @@ class GlassScope extends InheritedWidget {
       !identical(darkTonedWallpaper, old.darkTonedWallpaper) ||
       !identical(blurredWallpaper, old.blurredWallpaper) ||
       !identical(prevBlurredWallpaper, old.prevBlurredWallpaper) ||
+      highContrast != old.highContrast ||
       inPopover != old.inPopover;
 }
 
@@ -1310,23 +1133,168 @@ class _DefaultAuroraPainter extends CustomPainter {
 }
 
 class _GlassBackdropHost extends InheritedWidget {
-  const _GlassBackdropHost({required super.child});
+  final GlobalKey wallpaper;
+  const _GlassBackdropHost({required this.wallpaper, required super.child});
 
   @override
-  bool updateShouldNotify(_GlassBackdropHost old) => false;
+  bool updateShouldNotify(_GlassBackdropHost old) => wallpaper != old.wallpaper;
 }
 
-class GlassBackdrop extends StatelessWidget {
+class GlassBackdrop extends StatefulWidget {
   final Widget child;
   const GlassBackdrop({super.key, required this.child});
 
   @override
+  State<GlassBackdrop> createState() => _GlassBackdropState();
+}
+
+class _GlassBackdropState extends State<GlassBackdrop> {
+  final _wallKey = GlobalKey();
+  final contentKey = GlobalKey();
+  final controls = <_GlassControlBuilderState>{};
+  _BackdropSample? _wall, _content;
+  bool _pending = false, _dirty = false, _measuring = false;
+  int _revision = 0;
+  Duration? _lastRead;
+  Timer? _timer;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _revision++;
+    _wall = null;
+    refresh();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void refresh() {
+    if (!mounted || controls.isEmpty) return;
+    _dirty = true;
+    if (_pending) return;
+    _pending = true;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((time) async {
+      if (!mounted || controls.isEmpty) {
+        _pending = false;
+        return;
+      }
+      final last = _lastRead;
+      const interval = Duration(milliseconds: 96);
+      if (last != null && time - last < interval) {
+        _timer = Timer(interval - (time - last), () {
+          _pending = false;
+          refresh();
+        });
+        return;
+      }
+      _lastRead = time;
+      _dirty = false;
+      final revision = _revision;
+      try {
+        final host = context.getInheritedWidgetOfExactType<_GlassBackdropHost>();
+        final (wall, content) = await (
+          _wall == null ? _BackdropSample.read(host?.wallpaper ?? _wallKey) : Future.value(_wall),
+          controls.any((control) => control.overContent)
+              ? _BackdropSample.read(contentKey)
+              : Future<_BackdropSample?>.value(),
+        ).wait;
+        if (!mounted || revision != _revision) return;
+        _wall = wall;
+        _content = content;
+        _measureRows();
+      } on ParallelWaitError {
+        return;
+      } finally {
+        _pending = false;
+        if (_dirty) refresh();
+      }
+    });
+    binding.ensureVisualUpdate();
+  }
+
+  void scheduleMeasure() {
+    if (_measuring || _wall == null) return;
+    _measuring = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _measuring = false;
+      if (mounted) _measureRows();
+    });
+  }
+
+  void _measureRows() {
+    final wall = _wall;
+    if (wall == null) return;
+    final scope = context.getInheritedWidgetOfExactType<GlassScope>();
+    final dark = (scope?.darkMix ?? 0) >= .5;
+    final rows = <List<(_GlassControlBuilderState, Rect)>>[];
+    for (final control in controls) {
+      final bounds = control.bounds;
+      if (bounds == null || !wall.bounds.contains(bounds.center)) continue;
+      final row = rows.where((row) {
+        final (other, rect) = row.first;
+        return !control.widget.wallpaperLabel &&
+            !other.widget.wallpaperLabel &&
+            control.widget.sampleContent == other.widget.sampleContent &&
+            (rect.center.dy - bounds.center.dy).abs() < rect.height * .4;
+      }).firstOrNull;
+      if (row == null) {
+        rows.add([(control, bounds)]);
+      } else {
+        row.add((control, bounds));
+      }
+    }
+    for (final row in rows) {
+      final bounds = row.map((entry) => entry.$2).reduce((a, b) => a.expandToInclude(b));
+      final sample = _sampleRow(wall, bounds, row.first.$1.overContent);
+      final previous = row.map((entry) => entry.$1._lightInk).whereType<bool>().firstOrNull;
+      final threshold = dark
+          ? (previous == null ? .29 : (previous ? .32 : .26))
+          : (previous == null ? .20 : (previous ? .26 : .16));
+      final wash = SingboardColors(dark).floatingGlassRgb;
+      final surface = row.first.$1.widget.wallpaperLabel || scope == null
+          ? sample
+          : _glassSurface(sample, wash.withValues(alpha: scope.floatingAlpha(dark)), dark);
+      final luma = surface.computeLuminance();
+      final lightInk = luma < threshold;
+      for (final (control, _) in row) {
+        control.applyTone(sample, lightInk);
+      }
+    }
+  }
+
+  Color _sampleRow(_BackdropSample wall, Rect bounds, bool includeContent) {
+    var r = 0.0, g = 0.0, b = 0.0;
+    for (var y = 0; y < 4; y++) {
+      for (var x = 0; x < 12; x++) {
+        final pos = Offset(
+          bounds.left + (x + .5) * bounds.width / 12,
+          bounds.top + (y + .5) * bounds.height / 4,
+        );
+        final background = wall.pixel(pos);
+        final pixel = includeContent ? _content?.pixel(pos) : null;
+        final color = pixel == null ? background : Color.alphaBlend(pixel, background);
+        r += color.r;
+        g += color.g;
+        b += color.b;
+      }
+    }
+    return Color.from(alpha: 1, red: r / 48, green: g / 48, blue: b / 48);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final child = widget.child;
+    MediaQuery.sizeOf(context);
+    final scope = GlassScope.of(context);
     if (context.dependOnInheritedWidgetOfExactType<_GlassBackdropHost>() != null) {
       return child;
     }
     final c = SingboardColors.of(context);
-    final scope = GlassScope.of(context);
     final source = scope.sourceWallpaper;
     final dm = scope.darkMix;
     final toned = dm <= 0.001
@@ -1369,10 +1337,12 @@ class GlassBackdrop extends StatelessWidget {
       );
     }
     return _GlassBackdropHost(
+      wallpaper: _wallKey,
       child: Stack(
         fit: StackFit.expand,
         children: [
           RepaintBoundary(
+            key: _wallKey,
             child: scope.hasWallpaper
                 ? Stack(
                     fit: StackFit.expand,
@@ -1442,12 +1412,23 @@ class GlassBackdrop extends StatelessWidget {
   }
 }
 
+class _GlassSurface extends InheritedWidget {
+  const _GlassSurface({required super.child});
+
+  static bool contains(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_GlassSurface>() != null;
+
+  @override
+  bool updateShouldNotify(_GlassSurface old) => false;
+}
+
 class GlassControl extends StatelessWidget {
   final Widget child;
   final double radius;
   final Color? tint;
   final Color? borderColor;
   final bool bordered;
+  final bool floating;
 
   const GlassControl({
     super.key,
@@ -1456,6 +1437,7 @@ class GlassControl extends StatelessWidget {
     this.tint,
     this.borderColor,
     this.bordered = true,
+    this.floating = false,
   });
 
   @override
@@ -1467,10 +1449,10 @@ class GlassControl extends StatelessWidget {
     final edge = bordered
         ? Border.all(
             color: borderColor ??
-                (darkControl
+                (scope.highContrast
+                    ? c.ink.withValues(alpha: .75)
+                    : darkControl
                     ? Colors.white.withValues(alpha: .16)
-                    : c.usesLightInk
-                    ? Colors.white.withValues(alpha: .28)
                     : Colors.black.withValues(alpha: .08)),
             width: borderColor != null ? 0.85 : 0.65,
           )
@@ -1485,35 +1467,165 @@ class GlassControl extends StatelessWidget {
         child: child,
       );
     }
+    final wallpaper = scope.blurredWallpaper;
+    final refract = wallpaper != null && (floating || !_GlassSurface.contains(context));
+    final wash = Color.alphaBlend(
+      tint ?? (darkControl ? const Color(0x4805070E) : fill),
+      c.controlGlassRgb.withValues(alpha: scope.controlAlphaFor(darkControl)),
+    );
     final box = DecoratedBox(
       decoration: BoxDecoration(
-        color: Color.alphaBlend(
-          tint ??
-              (darkControl
-                  ? const Color(0x4805070E)
-                  : c.usesLightInk
-                  ? const Color(0x2C080B14)
-                  : fill),
-          c.controlGlassRgb.withValues(alpha: scope.controlAlphaFor(darkControl)),
-        ),
+        color: refract ? null : wash,
         borderRadius: BorderRadius.circular(radius),
         border: edge,
       ),
       child: child,
     );
-    final wallpaper = scope.blurredWallpaper;
-    if (wallpaper != null) {
-      return _WallpaperGlass(
-        image: wallpaper,
-        radius: radius,
-        child: box,
-      );
-    }
-    return box;
+    if (!refract) return box;
+    return _WallpaperGlass(
+      image: wallpaper,
+      prevImage: scope.prevBlurredWallpaper,
+      radius: radius,
+      optics: _glassOptics(scope.tint, floating: floating),
+      wash: wash,
+      child: box,
+    );
+  }
+}
+
+class GlassCapsule extends StatelessWidget {
+  final List<Widget> children;
+
+  const GlassCapsule({super.key, required this.children});
+
+  @override
+  Widget build(BuildContext context) => GlassControlBuilder(builder: _buildCapsule);
+
+  Widget _buildCapsule(BuildContext context) {
+    final c = SingboardColors.of(context);
+    return GlassControl(
+      radius: 999,
+      child: SizedBox(
+        height: 32,
+        child: Padding(
+          padding: const EdgeInsets.all(2),
+          child: Material(
+            type: MaterialType.transparency,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final (i, child) in children.indexed) ...[
+                  if (i > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: Center(
+                        child: Container(width: 1, height: 14, color: c.hairline),
+                      ),
+                    ),
+                  child,
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class GlassCapsuleAction extends StatelessWidget {
+  final String label;
+  final Color? color;
+  final Color pressColor;
+  final VoidCallback? onTap;
+
+  const GlassCapsuleAction({
+    super.key,
+    required this.label,
+    this.color,
+    required this.pressColor,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final ink = color ?? SingboardColors.of(context).ink;
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const StadiumBorder(),
+        hoverColor: pressColor,
+        highlightColor: pressColor,
+        splashColor: pressColor,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          child: Center(
+            child: Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w500,
+                color: onTap == null ? ink.withValues(alpha: ink.a * 0.45) : ink,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class GlassCapsulePlayback extends StatelessWidget {
+  final bool paused;
+  final VoidCallback onTap;
+
+  const GlassCapsulePlayback({
+    super.key,
+    required this.paused,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    return Tooltip(
+      message: paused ? '继续刷新' : '暂停刷新',
+      excludeFromSemantics: true,
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const StadiumBorder(),
+        hoverColor: c.fillStrong,
+        highlightColor: c.fillStrong,
+        splashColor: c.fillStrong,
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: paused ? c.primarySoft : null,
+            shape: StadiumBorder(
+              side: paused
+                  ? BorderSide(color: c.selectionBorder, width: 0.85)
+                  : BorderSide.none,
+            ),
+          ),
+          child: SizedBox(
+            width: 28,
+            child: PlaybackIcon(
+              paused: paused,
+              color: paused ? c.selectionInk : c.ink,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
 class GlassCard extends StatelessWidget {
+  static const defaultRadius = 22.0;
+
   final Widget child;
   final EdgeInsetsGeometry padding;
   final double radius;
@@ -1525,19 +1637,21 @@ class GlassCard extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.all(16),
-    this.radius = 18,
+    double? radius,
     this.floating = false,
     this.popover = false,
     this.tintColor,
     this.borderColor,
-  });
+  }) : radius = radius ?? (popover ? 18 : defaultRadius);
 
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
+    final child = _GlassSurface(child: this.child);
     final t = scope.tint.clamp(0.0, 1.0);
-    final optics = _glassOptics(t, floating: floating);
+    final panel = !popover && radius >= 18;
+    final optics = _glassOptics(t, floating: floating || popover, panel: panel, card: true);
     final useBackdrop = scope.hasWallpaper || popover || floating;
     final darkSurface = c.dark;
     final alpha = popover
@@ -1547,7 +1661,7 @@ class GlassCard extends StatelessWidget {
         : scope.cardAlpha(c.dark);
     final blur = useBackdrop
         ? (popover
-              ? math.max(_glassFloatingBlurSigma(t), 12.0)
+              ? 0.9 + _glassFloatingBlurSigma(t) * 1.08
               : floating
               ? _glassFloatingBlurSigma(t)
               : _glassBlurSigma(t))
@@ -1559,15 +1673,23 @@ class GlassCard extends StatelessWidget {
         : c.glassRgb;
     final bg = tintColor ?? glassBase.withValues(alpha: alpha);
     final shape = BorderRadius.circular(radius);
-    final rimPainter = _GlassRimPainter(
-      radius: radius,
-      dark: darkSurface,
-      darkMix: scope.darkMix,
-      floating: floating,
-      specular: optics.specular,
-      borderColor: borderColor,
-    );
-    if (!popover && (scope.hasWallpaper || scope.blurredWallpaper != null)) {
+    final implicitRim = borderColor == null && !scope.highContrast;
+    final shaderRim = floating || popover
+        ? blur > 0 && ui.ImageFilter.isShaderFilterSupported
+        : scope.blurredWallpaper != null;
+    final rimPainter = implicitRim && shaderRim
+        ? null
+        : _GlassRimPainter(
+            radius: radius,
+            dark: darkSurface,
+            darkMix: scope.darkMix,
+            floating: floating || popover,
+            specular: optics.specular,
+            opacity: implicitRim && panel ? .55 : 1,
+            borderColor:
+                borderColor ?? (scope.highContrast ? c.ink.withValues(alpha: .70) : null),
+          );
+    if (!popover && !floating && (scope.hasWallpaper || scope.blurredWallpaper != null)) {
       final wallpaper = scope.blurredWallpaper;
       final cardBox = CustomPaint(
         foregroundPainter: rimPainter,
@@ -1577,8 +1699,8 @@ class GlassCard extends StatelessWidget {
             decoration: BoxDecoration(
               color: wallpaper == null
                   ? (tintColor ??
-                        glassBase.withValues(alpha: scope.alpha(alpha, 0.72)))
-                  : bg,
+                        glassBase.withValues(alpha: alpha))
+                  : null,
               image: scope.grain,
               borderRadius: shape,
             ),
@@ -1586,32 +1708,15 @@ class GlassCard extends StatelessWidget {
           ),
         ),
       );
-      return DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: shape,
-          boxShadow: c.dark
-              ? [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: .46),
-                    blurRadius: 20,
-                    spreadRadius: -6,
-                    offset: const Offset(0, 7),
-                  ),
-                ]
-              : [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: .10),
-                    blurRadius: 16,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-        ),
+      return CustomPaint(
+        painter: _GlassCardShadow(radius, scope.darkMix, floating: false),
         child: wallpaper != null
             ? _WallpaperGlass(
                 image: wallpaper,
                 prevImage: scope.prevBlurredWallpaper,
                 radius: radius,
                 optics: optics,
+                wash: bg,
                 child: cardBox,
               )
             : cardBox,
@@ -1653,8 +1758,6 @@ class GlassCard extends StatelessWidget {
             darkMix: scope.darkMix,
             wallpaperPath: scope.wallpaperPath,
             wallpaperRevision: scope.wallpaperRevision,
-            contrastingBackdrop: scope.contrastingBackdrop,
-            busyBackdrop: scope.busyBackdrop,
             adaptiveInkLight: scope.adaptiveInkLight,
             adaptiveInkColor: scope.adaptiveInkColor,
             lightAdaptiveInkLight: scope.lightAdaptiveInkLight,
@@ -1664,14 +1767,13 @@ class GlassCard extends StatelessWidget {
             modalInkColor: scope.modalInkColor,
             lightModalInkColor: scope.lightModalInkColor,
             darkModalInkColor: scope.darkModalInkColor,
-            backdropToneLight: scope.backdropToneLight,
-            headerToneLight: scope.headerToneLight,
             navBackdropRgb: scope.navBackdropRgb,
             sourceWallpaper: scope.sourceWallpaper,
             lightTonedWallpaper: scope.lightTonedWallpaper,
             darkTonedWallpaper: scope.darkTonedWallpaper,
             blurredWallpaper: scope.blurredWallpaper,
             prevBlurredWallpaper: scope.prevBlurredWallpaper,
+            highContrast: scope.highContrast,
             inPopover: true,
             child: Builder(
               builder: (popoverContext) => DefaultTextStyle.merge(
@@ -1688,7 +1790,6 @@ class GlassCard extends StatelessWidget {
       foregroundPainter: rimPainter,
       child: Container(
         decoration: BoxDecoration(
-          color: bg,
           image: scope.grain,
           borderRadius: shape,
         ),
@@ -1701,48 +1802,26 @@ class GlassCard extends StatelessWidget {
           ? _GlassFilter(
               blur: blur,
               radius: radius,
+              card: true,
+              popover: popover,
+              wash: bg,
+              depth: popover ? 0.29 : 0.22,
               rim: popover ? 20 : 22,
-              amount: popover ? 12 : 13,
+              amount: popover ? 12 : 13 * (panel ? .90 : 1.0),
+              squircleN: optics.squircleN,
               spread: 0.055,
               child: box,
             )
           : box,
     );
-    if (t >= 0.7) {
-      return RepaintBoundary(
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: shape,
-            boxShadow: popover
-                ? [
-                    BoxShadow(
-                      color: (c.dark ? Colors.black : const Color(0xFF0F172A))
-                          .withValues(alpha: c.dark ? .52 : .20),
-                      blurRadius: 32,
-                      offset: const Offset(0, 12),
-                    ),
-                    BoxShadow(
-                      color: (c.dark ? Colors.black : const Color(0xFF0F172A))
-                          .withValues(alpha: c.dark ? .32 : .10),
-                      blurRadius: 10,
-                      offset: const Offset(0, 3),
-                    ),
-                  ]
-                : [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: c.dark ? .34 : .10),
-                      blurRadius: 18,
-                      offset: const Offset(0, 4),
-                    ),
-                  ],
-          ),
-          child: clipped,
-        ),
-      );
-    }
     return RepaintBoundary(
       child: CustomPaint(
-        painter: _GlassCardShadow(radius, darkSurface, elevated: popover),
+        painter: _GlassCardShadow(
+          radius,
+          scope.darkMix,
+          floating: true,
+          elevated: popover,
+        ),
         child: clipped,
       ),
     );
@@ -1784,19 +1863,6 @@ class _GlassRimPainter extends CustomPainter {
       rect.deflate(strokeWidth * 0.5),
       Radius.circular(math.max(0.0, clampedR - strokeWidth * 0.5)),
     );
-    if (floating && dm < 0.99) {
-      final contourAlpha =
-          (0.065 * (1.0 - dm) * (0.45 + 0.55 * spec) * op).clamp(0.0, 1.0);
-      if (contourAlpha > 0.004) {
-        canvas.drawRRect(
-          outer,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 0.75
-            ..color = Color.fromRGBO(15, 23, 42, contourAlpha),
-        );
-      }
-    }
     if (borderColor != null && borderColor!.a * op > 0.002) {
       canvas.drawRRect(
         outer,
@@ -1806,55 +1872,39 @@ class _GlassRimPainter extends CustomPainter {
           ..color = borderColor!.withValues(alpha: (borderColor!.a * op).clamp(0.0, 1.0)),
       );
     }
-    double mix(double a, double b) => a + (b - a) * dm;
-    final specScale = (borderColor != null && borderColor!.a > 0.002 ? 0.55 : 1.0) * op;
-    final keyA =
-        (mix(
-              floating ? 0.23 + 0.24 * spec : 0.15 + 0.18 * spec,
-              floating ? 0.22 + 0.26 * spec : 0.16 + 0.20 * spec,
-            ) *
-            specScale)
-            .clamp(0.0, 1.0);
-    final midA =
-        (mix(
-              floating ? 0.10 + 0.06 * spec : 0.07 + 0.05 * spec,
-              floating ? 0.09 + 0.06 * spec : 0.06 + 0.04 * spec,
-            ) *
-            specScale)
-            .clamp(0.0, 1.0);
-    final lowA =
-        (mix(0.04 + 0.03 * spec, floating ? 0.05 + 0.03 * spec : 0.03 + 0.02 * spec) *
-            specScale)
-            .clamp(0.0, 1.0);
-    final bounceA =
-        (mix(
-              floating ? 0.20 + 0.14 * spec : 0.14 + 0.10 * spec,
-              floating ? 0.19 + 0.15 * spec : 0.15 + 0.12 * spec,
-            ) *
-            specScale)
-            .clamp(0.0, 1.0);
-    final specColor = Color.lerp(Colors.white, const Color(0xFFEAF3FF), dm)!;
-    final rimShape = floating
-        ? RRect.fromRectAndRadius(
-            rect.deflate(1.1),
-            Radius.circular(math.max(0.0, clampedR - 1.1)),
-          )
-        : outer;
+    final strength = spec * op * (borderColor == null ? 1.0 : 0.4);
+    final light = Color.lerp(Colors.white, const Color(0xFFEAF3FF), dm)!;
+    double smooth(double x) => x * x * (3 - 2 * x);
+    final curvature = ((2 * clampedR / size.shortestSide - .4) / .6).clamp(0.0, 1.0);
+    final roundness = smooth(curvature) * smooth(size.shortestSide / size.longestSide);
+    final reflectionScale = 1 - dm * (.64 - .12 * roundness);
+    final highlight = (floating ? .56 : .48) * strength * reflectionScale;
+    final ring = light.withValues(alpha: highlight * .56);
+    final side = Color.lerp(
+      Color.fromRGBO(15, 23, 42, (.12 - .04 * dm) * strength),
+      ring,
+      roundness,
+    )!;
+    Color reflection(double weight) =>
+        Color.lerp(light.withValues(alpha: highlight * weight), ring, roundness)!;
+    final turn = (clampedR / size.height).clamp(.01, .5);
     final rimPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = floating ? 0.75 : strokeWidth
+      ..strokeWidth = strokeWidth
       ..shader = LinearGradient(
-        begin: Alignment(-1.0 + shift * 0.25, -1.0),
-        end: Alignment(1.0 + shift * 0.25, 1.0),
-        stops: const [0.0, 0.34, 0.68, 1.0],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        stops: [0, turn * .45, turn, 1 - turn, 1 - turn * .45, 1],
         colors: [
-          specColor.withValues(alpha: keyA),
-          specColor.withValues(alpha: midA),
-          specColor.withValues(alpha: lowA),
-          specColor.withValues(alpha: bounceA),
+          reflection(1 + .10 * shift),
+          reflection(.12),
+          side,
+          side,
+          reflection(.10),
+          reflection(.90 - .10 * shift),
         ],
       ).createShader(rect);
-    canvas.drawRRect(rimShape, rimPaint);
+    canvas.drawRRect(outer, rimPaint);
   }
 
   @override
@@ -1934,41 +1984,53 @@ class _GlassOuterShadow extends CustomPainter {
 }
 
 class _GlassCardShadow extends CustomPainter {
-  const _GlassCardShadow(this.radius, this.dark, {this.elevated = false});
+  const _GlassCardShadow(
+    this.radius,
+    this.darkMix, {
+    required this.floating,
+    this.elevated = false,
+  });
+
   final double radius;
-  final bool dark;
+  final double darkMix;
+  final bool floating;
   final bool elevated;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final bounds = Offset.zero & size;
-    final shape = RRect.fromRectAndRadius(bounds, Radius.circular(radius));
-    final mask = Path()
-      ..fillType = PathFillType.evenOdd
-      ..addRect(bounds.inflate(80))
-      ..addRRect(shape);
-    canvas.save();
-    canvas.clipPath(mask);
-    final baseColor = dark ? Colors.black : const Color(0xFF0F172A);
-    final shadow = BoxShadow(
-      color: baseColor.withValues(
-        alpha: elevated ? (dark ? .62 : .22) : (dark ? .55 : .16),
-      ),
-      blurRadius: elevated ? (dark ? 38 : 34) : (dark ? 30 : 24),
-      offset: Offset(0, elevated ? (dark ? 14 : 12) : (dark ? 10 : 8)),
-      spreadRadius: elevated ? -8 : -12,
-    );
-    canvas.drawRRect(shape.shift(shadow.offset).inflate(shadow.spreadRadius), shadow.toPaint());
+    if (size.isEmpty) return;
+    final density = darkMix;
+    final thickness = (size.shortestSide / 240).clamp(0.0, 1.0);
+    final lift = (floating ? 1.0 : 0.72) + 0.18 * thickness + (elevated ? 0.36 : 0);
+    final panel = !elevated && radius >= 18;
+    final shadowAlpha = elevated ? 0.14 + 0.36 * density : 0.08 + 0.11 * density;
+    _GlassOuterShadow(
+      radius: radius,
+      dark: darkMix >= .5,
+      alpha: shadowAlpha * lift * (panel ? .72 : 1),
+      blurRadius: (22 + 6 * density) * lift,
+      spreadRadius: -math.min(size.shortestSide * 0.18, elevated ? 8.0 : panel ? 16.0 : 12.0),
+      offset: Offset(0, (8 + 3 * density) * lift),
+    ).paint(canvas, size);
+    if (panel) return;
+    final shape = RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(radius));
     canvas.drawRRect(
-      shape.inflate(.5),
-      Paint()..color = baseColor.withValues(alpha: dark ? .6 : (elevated ? .11 : .08)),
+      shape.inflate(.25),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = .5
+        ..color = Colors.black.withValues(
+          alpha: (0.08 + 0.24 * density) * lift,
+        ),
     );
-    canvas.restore();
   }
 
   @override
   bool shouldRepaint(_GlassCardShadow old) =>
-      old.radius != radius || old.dark != dark || old.elevated != elevated;
+      old.radius != radius ||
+      old.darkMix != darkMix ||
+      old.floating != floating ||
+      old.elevated != elevated;
 }
 
 class GlassApiGate extends StatelessWidget {
@@ -2002,6 +2064,165 @@ class GlassApiGate extends StatelessWidget {
   }
 }
 
+class _BackdropSample {
+  final Rect bounds;
+  final int width, height;
+  final List<int> bytes;
+  const _BackdropSample(this.bounds, this.width, this.height, this.bytes);
+
+  static Future<_BackdropSample?> read(GlobalKey key) async {
+    final box = key.currentContext?.findRenderObject();
+    if (box is! RenderRepaintBoundary || !box.attached || !box.hasSize || box.size.isEmpty) {
+      return null;
+    }
+    final bounds = box.localToGlobal(Offset.zero) & box.size;
+    final scale = math.min(.1, 96 / box.size.longestSide);
+    final image = await box.toImage(pixelRatio: scale);
+    try {
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+      if (bytes == null) return null;
+      return _BackdropSample(
+        bounds,
+        image.width,
+        image.height,
+        bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+      );
+    } finally {
+      image.dispose();
+    }
+  }
+
+  Color pixel(Offset pos) {
+    if (!bounds.contains(pos)) return Colors.transparent;
+    final x = ((pos.dx - bounds.left) * width / bounds.width).floor().clamp(0, width - 1);
+    final y = ((pos.dy - bounds.top) * height / bounds.height).floor().clamp(0, height - 1);
+    final i = (y * width + x) * 4;
+    return Color.fromARGB(bytes[i + 3], bytes[i], bytes[i + 1], bytes[i + 2]);
+  }
+}
+
+class GlassScrollContent extends StatelessWidget {
+  final Widget child;
+  const GlassScrollContent({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final host = context.findAncestorStateOfType<_GlassBackdropState>();
+    if (host == null) return child;
+    host.refresh();
+    return NotificationListener<ScrollNotification>(
+      onNotification: (_) {
+        host.refresh();
+        return false;
+      },
+      child: RepaintBoundary(key: host.contentKey, child: child),
+    );
+  }
+}
+
+class GlassControlBuilder extends StatefulWidget {
+  final WidgetBuilder builder;
+  final GlobalKey? boundsKey;
+  final bool wallpaperLabel;
+  final bool sampleContent;
+  const GlassControlBuilder({
+    super.key,
+    this.boundsKey,
+    this.wallpaperLabel = false,
+    this.sampleContent = true,
+    required this.builder,
+  });
+
+  @override
+  State<GlassControlBuilder> createState() => _GlassControlBuilderState();
+}
+
+class _GlassControlBuilderState extends State<GlassControlBuilder> {
+  _GlassBackdropState? _host;
+  Color? _sample;
+  bool? _lightInk;
+  bool get overContent => widget.sampleContent && !widget.wallpaperLabel;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = GlassScope.of(context);
+    final host = scope.highContrast || scope.inPopover || _GlassSurface.contains(context) ||
+            context.findAncestorWidgetOfExactType<GlassScrollContent>() != null ||
+            (widget.wallpaperLabel && !scope.hasWallpaper)
+        ? null
+        : context.findAncestorStateOfType<_GlassBackdropState>();
+    if (host == _host) return;
+    _host?.controls.remove(this);
+    _host = host;
+    _sample = null;
+    _lightInk = null;
+    host?.controls.add(this);
+    host?.refresh();
+  }
+
+  @override
+  void dispose() {
+    _host?.controls.remove(this);
+    super.dispose();
+  }
+
+  Rect? get bounds {
+    if (!mounted) return null;
+    final box = (widget.boundsKey?.currentContext ?? context).findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize || box.size.isEmpty) return null;
+    final rect = box.localToGlobal(Offset.zero) & box.size;
+    return rect.isFinite ? rect : null;
+  }
+
+  void applyTone(Color sample, bool next) {
+    if (widget.wallpaperLabel && next == _lightInk) return;
+    final previous = _sample;
+    if (next == _lightInk && previous != null &&
+        (sample.r - previous.r).abs() < .02 &&
+        (sample.g - previous.g).abs() < .02 &&
+        (sample.b - previous.b).abs() < .02) {
+      return;
+    }
+    setState(() {
+      _lightInk = next;
+      _sample = sample;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = GlassScope.of(context);
+    if (_host == null) return Builder(builder: widget.builder);
+    _host!.scheduleMeasure();
+    final light = _lightInk;
+    final ink = light == null
+        ? null
+        : (light ? const Color(0xFFF9FAFE) : const Color(0xFF121318));
+    return GlassScope(
+      tint: scope.tint,
+      darkMix: scope.darkMix,
+      wallpaperPath: scope.wallpaperPath,
+      wallpaperRevision: scope.wallpaperRevision,
+      highContrast: scope.highContrast,
+      inPopover: scope.inPopover,
+      adaptiveInkLight: light ?? scope.adaptiveInkLight,
+      adaptiveInkColor: ink ?? scope.adaptiveInkColor,
+      lightAdaptiveInkLight: light ?? scope.lightAdaptiveInkLight,
+      darkAdaptiveInkLight: light ?? scope.darkAdaptiveInkLight,
+      lightAdaptiveInkColor: ink ?? scope.lightAdaptiveInkColor,
+      darkAdaptiveInkColor: ink ?? scope.darkAdaptiveInkColor,
+      navBackdropRgb: _sample ?? scope.navBackdropRgb,
+      sourceWallpaper: scope.sourceWallpaper,
+      lightTonedWallpaper: scope.lightTonedWallpaper,
+      darkTonedWallpaper: scope.darkTonedWallpaper,
+      blurredWallpaper: scope.blurredWallpaper,
+      prevBlurredWallpaper: scope.prevBlurredWallpaper,
+      child: Builder(builder: widget.builder),
+    );
+  }
+}
+
 class GlassHeaderPill extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -2019,7 +2240,9 @@ class GlassHeaderPill extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => GlassControlBuilder(builder: _buildPill);
+
+  Widget _buildPill(BuildContext context) {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
     final t = scope.tint.clamp(0.0, 1.0);
@@ -2027,27 +2250,30 @@ class GlassHeaderPill extends StatelessWidget {
     final blur = _glassFloatingBlurSigma(t) * op;
     Widget content = Padding(
       padding: padding,
-      child: width != null
-          ? Center(child: child)
-          : Center(widthFactor: 1.0, heightFactor: height != null ? null : 1.0, child: child),
+      child: DefaultTextStyle.merge(
+        style: TextStyle(color: c.ink),
+        child: width != null
+            ? Center(child: child)
+            : Center(widthFactor: 1.0, heightFactor: height != null ? null : 1.0, child: child),
+      ),
     );
     if (width != null || height != null) {
       content = SizedBox(width: width, height: height, child: content);
     }
     final body = CustomPaint(
-      foregroundPainter: _GlassRimPainter(
-        radius: 999,
-        dark: c.dark,
-        darkMix: scope.darkMix,
-        floating: true,
-        opacity: op,
-        specular: _glassOptics(t).specular,
-      ),
+      foregroundPainter: ui.ImageFilter.isShaderFilterSupported && !scope.highContrast
+          ? null
+          : _GlassRimPainter(
+              radius: 999,
+              dark: c.dark,
+              darkMix: scope.darkMix,
+              floating: true,
+              opacity: op,
+              specular: _glassOptics(t).specular,
+            ),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: c.floatingGlassRgb.withValues(
-            alpha: scope.floatingAlpha(c.dark) * op,
-          ),
+          color: op > 0.02 ? null : c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark) * op),
           image: op > 0.02 ? scope.grain : null,
           borderRadius: BorderRadius.circular(999),
         ),
@@ -2073,6 +2299,8 @@ class GlassHeaderPill extends StatelessWidget {
                 blur: blur,
                 radius: 999,
                 rim: 15,
+                wash: c.floatingGlassRgb.withValues(alpha: scope.floatingAlpha(c.dark) * op),
+                depth: 0.22 * op,
                 amount: 11 * op,
                 spread: 0.06,
                 specular: 0.90 * op,
@@ -2459,7 +2687,6 @@ class GlassStatusPill extends StatelessWidget {
               height: 16 / 12,
               fontFeatures: const [FontFeature.tabularFigures()],
               fontWeight: FontWeight.w500,
-              color: c.ink,
             ),
           ),
         ],
@@ -2506,13 +2733,11 @@ class GlassAppHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = SingboardColors.of(context);
     final progress = (scrollProgress > 0 ? scrollProgress : (scrolled ? 1.0 : 0.0)).clamp(0.0, 1.0);
     final titleStyle = TextStyle(
       fontSize: 15,
       fontWeight: FontWeight.w600,
       letterSpacing: -0.2,
-      color: c.ink,
     );
     final Widget defaultTitle = scrolledTitle != null && scrolledTitle != title
         ? Stack(
@@ -2629,7 +2854,13 @@ class GlassAppHeader extends StatelessWidget {
                           child: SizedBox.square(
                             dimension: 34,
                             child: Center(
-                              child: PanelIcon('settings', size: 17, color: c.ink),
+                              child: Builder(
+                                builder: (context) => PanelIcon(
+                                  'settings',
+                                  size: 17,
+                                  color: SingboardColors.of(context).ink,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -2663,7 +2894,9 @@ class GlassSearchField extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => GlassControlBuilder(builder: _buildSearch);
+
+  Widget _buildSearch(BuildContext context) {
     final c = SingboardColors.of(context);
     return GlassControl(
       radius: 10,
@@ -2790,9 +3023,16 @@ class _GlassSegmentedState<T> extends State<GlassSegmented<T>> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.floating) {
+      return GlassHeaderPill(height: null, child: Builder(builder: _buildTrack));
+    }
+    return _buildTrack(context);
+  }
+
+  Widget _buildTrack(BuildContext context) {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
-    final sel = scope.navSelectionStyle(c, barAlpha: scope.controlAlpha);
+    final sel = scope.navSelectionStyle(c, barAlpha: widget.floating ? scope.floatingAlpha(c.dark) : scope.controlAlpha);
     final disableAnim = MediaQuery.disableAnimationsOf(context);
     final showSlider = _ready && _lensLeft != null && _lensWidth != null;
 
@@ -2893,9 +3133,7 @@ class _GlassSegmentedState<T> extends State<GlassSegmented<T>> {
           ],
         ),
       );
-    if (widget.floating) {
-      return GlassHeaderPill(height: null, child: inner);
-    }
+    if (widget.floating) return inner;
     return GlassControl(
       radius: 999,
       tint: c.segmentTrack,
@@ -2904,26 +3142,223 @@ class _GlassSegmentedState<T> extends State<GlassSegmented<T>> {
   }
 }
 
-class GlassToggle extends StatelessWidget {
+class GlassTapArea extends SingleChildRenderObjectWidget {
+  final EdgeInsets slop;
+  const GlassTapArea({super.key, required this.slop, required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderGlassTapArea(slop);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderGlassTapArea renderObject,
+  ) => renderObject.slop = slop;
+}
+
+class _RenderGlassTapArea extends RenderProxyBox {
+  EdgeInsets slop;
+  _RenderGlassTapArea(this.slop);
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (super.hitTest(result, position: position)) return true;
+    final target = child;
+    if (target == null ||
+        size.contains(position) ||
+        !slop.inflateRect(Offset.zero & size).contains(position)) {
+      return false;
+    }
+    final center = size.center(Offset.zero);
+    return result.addWithRawTransform(
+      transform: MatrixUtils.forceToPoint(center),
+      position: center,
+      hitTest: (result, _) => target.hitTest(result, position: center),
+    );
+  }
+}
+
+class GlassToggle extends StatefulWidget {
   const GlassToggle({super.key, required this.value, required this.onChanged});
   final bool value;
   final ValueChanged<bool>? onChanged;
+
+  @override
+  State<GlassToggle> createState() => _GlassToggleState();
+}
+
+class _GlassToggleState extends State<GlassToggle>
+    with SingleTickerProviderStateMixin {
+  final _press = _GlassSpring(0, .85, 680);
+  late final _follow = _GlassSpring(widget.value ? 1 : 0, .95, 520);
+  late final Ticker _ticker = createTicker(_tick);
+  Duration _last = Duration.zero;
+
+  void _start() {
+    if (_ticker.isActive) return;
+    _last = Duration.zero;
+    _ticker.start();
+  }
+
+  void _hold(bool active) {
+    _press.target = active ? 1 : 0;
+    _start();
+  }
+
+  void _tick(Duration elapsed) {
+    final dt = ((elapsed - _last).inMicroseconds / 1e6).clamp(.001, .05);
+    _last = elapsed;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _press.snap();
+      _follow.snap();
+    } else {
+      _press.step(dt);
+      _follow.step(dt);
+    }
+    if (_press.settled && _follow.settled) {
+      _press.snap();
+      _follow.snap();
+      _ticker.stop();
+    }
+    setState(() {});
+  }
+
+  @override
+  void didUpdateWidget(GlassToggle oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value == widget.value) return;
+    _follow.target = widget.value ? 1 : 0;
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
-    return Semantics(toggled: value, enabled: onChanged != null, child: InkResponse(
-      onTap: onChanged == null ? null : () => onChanged!(!value),
-      radius: 21,
-      child: Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: AnimatedOpacity(
-        opacity:onChanged == null ? .45 : 1, duration: const Duration(milliseconds:150),
-        child: AnimatedContainer(
-          width: 32,height:20,padding:const EdgeInsets.all(1.5),duration:const Duration(milliseconds:160),
-          decoration: BoxDecoration(color:value ? c.success : c.fill, borderRadius:BorderRadius.circular(12),border:Border.all(color:value ? c.success : c.muted.withValues(alpha:.5),width:1)),
-          child: AnimatedAlign(alignment:value ? Alignment.centerRight : Alignment.centerLeft,duration:const Duration(milliseconds:160),curve:Curves.easeOut,
-            child: Container(width:14,height:14,decoration:BoxDecoration(shape:BoxShape.circle,color:Colors.white,border:Border.all(width:.5,color:c.muted.withValues(alpha:.3)),boxShadow:[BoxShadow(color:Colors.black.withValues(alpha:.14),blurRadius:2,offset:const Offset(0,1))]))),
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final changed = widget.onChanged;
+    final active = _press.value.clamp(0.0, 1.0);
+    final position = _follow.value.clamp(0.0, 1.0);
+    final speed = _follow.velocity;
+    final flow = speed / (1.5 + speed.abs()) * active * (rtl ? -1 : 1);
+    final stretch = 1 + .16 * flow.abs();
+    final width = (18 + 10 * active) * stretch;
+    final height = (18 + 6 * active) / stretch;
+    return GlassTapArea(
+      slop: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      child: Semantics(
+        toggled: widget.value,
+        enabled: changed != null,
+        child: InkResponse(
+          onTap: changed == null ? null : () => changed(!widget.value),
+          onTapDown: changed == null ? null : (_) => _hold(true),
+          onTapUp: changed == null ? null : (_) => _hold(false),
+          onTapCancel: changed == null ? null : () => _hold(false),
+          radius: 21,
+          splashColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            child: AnimatedOpacity(
+              opacity: changed == null ? .45 : 1,
+              duration: const Duration(milliseconds: 150),
+              child: SizedBox(
+                width: 40,
+                height: 22,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  fit: StackFit.expand,
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Color.lerp(c.fill, c.success, position),
+                        borderRadius: BorderRadius.circular(99),
+                        border: Border.all(
+                          color: Color.lerp(
+                            c.muted.withValues(alpha: .5),
+                            c.success,
+                            position,
+                          )!,
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      left: 11 + 18 * (rtl ? 1 - position : position) - width * .5,
+                      top: 11 - height * .5,
+                      width: width,
+                      height: height,
+                      child: _GlassThumb(active: active, flow: flow, scale: .72),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ),
-      )),
-    ));
+      ),
+    );
+  }
+}
+
+class _GlassThumb extends StatelessWidget {
+  final double active, flow, scale;
+  const _GlassThumb({
+    required this.active,
+    required this.flow,
+    this.scale = 1,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = SingboardColors.of(context);
+    return IgnorePointer(
+      child: CustomPaint(
+        painter: _GlassOuterShadow(
+          radius: 99,
+          dark: c.dark,
+          alpha: c.dark ? .28 : .16,
+          offset: Offset(0, 2 * scale),
+          blurRadius: (6 + 2 * active) * scale,
+          spreadRadius: -scale,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(99),
+          child: _GlassFilter(
+            blur: 0,
+            opacity: active,
+            radius: 99,
+            rim: 11 * scale,
+            amount: 6.4 * scale * active,
+            depth: active,
+            spread: .09 * active,
+            specular: active,
+            lightShift: flow,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(
+                  alpha: 1 - (c.dark ? .93 : .86) * active,
+                ),
+                borderRadius: BorderRadius.circular(99),
+                border: Border.all(
+                  width: .75,
+                  color: Color.lerp(
+                    const Color(0x16000000),
+                    Colors.white.withValues(alpha: c.dark ? .24 : .42),
+                    active,
+                  )!,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -2939,27 +3374,34 @@ class GlassTintSliderWidget extends StatelessWidget {
     this.onChangeEnd,
   });
 
+  static double positionForTint(double tint) =>
+      1 - math.sqrt(1 - tint.clamp(0.0, 1.0));
+
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
+    final position = positionForTint(value);
     double snap(double v) {
       final clamped = v.clamp(0.0, 1.0);
       if ((clamped - 0.5).abs() <= 0.012) return 0.5;
       return (clamped * 200).round() / 200;
     }
+    double tint(double pos) => pos * (2 - pos);
+
     return Row(children: [
       PanelIcon('glass-clear', size: 22, color: c.muted),
       const SizedBox(width: 12),
       Expanded(
         child: _GlassSlider(
-          value: value.clamp(0.0, 1.0),
+          value: position,
           ticks: const [0.0, 0.5, 1.0],
+          trackShape: const _GlassTintTrack(),
           onChanged: (v) {
             final next = snap(v);
-            if (next == 0.5 && value != 0.5) HapticFeedback.selectionClick();
-            onChanged(next);
+            if (next == 0.5 && position != 0.5) HapticFeedback.selectionClick();
+            onChanged(tint(next));
           },
-          onChangeEnd: (v) => onChangeEnd?.call(snap(v)),
+          onChangeEnd: (v) => onChangeEnd?.call(tint(snap(v))),
         ),
       ),
       const SizedBox(width: 12),
@@ -3037,9 +3479,56 @@ class GlassFontScaleSliderWidget extends StatelessWidget {
   }
 }
 
+class _GlassTintTrack extends RoundedRectSliderTrackShape {
+  const _GlassTintTrack();
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required TextDirection textDirection,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isDiscrete = false,
+    bool isEnabled = false,
+    double additionalActiveTrackHeight = 0,
+  }) {
+    final travel = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final left = offset.dx;
+    final right = left + parentBox.size.width;
+    final end = thumbCenter.dx <= travel.left
+        ? left
+        : thumbCenter.dx >= travel.right
+        ? right
+        : thumbCenter.dx;
+    void rail(double start, double stop, Color color) {
+      if (stop <= start) return;
+      final rect = Rect.fromLTRB(start, travel.top, stop, travel.bottom);
+      context.canvas.drawRRect(
+        RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2)),
+        Paint()..color = color,
+      );
+    }
+
+    rail(left, right, sliderTheme.inactiveTrackColor!);
+    final rtl = textDirection == TextDirection.rtl;
+    rail(rtl ? end : left, rtl ? right : end, sliderTheme.activeTrackColor!);
+  }
+}
+
 class _GlassSlider extends StatefulWidget {
   final double value, min, max;
   final List<double> ticks;
+  final SliderTrackShape? trackShape;
   final ValueChanged<double>? onChangeStart;
   final ValueChanged<double> onChanged, onChangeEnd;
 
@@ -3048,6 +3537,7 @@ class _GlassSlider extends StatefulWidget {
     required this.ticks,
     required this.onChanged,
     required this.onChangeEnd,
+    this.trackShape,
     this.onChangeStart,
     this.min = 0,
     this.max = 1,
@@ -3143,6 +3633,7 @@ class _GlassSliderState extends State<_GlassSlider>
             SliderTheme(
               data: SliderTheme.of(context).copyWith(
                 trackHeight: 4,
+                trackShape: widget.trackShape,
                 activeTrackColor: c.primary,
                 inactiveTrackColor: c.fillStrong,
                 overlayShape: SliderComponentShape.noOverlay,
@@ -3169,48 +3660,7 @@ class _GlassSliderState extends State<_GlassSlider>
               top: (36 - height) * .5,
               width: width,
               height: height,
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _GlassOuterShadow(
-                    radius: 99,
-                    dark: c.dark,
-                    alpha: c.dark ? .28 : .16,
-                    offset: const Offset(0, 2),
-                    blurRadius: 6 + 2 * active,
-                    spreadRadius: -1,
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(99),
-                    child: _GlassFilter(
-                      blur: 0,
-                      opacity: active,
-                      radius: 99,
-                      rim: 11,
-                      amount: 6.4 * active,
-                      depth: active,
-                      spread: .09 * active,
-                      specular: active,
-                      lightShift: flow,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(
-                            alpha: 1 - (c.dark ? .93 : .86) * active,
-                          ),
-                          borderRadius: BorderRadius.circular(99),
-                          border: Border.all(
-                            width: .75,
-                            color: Color.lerp(
-                              const Color(0x16000000),
-                              Colors.white.withValues(alpha: c.dark ? .24 : .42),
-                              active,
-                            )!,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+              child: _GlassThumb(active: active, flow: flow),
             ),
           ],
         );
@@ -3242,48 +3692,11 @@ class _PillThumbShape extends SliderComponentShape {
   }) {}
 }
 
-class _BackdropScrimPainter extends CustomPainter {
-  final bool light;
-  const _BackdropScrimPainter(this.light);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final rx = size.width * 0.5 + 24.0;
-    final ry = size.height * 0.5 + 10.0;
-    final base = light ? Colors.white : const Color(0xFF0C0E16);
-    final peak = light ? 0.52 : 0.46;
-    canvas.save();
-    canvas.translate(size.width * 0.5, size.height * 0.5);
-    canvas.scale(rx, ry);
-    canvas.drawCircle(
-      Offset.zero,
-      1.0,
-      Paint()
-        ..shader = ui.Gradient.radial(
-          Offset.zero,
-          1.0,
-          [
-            base.withValues(alpha: peak),
-            base.withValues(alpha: peak * 0.42),
-            base.withValues(alpha: 0.0),
-          ],
-          const [0.0, 0.55, 1.0],
-        ),
-    );
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(_BackdropScrimPainter old) => old.light != light;
-}
-
 class GlassSubpageHeader extends StatelessWidget {
   final String? title;
   final Widget? titleWidget;
   final bool centerTitle;
   final double scrollProgress;
-  final bool showBottomBorder;
   final VoidCallback? onBack;
   final Widget? trailing;
 
@@ -3293,7 +3706,6 @@ class GlassSubpageHeader extends StatelessWidget {
     this.titleWidget,
     this.centerTitle = false,
     this.scrollProgress = 1.0,
-    this.showBottomBorder = true,
     this.onBack,
     this.trailing,
   });
@@ -3301,46 +3713,8 @@ class GlassSubpageHeader extends StatelessWidget {
   static double totalHeight(BuildContext context) =>
       MediaQuery.paddingOf(context).top + 52;
 
-  static BoxDecoration pillDecoration(
-    SingboardColors c,
-    GlassScope scope,
-  ) {
-    final t = scope.tint.clamp(0.0, 1.0);
-    final lightInk = c.usesLightInk;
-    final smoked = !c.dark && lightInk;
-    return BoxDecoration(
-      color: Color.lerp(
-        c.fill,
-        (smoked ? const Color(0xFF101420) : Colors.white).withValues(
-          alpha: smoked ? .22 : (lightInk ? .14 : .28),
-        ),
-        1.0 - t,
-      ),
-      borderRadius: BorderRadius.circular(999),
-      border: Border.all(
-        color: Color.lerp(
-          c.hairline,
-          Colors.white.withValues(alpha: lightInk ? .28 : .55),
-          1.0 - t,
-        )!,
-        width: 0.75,
-      ),
-      boxShadow: [
-        BoxShadow(
-          color: Colors.black.withValues(
-            alpha: c.dark ? (.16 + .14 * (1.0 - t)) : (.04 + .06 * (1.0 - t)),
-          ),
-          blurRadius: 8,
-          spreadRadius: -2,
-          offset: const Offset(0, 2),
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    final c = SingboardColors.of(context);
     final pad = MediaQuery.paddingOf(context);
     final gutter = panelGutter(context);
     final bodyTitle = titleWidget ??
@@ -3352,7 +3726,6 @@ class GlassSubpageHeader extends StatelessWidget {
             fontSize: 15,
             fontWeight: FontWeight.w600,
             letterSpacing: -0.2,
-            color: c.ink,
           ),
         );
     return Padding(
@@ -3382,7 +3755,13 @@ class GlassSubpageHeader extends StatelessWidget {
                         child: SizedBox.square(
                           dimension: 34,
                           child: Center(
-                            child: PanelIcon('back', size: 15, color: c.ink),
+                            child: Builder(
+                              builder: (context) => PanelIcon(
+                                'back',
+                                size: 15,
+                                color: SingboardColors.of(context).ink,
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -3413,67 +3792,6 @@ class GlassSubpageHeader extends StatelessWidget {
   }
 }
 
-class GlassStickyBar extends StatelessWidget {
-  final bool pinned;
-  final Widget child;
-
-  const GlassStickyBar({
-    super.key,
-    required this.pinned,
-    required this.child,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final c = SingboardColors.of(context);
-    final scope = GlassScope.of(context);
-    final t = scope.tint.clamp(0.0, 1.0);
-    final pad = MediaQuery.paddingOf(context);
-    final gutter = panelGutter(context);
-    final blur = pinned ? _glassFloatingBlurSigma(t) : 0.0;
-    final bar = Container(
-      alignment: Alignment.center,
-      padding: EdgeInsets.only(
-        left: gutter + pad.left,
-        right: gutter + pad.right,
-      ),
-      decoration: BoxDecoration(
-        color: pinned
-            ? c.floatingGlassRgb.withValues(
-                alpha: scope.floatingAlpha(c.dark),
-              )
-            : Colors.transparent,
-        image: pinned ? scope.grain : null,
-        border: pinned
-            ? Border(
-                bottom: BorderSide(
-                  color: (c.dark ? Colors.white : Colors.black).withValues(
-                    alpha: c.dark ? 0.14 : 0.07,
-                  ),
-                  width: 0.65,
-                ),
-              )
-            : null,
-      ),
-      child: child,
-    );
-    if (blur > 0) {
-      return ClipRect(
-        child: _GlassFilter(
-          blur: blur,
-          radius: 0,
-          rim: 14,
-          amount: 8,
-          spread: 0.045,
-          specular: 0.55,
-          child: bar,
-        ),
-      );
-    }
-    return bar;
-  }
-}
-
 class GlassBackdropHeading extends StatelessWidget {
   final String text;
   final TextStyle style;
@@ -3490,6 +3808,10 @@ class GlassBackdropHeading extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return GlassControlBuilder(wallpaperLabel: true, builder: _buildHeading);
+  }
+
+  Widget _buildHeading(BuildContext context) {
     final c = SingboardColors.of(context);
     final scope = GlassScope.of(context);
     final ink = scope.backdropHeaderInk(c);
@@ -3499,9 +3821,9 @@ class GlassBackdropHeading extends StatelessWidget {
       overflow: overflow,
       style: style.copyWith(color: ink),
     );
-    if (!scope.hasWallpaper) return label;
-    final light = !c.usesLightInk;
-    return CustomPaint(painter: _BackdropScrimPainter(light), child: label);
+    return scope.hasWallpaper
+        ? Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: label)
+        : label;
   }
 }
 
@@ -3545,28 +3867,22 @@ class GlassBackdropPill extends StatelessWidget {
     }
     final t = scope.tint.clamp(0.0, 1.0);
     final darkPill = c.dark;
-    final lightOnLight = !c.dark && c.usesLightInk;
-    var alpha = lightOnLight
-        ? (0.22 + 0.20 * t + 0.34 * t * t + (scope.busyBackdrop ? 0.05 * (1.0 - 0.5 * t) : 0.0))
-            .clamp(0.22, 0.80)
-        : math.max(0.48 + 0.24 * t, darkPill ? 0.56 : 0.60);
-    if (!lightOnLight) {
-      if (scope.contrastingBackdrop) {
-        alpha = math.max(alpha, 0.72);
-      } else if (scope.busyBackdrop) {
-        alpha = math.max(alpha, 0.66);
-      }
-    }
-    final fill = c.floatingGlassRgb.withValues(alpha: alpha);
+    var alpha = math.max(0.48 + 0.24 * t, darkPill ? 0.56 : 0.60);
+    if (scope.highContrast) alpha = math.max(alpha, glassSolidFloor);
+    final nested = _GlassSurface.contains(context);
+    final wallpaper = nested ? null : scope.blurredWallpaper;
+    final fill = c.floatingGlassRgb.withValues(
+      alpha: wallpaper == null ? alpha : scope.floatingAlpha(c.dark),
+    );
     final rim = Colors.white.withValues(
-      alpha: darkPill ? 0.22 : (lightOnLight ? 0.36 : 0.55),
+      alpha: darkPill ? 0.22 : 0.55,
     );
     final ink = colorOverride ?? (muted ? c.muted : c.ink);
     final shape = BorderRadius.circular(999);
     final box = Container(
       padding: padding,
       decoration: BoxDecoration(
-        color: fill,
+        color: wallpaper == null ? fill : null,
         borderRadius: shape,
         border: Border.all(color: rim, width: 0.75),
       ),
@@ -3575,21 +3891,10 @@ class GlassBackdropPill extends StatelessWidget {
         maxLines: maxLines,
         overflow: overflow,
         textAlign: textAlign,
-        style: style.copyWith(
-          color: ink,
-          shadows: lightOnLight
-              ? const [
-                  Shadow(
-                    color: Color(0x7D000000),
-                    offset: Offset(0, 1),
-                    blurRadius: 4.5,
-                  ),
-                ]
-              : const [],
-        ),
+        style: style.copyWith(color: ink),
       ),
     );
-    final wallpaper = scope.blurredWallpaper;
+    if (nested) return box;
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: shape,
@@ -3605,7 +3910,10 @@ class GlassBackdropPill extends StatelessWidget {
       child: wallpaper != null
           ? _WallpaperGlass(
               image: wallpaper,
+              prevImage: scope.prevBlurredWallpaper,
               radius: 999,
+              optics: _glassOptics(t),
+              wash: fill,
               child: box,
             )
           : box,
@@ -3624,9 +3932,8 @@ class SettingsSectionHeader extends StatelessWidget {
       padding: EdgeInsets.fromLTRB(4, first ? 0 : 24, 4, 8),
       child: Align(
         alignment: Alignment.centerLeft,
-        child: GlassBackdropPill(
+        child: GlassBackdropHeading(
           title,
-          muted: true,
           style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
         ),
       ),
@@ -3680,7 +3987,10 @@ class SettingsRow extends StatelessWidget {
         final stack = !inline && bounds.maxWidth <= 560;
         return Container(
           constraints: const BoxConstraints(minHeight: 56),
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          padding: EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: inline ? 6 : 12,
+          ),
           child: stack
               ? Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3688,7 +3998,12 @@ class SettingsRow extends StatelessWidget {
                 )
               : Row(
                   children: [
-                    Expanded(child: copy),
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: inline ? 6 : 0),
+                        child: copy,
+                      ),
+                    ),
                     const SizedBox(width: 16),
                     if (inline)
                       trailing

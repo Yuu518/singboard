@@ -634,7 +634,7 @@ class _TailscalePageState extends State<TailscalePage> {
     padding: const EdgeInsets.all(10),
     decoration: BoxDecoration(
       color: c.fill,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(14),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -770,7 +770,6 @@ class _TailscalePageState extends State<TailscalePage> {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
-    final scope = GlassScope.of(context);
     final ep = widget.controller.currentEndpoint;
     final eps = widget.controller.endpoints;
     final certDomains = ep != null
@@ -784,25 +783,29 @@ class _TailscalePageState extends State<TailscalePage> {
           children: [
             GlassSubpageHeader(
               title: 'Tailscale',
-              showBottomBorder: !_subTabPinned,
               trailing: certDomains.isNotEmpty
-                  ? Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(999),
-                        onTap: () => _showCertDialog(certDomains),
-                        child: Container(
-                          height: 32,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          alignment: Alignment.center,
-                          decoration: GlassSubpageHeader.pillDecoration(c, scope),
-                          child: Text(
-                            'TLS 证书',
-                            style: TextStyle(
-                              fontSize: 12,
-                              height: 16 / 12,
-                              fontWeight: FontWeight.w500,
-                              color: c.ink,
+                  ? GlassHeaderPill(
+                      height: 32,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => _showCertDialog(certDomains),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Center(
+                              widthFactor: 1,
+                              child: Builder(
+                                builder: (context) => Text(
+                                  'TLS 证书',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    height: 16 / 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: SingboardColors.of(context).ink,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -835,11 +838,13 @@ class _TailscalePageState extends State<TailscalePage> {
                       },
                       child: ValueListenableBuilder<double>(
                         valueListenable: _scrollProgress,
-                        builder: (_, progress, child) => GlassTopScrollEdge(
-                          progress: _subTabPinned ? 0.0 : progress,
-                          topInset: 0,
-                          headerHeight: 20,
-                          child: child!,
+                        builder: (_, progress, child) => GlassScrollContent(
+                          child: GlassTopScrollEdge(
+                            progress: _subTabPinned ? 0.0 : progress,
+                            topInset: 0,
+                            headerHeight: 20,
+                            child: child!,
+                          ),
                         ),
                         child: _buildBody(c, ep, eps),
                       ),
@@ -979,7 +984,7 @@ class _TailscalePageState extends State<TailscalePage> {
                             padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
                               color: c.fill,
-                              borderRadius: BorderRadius.circular(12),
+                              borderRadius: BorderRadius.circular(14),
                             ),
                             child: Text(
                               authUrl,
@@ -1042,6 +1047,7 @@ class _TailscalePageState extends State<TailscalePage> {
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: GlassSegmented<int>(
+                  floating: true,
                   items: const [
                     (0, '设备'),
                     (1, 'Taildrop'),
@@ -1194,13 +1200,8 @@ class _TailscalePageState extends State<TailscalePage> {
             ],
           ),
           const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: c.fill,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: c.hairline),
-            ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
             child: Row(
               children: [
                 if (activeExitId.isNotEmpty) ...[
@@ -1778,7 +1779,7 @@ class _TailscalePageState extends State<TailscalePage> {
                       child: Material(
                         color: Colors.transparent,
                         child: InkWell(
-                          borderRadius: BorderRadius.circular(16),
+                          borderRadius: BorderRadius.circular(14),
                           onTap: disabled ? null : () => _pickAndUpload(ep),
                           child: Container(
                             padding: const EdgeInsets.symmetric(
@@ -1787,7 +1788,7 @@ class _TailscalePageState extends State<TailscalePage> {
                             ),
                             decoration: BoxDecoration(
                               color: c.fill,
-                              borderRadius: BorderRadius.circular(16),
+                              borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                 color: scope.adaptivePillBorder(c),
                               ),
@@ -1881,7 +1882,7 @@ class _TailscalePageState extends State<TailscalePage> {
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: c.fill,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2391,7 +2392,7 @@ class _PeerDetailSheetState extends State<_PeerDetailSheet> {
       constraints: BoxConstraints(maxHeight: maxH),
       child: GlassCard(
         popover: true,
-        radius: 26,
+        radius: 22,
         padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
         child: SingleChildScrollView(
           child: Column(
@@ -2883,7 +2884,7 @@ class _TaildropQuickShareSheetState extends State<TaildropQuickShareSheet> {
       constraints: BoxConstraints(maxHeight: maxH),
       child: GlassCard(
         popover: true,
-        radius: 26,
+        radius: 22,
         padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -3234,9 +3235,25 @@ class _TailscaleStickyTabDelegate extends SliverPersistentHeaderDelegate {
   ) {
     final pinned = overlapsContent || shrinkOffset > 0.5;
     onPinnedChanged(pinned);
-    return GlassStickyBar(
-      pinned: pinned,
-      child: child,
+    final pad = MediaQuery.paddingOf(context);
+    final gutter = panelGutter(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (pinned)
+          const IgnorePointer(
+            child: GlassTopScrollEdge(
+              progress: 1,
+              topInset: 0,
+              headerHeight: 20,
+              child: SizedBox.expand(),
+            ),
+          ),
+        Padding(
+          padding: EdgeInsets.only(left: gutter + pad.left, right: gutter + pad.right),
+          child: Center(child: child),
+        ),
+      ],
     );
   }
 

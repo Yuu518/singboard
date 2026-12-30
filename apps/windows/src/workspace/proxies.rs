@@ -144,7 +144,6 @@ pub(super) struct ProxyUi {
     orders: HashMap<String, HashMap<String, usize>>,
     hovered: Option<String>,
     hover_motion: HashMap<(bool, String), (Instant, f32, bool)>,
-    pointer: Option<Point<Pixels>>,
     pub(super) batches: HashMap<(bool, String), (Task<()>, HashSet<String>)>,
     pub(super) testing_groups: HashMap<String, (usize, usize)>,
     pub(super) testing_providers: HashMap<String, (usize, usize)>,
@@ -197,8 +196,16 @@ impl ProxyUi {
         (from + (end - from) * ease).clamp(0., 1.)
     }
 
-    fn hover_level(&self, provider: bool, name: &str, window: &Window) -> f32 {
-        self.hover_value(&(provider, name.to_owned()), Some(window))
+    fn hover_level(&self, provider: bool, name: &str, window: &Window, still: bool) -> f32 {
+        let key = (provider, name.to_owned());
+        if still {
+            return if self.hover_motion.get(&key).is_some_and(|(_, _, active)| *active) {
+                1.
+            } else {
+                0.
+            };
+        }
+        self.hover_value(&key, Some(window))
     }
 
     pub(super) fn cancel_reveal(&mut self) {
@@ -522,14 +529,19 @@ impl Workspace {
             true
         };
         let open = if search { !inserted } else { inserted };
-        let (from, _, _, _) = self.proxy_ui.fraction(provider, &name, !open, 0, None);
-        let now = Instant::now();
-        self.proxy_ui
-            .motion
-            .retain(|_, (started, _, _)| now.duration_since(*started).as_secs_f32() < 1.2);
-        self.proxy_ui
-            .motion
-            .insert((provider, name.clone()), (now, from, open));
+        let still = cx.reduce_motion();
+        if still {
+            self.proxy_ui.motion.clear();
+        } else {
+            let (from, _, _, _) = self.proxy_ui.fraction(provider, &name, !open, 0, None);
+            let now = Instant::now();
+            self.proxy_ui
+                .motion
+                .retain(|_, (started, _, _)| now.duration_since(*started).as_secs_f32() < 1.2);
+            self.proxy_ui
+                .motion
+                .insert((provider, name.clone()), (now, from, open));
+        }
         if !provider && !search {
             let mut saved: Vec<String> = self.expanded.iter().cloned().collect();
             saved.sort();
@@ -548,7 +560,7 @@ impl Workspace {
                 let popup = window.window_handle();
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor()
-                        .timer(std::time::Duration::from_millis(280))
+                        .timer(std::time::Duration::from_millis(if still { 16 } else { 280 }))
                         .await;
                     let _ = popup.update(cx, |_, _, cx| {
                         let _ = weak.update(cx, |this, cx| {
@@ -604,9 +616,9 @@ impl Workspace {
         let seg_active = usize::from(has_providers && self.show_providers);
         let tab_slider = self.segment_slider("proxies-tabs");
         tab_slider.prepare(seg_count);
-        let tab_sel = crate::glass::nav_selection_style(palette, self.glass_tint, cx);
+        let (tools, tab_sel) = crate::glass::floating_tabs(cx);
         let mut tabs = tab_slider
-            .track_element(seg_active, true, tab_sel, palette)
+            .track_element(seg_active, true, tab_sel, tools)
             .child(
                 div()
                     .id("proxy-tab-groups")
@@ -623,7 +635,7 @@ impl Workspace {
                         Some(self.groups.len()),
                         !self.show_providers,
                         tab_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.show_providers {
@@ -648,7 +660,7 @@ impl Workspace {
                         Some(self.providers.len()),
                         self.show_providers,
                         tab_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.show_providers {
@@ -709,16 +721,16 @@ impl Workspace {
                                     "proxy-prov-update-all-spin",
                                     px(13.),
                                     if spinning {
-                                        palette.accent()
+                                        tools.accent()
                                     } else {
-                                        palette.ink().opacity(0.78)
+                                        tools.ink().opacity(0.78)
                                     },
                                     spinning,
                                 ),
                                 label,
                                 spinning,
                                 disabled,
-                                palette,
+                                tools,
                             )
                             .aria_label(if spinning {
                                 "正在更新全部代理提供商"
@@ -751,12 +763,12 @@ impl Workspace {
                                 .size(px(32.))
                                 .border_1()
                                 .border_color(if self.sort {
-                                    palette.selection_border().opacity(0.6)
+                                    tools.selection_border().opacity(0.6)
                                 } else {
-                                    palette.control_rim()
+                                    tools.control_rim()
                                 })
                                 .cursor_pointer()
-                                .child(crate::glass::control_layer(palette, px(999.), !self.sort))
+                                .child(crate::glass::control_layer(tools, px(999.), !self.sort))
                                 .child(
                                     div()
                                         .relative()
@@ -765,13 +777,13 @@ impl Workspace {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .when(self.sort, |v| v.bg(palette.primary_soft()))
-                                        .when(!self.sort, |v| v.hover(|s| s.bg(palette.fill_strong())))
+                                        .when(self.sort, |v| v.bg(tools.primary_soft()))
+                                        .when(!self.sort, |v| v.hover(|s| s.bg(tools.fill_strong())))
                                         .child(
                                             svg().path("sort").size(px(16.)).text_color(if self.sort {
-                                                palette.accent()
+                                                tools.accent()
                                             } else {
-                                                palette.ink()
+                                                tools.ink()
                                             }),
                                         ),
                                 )
@@ -836,42 +848,17 @@ impl Workspace {
                     };
                     let toggle_name = name.clone();
                     let provider_hover_name = name.clone();
-                    let provider_move_name = name.clone();
-                    let hover_t = self.proxy_ui.hover_level(true, &name, window);
+                    let hover_t = self.proxy_ui.hover_level(true, &name, window, cx.reduce_motion());
                     let vehicle = item["vehicleType"].as_str().unwrap_or("");
                     let mut card = glass_card(palette, translucent, self.glass_tint)
                         .id(("provider-card", pi))
-                        .top(px(-1.5 * hover_t))
-                        .shadow(crate::glass::card_hover_shadows(palette.0, hover_t))
+                        .top(px(if cx.reduce_motion() { 0. } else { -1.5 * hover_t }))
+                        .shadow(crate::glass::card_hover_shadows(palette, hover_t))
                         .border_color(crate::glass::card_hover_rim(palette, hover_t))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
                             this.proxy_ui.set_hover(true, &provider_hover_name, *hovered);
                             cx.notify();
                         }))
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let moved = this.proxy_ui.pointer.is_none_or(|p| {
-                                (f32::from(p.x - event.position.x)).abs() >= 1.5
-                                    || (f32::from(p.y - event.position.y)).abs() >= 1.5
-                            });
-                            if !moved {
-                                return;
-                            }
-                            this.proxy_ui.pointer = Some(event.position);
-                            if this
-                                .proxy_ui
-                                .hover_motion
-                                .get(&(true, provider_move_name.clone()))
-                                .is_some_and(|(_, _, active)| *active)
-                            {
-                                cx.notify();
-                            }
-                        }))
-                        .child(crate::glass::hover_glow_layer(
-                            self.proxy_ui.pointer,
-                            hover_t,
-                            palette.0,
-                            px(17.),
-                        ))
                         .w_full()
                         .overflow_hidden()
                         .flex()
@@ -1127,7 +1114,7 @@ impl Workspace {
                                         .min_w_0()
                                         .h(px(tile_h))
                                         .p(px(10.))
-                                        .rounded(px(12.))
+                                        .rounded(px(14.))
                                         .bg(palette.tile())
                                         .border_1()
                                         .border_color(if testing {
@@ -1253,12 +1240,11 @@ impl Workspace {
             let has_speed = dl_spd > 0 || ul_spd > 0;
 
             let hover_name = g.name.clone();
-            let move_name = g.name.clone();
-            let hover_t = self.proxy_ui.hover_level(false, &g.name, window);
+            let hover_t = self.proxy_ui.hover_level(false, &g.name, window, cx.reduce_motion());
             let mut card = glass_card(palette, translucent, self.glass_tint)
                 .id(("proxy-card", gi))
-                .top(px(-1.5 * hover_t))
-                .shadow(crate::glass::card_hover_shadows(palette.0, hover_t))
+                .top(px(if cx.reduce_motion() { 0. } else { -1.5 * hover_t }))
+                .shadow(crate::glass::card_hover_shadows(palette, hover_t))
                 .border_color(crate::glass::card_hover_rim(palette, hover_t))
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     this.proxy_ui.set_hover(false, &hover_name, *hovered);
@@ -1271,25 +1257,6 @@ impl Workspace {
                     this.release_proxy_order();
                     cx.notify();
                 }))
-                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                    let moved = this.proxy_ui.pointer.is_none_or(|p| {
-                        (f32::from(p.x - event.position.x)).abs() >= 1.5
-                            || (f32::from(p.y - event.position.y)).abs() >= 1.5
-                    });
-                    if !moved {
-                        return;
-                    }
-                    this.proxy_ui.pointer = Some(event.position);
-                    if this.proxy_ui.hovered.as_ref() == Some(&move_name) {
-                        cx.notify();
-                    }
-                }))
-                .child(crate::glass::hover_glow_layer(
-                    self.proxy_ui.pointer,
-                    hover_t,
-                    palette.0,
-                    px(17.),
-                ))
                 .flex_none()
                 .w_full()
                 .overflow_hidden()
@@ -1620,7 +1587,7 @@ impl Workspace {
                             .flex_col()
                             .justify_between()
                             .gap(px(4.))
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .overflow_hidden()
                             .border_1()
                             .bg(if selected {

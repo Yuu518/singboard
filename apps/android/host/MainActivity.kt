@@ -305,6 +305,11 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "directory" -> result.success(filesDir.absolutePath)
                 "version" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
+                "highContrastText" -> result.success(
+                    runCatching {
+                        Settings.Secure.getInt(contentResolver, "high_text_contrast_enabled", 0) == 1
+                    }.getOrDefault(false)
+                )
                 "installedApk" -> result.success(applicationInfo.sourceDir)
                 "openChangelog" -> {
                     try {

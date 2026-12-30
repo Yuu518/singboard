@@ -109,7 +109,7 @@ impl Render for Overview {
             cx.drop_image(stale, Some(window));
         }
         theme::Appearance::sync_adaptive_ink(
-            self.wallpaper.adaptive_ink(),
+            self.wallpaper.adaptive_ink(self.workspace.read(cx).glass_tint, glass::solid_glass(cx)),
             self.wallpaper.modal_ink(),
             cx,
         );
@@ -120,11 +120,6 @@ impl Render for Overview {
             ui_theme.muted_foreground = Hsla::from(palette.muted());
             ui_theme.caret = Hsla::from(palette.accent());
         }
-        window.set_glyph_shadow(if self.wallpaper.custom && palette.uses_light_ink() {
-            Some(hsla(0., 0., 0., 0.56))
-        } else {
-            None
-        });
         let modal_open = !self.wizard.read(cx).visible && self.workspace.read(cx).has_modal();
         let modal_target = if modal_open { 1. } else { 0. };
         let dt = self.modal_tick.elapsed().as_secs_f32().min(0.05);
@@ -148,6 +143,13 @@ impl Render for Overview {
         }
         self.update_card_backdrop(window, cx);
         let modal_eased = self.modal_fade * self.modal_fade * (3. - 2. * self.modal_fade);
+        glass::sync_page_backdrop(
+            &self.background,
+            self.prev_background.as_ref(),
+            theme_progress.unwrap_or(1.),
+            window,
+            cx,
+        );
         let font_reveal = if cx.reduce_motion() {
             if cx.global::<theme::Appearance>().font_transition_at.is_some() {
                 cx.global_mut::<theme::Appearance>().font_transition_at = None;
@@ -497,7 +499,7 @@ fn run() -> Result<(), String> {
                                         window,
                                         |view: &mut Overview, window, cx| {
                                             if window.is_window_active() {
-                                                theme::Appearance::sync_text_scale(
+                                                theme::Appearance::sync_system(
                                                     window,
                                                     view.wallpaper.custom,
                                                     cx,

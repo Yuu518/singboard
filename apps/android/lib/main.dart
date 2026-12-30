@@ -19,6 +19,7 @@ import 'tailscale_service.dart';
 final _theme = ValueNotifier(ThemeMode.system);
 final _fontScale = ValueNotifier<double>(1.0);
 final _glassTint = ValueNotifier<double>(0.25);
+final _highContrastText = ValueNotifier<bool>(false);
 final _wallpaper = ValueNotifier<String?>(null);
 final _wallpaperRev = ValueNotifier<int>(0);
 const _platformChannel = MethodChannel('singboard/config');
@@ -140,7 +141,7 @@ class Panel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([_theme, _fontScale, _glassTint, _wallpaper, _wallpaperRev]),
+    listenable: Listenable.merge([_theme, _fontScale, _glassTint, _highContrastText, _wallpaper, _wallpaperRev]),
     builder: (_, __) => MaterialApp(
       title: 'Singboard',
       debugShowCheckedModeBanner: false,
@@ -200,6 +201,7 @@ class Panel extends StatelessWidget {
           tint: _glassTint.value,
           wallpaperPath: _wallpaper.value,
           wallpaperRevision: _wallpaperRev.value,
+          highContrast: _highContrastText.value || MediaQuery.highContrastOf(ctx),
           child: Builder(
             builder: (envCtx) {
               final scope = GlassScope.of(envCtx);
@@ -1094,6 +1096,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     });
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkPendingShare());
     unawaited(_loadWallpaper());
+    unawaited(_loadHighContrastText());
     loadPreferences(initial: true);
   }
 
@@ -1101,6 +1104,13 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     try {
       final path = await _platformChannel.invokeMethod<String>('wallpaperPath');
       if (mounted) _wallpaper.value = path;
+    } catch (_) {}
+  }
+
+  Future<void> _loadHighContrastText() async {
+    try {
+      final value = await _platformChannel.invokeMethod<bool>('highContrastText');
+      if (mounted) _highContrastText.value = value ?? false;
     } catch (_) {}
   }
 
@@ -1513,6 +1523,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     if (state == AppLifecycleState.resumed) {
       setState(connect);
       _tailscale.resume();
+      unawaited(_loadHighContrastText());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
@@ -2619,7 +2630,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
       ),
       children: [
         GlassCard(
-          radius: 22,
+          radius: 26,
           floating: true,
           padding: EdgeInsets.zero,
           child: Column(
@@ -2862,7 +2873,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
               return GlassCard(
                 padding: EdgeInsets.zero,
                 child: InkWell(
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: BorderRadius.circular(GlassCard.defaultRadius),
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute(
                       builder: (_) => TailscalePage(
@@ -3019,7 +3030,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           padding: const EdgeInsets.fromLTRB(6, 0, 6, 9),
           child: Row(
             children: [
-              const GlassBackdropPill(
+              const GlassBackdropHeading(
                 '网络',
                 style: TextStyle(
                   fontSize: 15,
@@ -3111,66 +3122,69 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                   ],
                 ),
         ),
-        const SizedBox(height: 26),
+        const SizedBox(height: 21),
         Padding(
-          padding: const EdgeInsets.fromLTRB(6, 0, 6, 9),
+          padding: EdgeInsets.fromLTRB(6, 0, 0, connectionsLive ? 9 : 4),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  const GlassBackdropPill(
-                    '连接拓扑',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const Spacer(),
-                  if (connectionsLive) ...[
-                    GlassSegmented<bool>(
-                      items: const [(true, '图'), (false, '列表')],
-                      value: chart,
-                      onChanged: (v) => setState(() { chart = v; hoveredTopology = null; }),
-                    ),
-                    const SizedBox(width: 6),
-                    GestureDetector(
-                      onTap: () => setState(
-                        () => frozenTopology = frozenTopology == null
-                            ? Map.of(metrics)
-                            : null,
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 40),
+                child: Row(
+                  children: [
+                    const GlassBackdropHeading(
+                      '连接拓扑',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
                       ),
-                      child: GlassControl(
-                        radius: 999,
-                        tint: frozenTopology != null
-                            ? c.selectionInk.withValues(alpha: 0.13)
-                            : c.fill,
-                        child: SizedBox(
-                          width: 28,
-                          height: 28,
-                          child: PlaybackIcon(
-                            paused: frozenTopology != null,
-                            topology: true,
-                            color: frozenTopology != null
-                                ? c.selectionInk
-                                : c.muted,
+                    ),
+                    const Spacer(),
+                    if (connectionsLive) ...[
+                      GlassSegmented<bool>(
+                        items: const [(true, '图'), (false, '列表')],
+                        value: chart,
+                        onChanged: (v) => setState(() { chart = v; hoveredTopology = null; }),
+                      ),
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => setState(
+                          () => frozenTopology = frozenTopology == null
+                              ? Map.of(metrics)
+                              : null,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: GlassControl(
+                            radius: 999,
+                            tint: frozenTopology != null
+                                ? c.selectionInk.withValues(alpha: 0.13)
+                                : c.fill,
+                            child: SizedBox(
+                              width: 28,
+                              height: 28,
+                              child: PlaybackIcon(
+                                paused: frozenTopology != null,
+                                topology: true,
+                                color: frozenTopology != null
+                                    ? c.selectionInk
+                                    : c.muted,
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
+                    ],
                   ],
-                ],
+                ),
               ),
               if (connectionsLive)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: GlassBackdropPill(
-                    topoSummary,
-                    muted: true,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12),
-                  ),
+                GlassBackdropPill(
+                  topoSummary,
+                  muted: true,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12),
                 ),
             ],
           ),
@@ -3338,105 +3352,125 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
     final clearance = MediaQuery.viewInsetsOf(context).bottom > 0
         ? 0.0
         : GlassBottomNav.clearanceOf(context);
-    final picker = PopupMenuButton<String>(
-      initialValue: level,
-      onSelected: selectLevel,
-      itemBuilder: (_) => [
-        CheckedPopupMenuItem(
-          value: '跟随核心',
-          checked: level == '跟随核心',
-          child: Text('跟随核心（$coreLvl）'),
-        ),
-        for (final v in levels)
-          CheckedPopupMenuItem(value: v, checked: level == v, child: Text(v)),
-      ],
-      child: GlassControl(
-        radius: 10,
-        child: Container(
-          height: 32,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                level == '跟随核心'
-                    ? (wide ? '跟随核心（$coreLvl）' : '核心($coreLvl)')
-                    : level,
-                style: TextStyle(fontSize: 13, color: c.ink),
-              ),
-              const SizedBox(width: 4),
-              PanelIcon('select-caret', size: 15, color: c.ink),
-            ],
+    Widget picker(BuildContext context) {
+      final c = SingboardColors.of(context);
+      return PopupMenuButton<String>(
+        initialValue: level,
+        onSelected: selectLevel,
+        itemBuilder: (_) => [
+          CheckedPopupMenuItem(
+            value: '跟随核心',
+            checked: level == '跟随核心',
+            child: Text('跟随核心（$coreLvl）'),
           ),
-        ),
-      ),
-    );
-
-    final pauseBtn = GestureDetector(
-      onTap: () => setState(() {
-        if (frozen == null) {
-          frozen = List.of(entries);
-          pausedAt = total;
-        } else {
-          frozen = null;
-        }
-      }),
-      child: GlassControl(
-        radius: 999,
-        tint: frozen != null ? c.primarySoft : null,
-        borderColor: frozen != null ? c.selectionBorder : null,
-        child: SizedBox(
-          width: 32,
-          height: 32,
-          child: PlaybackIcon(
-            paused: frozen != null,
-            color: frozen != null ? c.selectionInk : c.ink,
-          ),
-        ),
-      ),
-    );
-
-    final clearBtn = GestureDetector(
-      onTap: entries.isEmpty && frozen == null
-          ? null
-          : () {
-              final removed = List.of(entries);
-              clearedTimer?.cancel();
-              setState(() {
-                _clearRevision++;
-                entries.clear();
-                frozen = null;
-                expandedLogs.clear();
-                clearedLogs = countLines(removed) > 0 ? removed : null;
-              });
-              if (clearedLogs != null) {
-                clearedTimer = Timer(
-                  const Duration(seconds: 8),
-                  () {
-                    if (mounted) setState(() => clearedLogs = null);
-                  },
-                );
-              }
-            },
-      child: Opacity(
-        opacity: entries.isEmpty && frozen == null ? 0.45 : 1.0,
-        child: GlassControl(
-          radius: 999,
-          child: Container(
-            height: 32,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            alignment: Alignment.center,
-            child: Text(
-              '清空',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
-                color: c.ink,
+          for (final v in levels)
+            CheckedPopupMenuItem(value: v, checked: level == v, child: Text(v)),
+        ],
+        borderRadius: wide ? BorderRadius.circular(999) : null,
+        child: wide
+            ? Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 11),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: switch (current) {
+                          'error' || 'fatal' || 'panic' => c.error,
+                          'warn' => c.warning,
+                          'info' => c.selectionInk,
+                          _ => c.muted,
+                        },
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Text(current, style: TextStyle(fontSize: 13, color: c.ink)),
+                    if (level == '跟随核心') ...[
+                      const SizedBox(width: 7),
+                      Text(
+                        '跟随核心',
+                        style: TextStyle(fontSize: 12, color: c.muted),
+                      ),
+                    ],
+                    const SizedBox(width: 4),
+                    PanelIcon('select-caret', size: 15, color: c.muted),
+                  ],
+                ),
+              )
+            : GlassControl(
+                radius: 10,
+                child: Container(
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        level == '跟随核心' ? '核心($coreLvl)' : level,
+                        style: TextStyle(fontSize: 13, color: c.ink),
+                      ),
+                      const SizedBox(width: 4),
+                      PanelIcon('select-caret', size: 15, color: c.ink),
+                    ],
+                  ),
+                ),
               ),
+      );
+    }
+
+    final actions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        GlassCapsule(
+          children: [
+            GlassCapsulePlayback(
+              paused: frozen != null,
+              onTap: () => setState(() {
+                if (frozen == null) {
+                  frozen = List.of(entries);
+                  pausedAt = total;
+                } else {
+                  frozen = null;
+                }
+              }),
             ),
-          ),
+          ],
         ),
-      ),
+        const SizedBox(width: 8),
+        GlassCapsule(
+          children: [
+            if (wide) Builder(builder: picker),
+            GlassCapsuleAction(
+              label: '清空',
+              pressColor: c.fillStrong,
+              onTap: entries.isEmpty && frozen == null
+                  ? null
+                  : () {
+                      final removed = List.of(entries);
+                      clearedTimer?.cancel();
+                      setState(() {
+                        _clearRevision++;
+                        entries.clear();
+                        frozen = null;
+                        expandedLogs.clear();
+                        clearedLogs = countLines(removed) > 0 ? removed : null;
+                      });
+                      if (clearedLogs != null) {
+                        clearedTimer = Timer(
+                          const Duration(seconds: 8),
+                          () {
+                            if (mounted) setState(() => clearedLogs = null);
+                          },
+                        );
+                      }
+                    },
+            ),
+          ],
+        ),
+      ],
     );
 
     return Column(
@@ -3462,11 +3496,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                       ),
                     ),
                     const SizedBox(width: 8),
-                    picker,
-                    const SizedBox(width: 8),
-                    pauseBtn,
-                    const SizedBox(width: 8),
-                    clearBtn,
+                    actions,
                   ],
                 )
               : Column(
@@ -3485,11 +3515,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                           ),
                         ),
                         const SizedBox(width: 6),
-                        picker,
+                        GlassControlBuilder(builder: picker),
                         const SizedBox(width: 6),
-                        pauseBtn,
-                        const SizedBox(width: 6),
-                        clearBtn,
+                        actions,
                       ],
                     ),
                   ],
@@ -3844,7 +3872,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                               ),
                               decoration: BoxDecoration(
                                 color: tileTint ?? c.fill,
-                                borderRadius: BorderRadius.circular(12),
+                                borderRadius: BorderRadius.circular(14),
                               ),
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -3929,6 +3957,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                             }
                           },
                           child: GlassControl(
+                            floating: true,
                             radius: 999,
                             child: Padding(
                               padding: const EdgeInsets.symmetric(
@@ -4178,7 +4207,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
   }
 
   Widget? _buildHeaderLeading(BuildContext context, int activeIdx) {
-    final c = SingboardColors.of(context);
     if (activeIdx == 0) return null;
     if (activeIdx == 1) {
       final meta = _proxyTabMeta.value;
@@ -4207,7 +4235,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
             fontSize: 15,
             fontWeight: FontWeight.w600,
             letterSpacing: -0.2,
-            color: c.ink,
           ),
         ),
       );
@@ -4240,25 +4267,29 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                 fontSize: 15,
                 fontWeight: FontWeight.w600,
                 letterSpacing: -0.2,
-                color: c.ink,
               ),
             ),
             const SizedBox(width: 6),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-              decoration: BoxDecoration(
-                color: c.ink.withValues(alpha: c.dark ? 0.14 : 0.08),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                _logHeaderCount(),
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w500,
-                  color: c.ink.withValues(alpha: 0.72),
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
+            Builder(
+              builder: (context) {
+                final c = SingboardColors.of(context);
+                return Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: c.ink.withValues(alpha: c.dark ? 0.14 : 0.08),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _logHeaderCount(),
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.ink.withValues(alpha: 0.72),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -4290,7 +4321,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
           fontSize: 15,
           fontWeight: FontWeight.w600,
           letterSpacing: -0.2,
-          color: c.ink,
         ),
       ),
     );
@@ -4332,10 +4362,12 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver, Sing
                                 final frac = (pos - lo).clamp(0.0, 1.0);
                                 final edgeProgress =
                                     _scrollProgress[lo] + (_scrollProgress[hi] - _scrollProgress[lo]) * frac;
-                                return GlassTopScrollEdge(
-                                  progress: edgeProgress,
-                                  topInset: MediaQuery.paddingOf(ctx).top,
-                                  child: child!,
+                                return GlassScrollContent(
+                                  child: GlassTopScrollEdge(
+                                    progress: edgeProgress,
+                                    topInset: MediaQuery.paddingOf(ctx).top,
+                                    child: child!,
+                                  ),
                                 );
                               },
                               child: AnimatedBuilder(

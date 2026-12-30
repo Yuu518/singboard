@@ -701,7 +701,6 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
-    final scope = GlassScope.of(context);
     final activeList = frozen?.$1 ?? widget.active;
     final historyList = frozen?.$2 ?? widget.history;
     final activeMatches = _activeFilter.select(activeList, query, matches);
@@ -741,113 +740,89 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
       children: [
         Row(
           children: [
-            GlassControl(
-              radius: 999,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 6,
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: GlassControlBuilder(
+                  wallpaperLabel: true,
+                  builder: (context) {
+                    final scope = GlassScope.of(context);
+                    final c = SingboardColors.of(context);
+                    return Text.rich(
+                      TextSpan(
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: scope.backdropInk(c),
+                          fontFeatures: const [
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                        children: [
+                          TextSpan(
+                            text: '↓ ',
+                            style: TextStyle(color: scope.backdropMuted(c)),
+                          ),
+                          TextSpan(
+                            text: formatBytes(
+                              frozen?.$3 ?? widget.download,
+                            ),
+                          ),
+                          TextSpan(
+                            text: '   ↑ ',
+                            style: TextStyle(color: scope.backdropMuted(c)),
+                          ),
+                          TextSpan(
+                            text: formatBytes(
+                              frozen?.$4 ?? widget.upload,
+                            ),
+                          ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    );
+                  },
                 ),
-                child: Text.rich(
-                  TextSpan(
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: c.ink,
-                      fontFeatures: const [
-                        FontFeature.tabularFigures(),
-                      ],
-                    ),
-                    children: [
-                      TextSpan(
-                        text: '↓ ',
-                        style: TextStyle(color: c.muted),
-                      ),
-                      TextSpan(
-                        text: formatBytes(
-                          frozen?.$3 ?? widget.download,
-                        ),
-                      ),
-                      TextSpan(
-                        text: ' · ',
-                        style: TextStyle(color: c.muted),
-                      ),
-                      TextSpan(
-                        text: '↑ ',
-                        style: TextStyle(color: c.muted),
-                      ),
-                      TextSpan(
-                        text: formatBytes(
-                          frozen?.$4 ?? widget.upload,
-                        ),
-                      ),
-                    ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            GlassCapsule(
+              children: [
+                GlassCapsulePlayback(
+                  paused: frozen != null,
+                  onTap: () => setState(
+                    () => frozen = frozen == null
+                        ? (
+                            List<Item>.of(widget.active),
+                            List<Item>.of(widget.history),
+                            widget.download,
+                            widget.upload,
+                          )
+                        : null,
                   ),
                 ),
-              ),
+              ],
             ),
-            const Spacer(),
-            IconButton(
-              constraints: const BoxConstraints.tightFor(
-                width: 32,
-                height: 32,
-              ),
-              padding: EdgeInsets.zero,
-              tooltip: frozen == null ? '暂停刷新' : '继续刷新',
-              style: IconButton.styleFrom(
-                backgroundColor: frozen == null
-                    ? Colors.transparent
-                    : c.primarySoft,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              onPressed: () => setState(
-                () => frozen = frozen == null
-                    ? (
-                        List<Item>.of(widget.active),
-                        List<Item>.of(widget.history),
-                        widget.download,
-                        widget.upload,
-                      )
-                    : null,
-              ),
-              icon: PlaybackIcon(
-                paused: frozen != null,
-                color: frozen != null
-                    ? c.selectionInk
-                    : scope.backdropInk(c),
-              ),
-            ),
-            if (!closed) ...[
+            if (!closed && liveRows.isNotEmpty) ...[
               const SizedBox(width: 8),
-              GlassControl(
-                radius: 999,
-                tint: c.dangerSoft,
-                child: TextButton(
-                  onPressed: busy || liveRows.isEmpty
-                      ? null
-                      : () => disconnect(
-                          liveRows,
-                          all: query.isEmpty,
-                          batch: true,
-                        ),
-                  style: TextButton.styleFrom(
-                    backgroundColor: Colors.transparent,
-                    foregroundColor: c.dangerInk,
-                    minimumSize: const Size(0, 32),
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    textStyle: Theme.of(context).textTheme.bodyMedium
-                        ?.copyWith(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                  ),
-                  child: Text(
-                    query.isEmpty
+              GlassCapsule(
+                children: [
+                  GlassCapsuleAction(
+                    label: query.isEmpty
                         ? '断开全部'
                         : '断开筛选 (${liveRows.length})',
+                    color: c.dangerInk,
+                    pressColor: c.dangerSoft,
+                    onTap: busy
+                        ? null
+                        : () => disconnect(
+                            liveRows,
+                            all: query.isEmpty,
+                            batch: true,
+                          ),
                   ),
-                ),
+                ],
               ),
             ],
           ],
@@ -1133,8 +1108,11 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                         ),
                         const SizedBox(height: 10),
                         Container(
-                          constraints: const BoxConstraints(minHeight: 38),
-                          padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),
+                          constraints: const BoxConstraints(minHeight: 40),
+                          padding: EdgeInsets.only(
+                            left: 14,
+                            right: closed ? 8 : 0,
+                          ),
                           decoration: BoxDecoration(
                             border: Border(
                               top: BorderSide(color: c.hairline, width: .5),
@@ -1163,28 +1141,35 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                                   style: small,
                                 ),
                               ),
-                              if (!closed) ...[
-                                const SizedBox(width: 9),
+                              if (!closed)
                                 GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
                                   onTap: !isLive || busy
                                       ? null
                                       : () => disconnect([row]),
-                                  child: Container(
-                                    width: 28,
-                                    height: 28,
-                                    alignment: Alignment.center,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: c.fill,
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      9,
+                                      6,
+                                      8,
+                                      6,
                                     ),
-                                    child: PanelIcon(
-                                      'close-detail',
-                                      size: 15,
-                                      color: c.muted,
+                                    child: Container(
+                                      width: 28,
+                                      height: 28,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: c.fill,
+                                      ),
+                                      child: PanelIcon(
+                                        'close-detail',
+                                        size: 15,
+                                        color: c.muted,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ],
                             ],
                           ),
                         ),

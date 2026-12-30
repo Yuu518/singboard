@@ -344,7 +344,6 @@ class _ConfigPageState extends State<ConfigPage> {
   @override
   Widget build(BuildContext context) {
     final c = SingboardColors.of(context);
-    final scope = GlassScope.of(context);
     return GlassBackdrop(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -368,10 +367,12 @@ class _ConfigPageState extends State<ConfigPage> {
                 },
                 child: ValueListenableBuilder<double>(
                   valueListenable: _scrollProgress,
-                  builder: (ctx, progress, child) => GlassTopScrollEdge(
-                    progress: progress,
-                    topInset: MediaQuery.paddingOf(ctx).top,
-                    child: child!,
+                  builder: (ctx, progress, child) => GlassScrollContent(
+                    child: GlassTopScrollEdge(
+                      progress: progress,
+                      topInset: MediaQuery.paddingOf(ctx).top,
+                      child: child!,
+                    ),
                   ),
                   child: ListView(
                     padding: EdgeInsets.fromLTRB(
@@ -477,7 +478,7 @@ class _ConfigPageState extends State<ConfigPage> {
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
                   child: GlassCard(
-                    radius: 12,
+                    radius: 14,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 8,
@@ -514,7 +515,6 @@ class _ConfigPageState extends State<ConfigPage> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: GlassCard(
-                    radius: 18,
                     padding: const EdgeInsets.all(16),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -627,29 +627,33 @@ class _ConfigPageState extends State<ConfigPage> {
                 title: '配置',
                 trailing: Tooltip(
                   message: '添加远程配置',
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: busy ? null : () => editSubscription(),
-                      child: Container(
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: GlassSubpageHeader.pillDecoration(c, scope),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            PanelIcon('plus', size: 15, color: c.ink),
-                            const SizedBox(width: 4),
-                            Text(
-                              '订阅',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                                color: c.ink,
-                              ),
-                            ),
-                          ],
+                  child: GlassHeaderPill(
+                    height: 32,
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(999),
+                        onTap: busy ? null : () => editSubscription(),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: Builder(builder: (context) {
+                            final ink = SingboardColors.of(context).ink;
+                            return Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                PanelIcon('plus', size: 15, color: ink),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '订阅',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    color: ink,
+                                  ),
+                                ),
+                              ],
+                            );
+                          }),
                         ),
                       ),
                     ),
@@ -938,7 +942,6 @@ class _ConfigEditorState extends State<ConfigEditor> {
                           fontSize: 15,
                           fontWeight: FontWeight.w600,
                           letterSpacing: -0.2,
-                          color: c.ink,
                         ),
                       ),
                     ),
@@ -979,7 +982,7 @@ class _ConfigEditorState extends State<ConfigEditor> {
                     Padding(
                       padding: const EdgeInsets.only(bottom: 8),
                       child: GlassCard(
-                        radius: 12,
+                        radius: 14,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 7,
@@ -1029,7 +1032,6 @@ class _ConfigEditorState extends State<ConfigEditor> {
                   const SizedBox(height: 8),
                   Expanded(
                     child: GlassCard(
-                      radius: 16,
                       padding: const EdgeInsets.all(10),
                       child: TextField(
                         key: ValueKey(module),
@@ -1063,7 +1065,7 @@ class _ConfigEditorState extends State<ConfigEditor> {
                     Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: GlassCard(
-                        radius: 12,
+                        radius: 14,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 8,

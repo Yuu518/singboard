@@ -114,6 +114,14 @@ if (Test-Path "$stage/assets") {
     Remove-Item -LiteralPath "$stage/assets" -Recurse -Force
 }
 Copy-Item -LiteralPath "$androidApp/assets" -Destination $stage -Recurse -Force
+$material = [IO.File]::ReadAllText("$stage/assets/glass_material.glsl")
+foreach ($shader in Get-ChildItem -LiteralPath "$stage/assets" -Filter '*.frag' -File) {
+    $source = [IO.File]::ReadAllText($shader.FullName)
+    $expanded = $source.Replace('#include "glass_material.glsl"', $material)
+    if ($expanded -cne $source) {
+        [IO.File]::WriteAllText($shader.FullName, $expanded)
+    }
+}
 Copy-Item -LiteralPath "$androidApp/host/AndroidManifest.xml" -Destination "$stage/android/app/src/main" -Force
 $null = New-Item -ItemType Directory -Force "$stage/android/app/src/main/res/xml"
 Copy-Item -LiteralPath "$androidApp/host/update_paths.xml" -Destination "$stage/android/app/src/main/res/xml" -Force

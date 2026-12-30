@@ -201,11 +201,12 @@ class _SettingsPageState extends State<SettingsPage>
     super.dispose();
   }
 
-  String _tintLabel(double t) {
+  String _tintLabel(double tint) {
+    final t = GlassTintSliderWidget.positionForTint(tint);
     if (t == 0) return '通透';
     if (t == 0.5) return '适中';
-    if (t == 1) return '模糊';
-    return t < 0.5 ? '偏通透' : '偏模糊';
+    if (t == 1) return '色调';
+    return t < 0.5 ? '偏通透' : '偏浓';
   }
 
   TextEditingController _input(String key, [String initial = '']) =>
@@ -532,7 +533,7 @@ class _SettingsPageState extends State<SettingsPage>
                   type: MaterialType.transparency,
                   child: GlassCard(
                     popover: true,
-                    radius: 16,
+                    radius: 18,
                     padding: const EdgeInsets.all(14),
                     child: Builder(
                       builder: (popoverCtx) {
@@ -581,7 +582,7 @@ class _SettingsPageState extends State<SettingsPage>
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
                                   color: c.fill,
-                                  borderRadius: BorderRadius.circular(12),
+                                  borderRadius: BorderRadius.circular(14),
                                 ),
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -739,6 +740,7 @@ class _SettingsPageState extends State<SettingsPage>
           tint: _tint,
           wallpaperPath: widget.wallpaperPath,
           wallpaperRevision: 0,
+          highContrast: GlassScope.of(context).highContrast,
           child: WallpaperEditorDialog(bytes: bytes),
         ),
       );
@@ -1572,7 +1574,7 @@ class _SettingsPageState extends State<SettingsPage>
                 Container(
                   decoration: BoxDecoration(
                     color: c.fill,
-                    borderRadius: BorderRadius.circular(11),
+                    borderRadius: BorderRadius.circular(10),
                     border: Border.all(color: c.hairline, width: 0.6),
                   ),
                   child: TextField(
@@ -2383,10 +2385,12 @@ class _SettingsPageState extends State<SettingsPage>
             Positioned.fill(
               child: ValueListenableBuilder<double>(
                 valueListenable: _scrollProgress,
-                builder: (ctx, progress, child) => GlassTopScrollEdge(
-                  progress: progress,
-                  topInset: MediaQuery.paddingOf(ctx).top,
-                  child: child!,
+                builder: (ctx, progress, child) => GlassScrollContent(
+                  child: GlassTopScrollEdge(
+                    progress: progress,
+                    topInset: MediaQuery.paddingOf(ctx).top,
+                    child: child!,
+                  ),
                 ),
                 child: ListView(
                   controller: _scrollCtrl,
@@ -2723,7 +2727,7 @@ class _SettingsPageState extends State<SettingsPage>
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
-                                    '作用于顶部栏、底栏、卡片和弹窗。往左更通透，往右底色更重、文字更易读。',
+                                    '作用于顶部栏、底栏、卡片和弹窗。向左更通透，向右增加不透明度，提高内容和控件的对比度。',
                                     style: TextStyle(
                                       fontSize: 12,
                                       color: c.muted,

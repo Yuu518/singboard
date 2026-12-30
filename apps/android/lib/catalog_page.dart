@@ -1923,7 +1923,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
   }) {
     final fill = _dotFill(delay, c);
     final failed = delay == 0;
-    return GestureDetector(
+    final dot = GestureDetector(
       onTap: onTap,
       child: Container(
         width: 14,
@@ -1955,6 +1955,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                 : null),
       ),
     );
+    return onTap == null
+        ? dot
+        : GlassTapArea(slop: const EdgeInsets.all(3), child: dot);
   }
 
   Widget _buildProxyGroupCard(Item group, SingboardColors c) {
@@ -1996,7 +1999,6 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         : '$gKind (${rawNodes.length})';
 
     return GlassCard(
-      radius: 18,
       padding: EdgeInsets.zero,
       child: AnimatedSize(alignment: Alignment.topCenter,
         duration: Duration(milliseconds: MediaQuery.disableAnimationsOf(context) ? 0 : 260),
@@ -2004,7 +2006,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           InkWell(
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(GlassCard.defaultRadius),
             onTap: () => toggleGroup(gName),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
@@ -2184,7 +2186,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
                           color: selected ? c.primarySoft : c.tile,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(14),
                           border: Border.all(
                             color: selected || testing
                                 ? c.selectionBorder
@@ -2341,7 +2343,6 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     final ipv6Enabled = widget.preferences['ipv6TestEnabled'] == true;
 
     return GlassCard(
-      radius: 18,
       padding: EdgeInsets.zero,
       child: AnimatedSize(alignment: Alignment.topCenter,
         duration: Duration(milliseconds: MediaQuery.disableAnimationsOf(context) ? 0 : 260),
@@ -2349,7 +2350,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           InkWell(
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(GlassCard.defaultRadius),
             onTap: () => setState(() {
               if (!expandedProviders.remove(name)) expandedProviders.add(name);
             }),
@@ -2483,17 +2484,17 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                     final isV6 = ipv6Enabled && v6Nodes.contains(nName);
                     return Material(
                       color: Colors.transparent,
-                      borderRadius: BorderRadius.circular(12),
+                      borderRadius: BorderRadius.circular(14),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(14),
                         onTap: testing ? null : () => testNode(testUrl, nName),
                         child: Container(
                           height: tileHeight,
                           padding: const EdgeInsets.all(10),
                           decoration: BoxDecoration(
                             color: c.tile,
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(14),
                             border: Border.all(
                               color: testing ? c.selectionBorder : c.hairline,
                               width: testing ? 1 : 0.5,
@@ -2984,7 +2985,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               decoration: BoxDecoration(
                 color: c.fill.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(7),
+                borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: c.hairline, width: 0.75),
               ),
               child: Row(
@@ -3015,7 +3016,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
                       decoration: BoxDecoration(
                         color: c.fillStrong,
-                        borderRadius: BorderRadius.circular(4),
+                        borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
                         '+$hidden',
@@ -3165,14 +3166,20 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                             ),
                             if (uuid.isNotEmpty) ...[
                               const SizedBox(width: 8),
-                              Tooltip(
-                                message: isDisabled ? '重新启用此规则' : '临时禁用此规则',
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () {},
-                                  child: GlassToggle(
-                                    value: !isDisabled,
-                                    onChanged: isToggling ? null : (_) => toggleRule(rule),
+                              GlassTapArea(
+                                slop: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 6,
+                                ),
+                                child: Tooltip(
+                                  message: isDisabled ? '重新启用此规则' : '临时禁用此规则',
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {},
+                                    child: GlassToggle(
+                                      value: !isDisabled,
+                                      onChanged: isToggling ? null : (_) => toggleRule(rule),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -3226,10 +3233,9 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
         : shown;
 
     return GlassCard(
-      radius: 18,
       padding: EdgeInsets.zero,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(GlassCard.defaultRadius),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -3345,8 +3351,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
     return GestureDetector(
       onTap: readable ? () => rulesTool(name) : null,
       child: GlassCard(
-        radius: 16,
-        padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+        padding: EdgeInsets.fromLTRB(14, 12, isInline ? 10 : 2, 12),
         child: Row(
           children: [
             Container(
@@ -3354,7 +3359,7 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
               height: 30,
               decoration: BoxDecoration(
                 color: c.fill,
-                borderRadius: BorderRadius.circular(9),
+                borderRadius: BorderRadius.circular(8),
               ),
               child: PanelIcon(tileIcon, size: 16, color: c.muted),
             ),
@@ -3428,37 +3433,44 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                 ],
               ),
             ),
-            if (!isInline) ...[
-              const SizedBox(width: 8),
+            if (!isInline)
               Builder(
                 builder: (_) {
                   final itemUpdating = updatingProviders.contains(name);
                   final disabled = itemUpdating || updatingAllProviders != null;
                   return Tooltip(
                     message: itemUpdating ? '正在更新' : '更新',
-                    child: Opacity(
-                      opacity: !itemUpdating && disabled ? 0.45 : 1.0,
-                      child: Material(
-                        color: itemUpdating ? c.primarySoft : c.fill,
-                        shape: CircleBorder(
-                          side: BorderSide(
-                            color: itemUpdating ? c.selectionBorder : c.hairline,
-                            width: itemUpdating ? 0.85 : 0.65,
-                          ),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: disabled ? null : () => updateProvider(item),
-                          child: SizedBox(
-                            width: 28,
-                            height: 28,
-                            child: SpinningPanelIcon(
-                              'refresh',
-                              size: 14,
-                              color: itemUpdating
-                                  ? c.selectionInk
-                                  : c.ink.withValues(alpha: 0.78),
-                              spinning: itemUpdating,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTap: disabled ? null : () => updateProvider(item),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Opacity(
+                          opacity: !itemUpdating && disabled ? 0.45 : 1.0,
+                          child: Material(
+                            color: itemUpdating ? c.primarySoft : c.fill,
+                            shape: CircleBorder(
+                              side: BorderSide(
+                                color: itemUpdating ? c.selectionBorder : c.hairline,
+                                width: itemUpdating ? 0.85 : 0.65,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: disabled ? null : () => updateProvider(item),
+                              child: SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: SpinningPanelIcon(
+                                  'refresh',
+                                  size: 14,
+                                  color: itemUpdating
+                                      ? c.selectionInk
+                                      : c.ink.withValues(alpha: 0.78),
+                                  spinning: itemUpdating,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -3467,7 +3479,6 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                   );
                 },
               ),
-            ],
           ],
         ),
       ),
@@ -3535,21 +3546,27 @@ class _CatalogPageState extends State<CatalogPage> with WidgetsBindingObserver {
                   widget.preferences['proxySortLatency'] = sortByLatency;
                   _savePreference('set_proxy_sort', {'enabled': sortByLatency});
                 },
-                child: GlassControl(
-                  radius: 999,
-                  tint: sortByLatency ? c.primarySoft : c.fill,
-                  child: SizedBox(
-                    width: 32,
-                    height: 32,
-                    child: PanelIcon('sort', size: 18, color: sortByLatency ? c.selectionInk : c.ink),
-                  ),
+                child: GlassControlBuilder(
+                  builder: (context) {
+                    final c = SingboardColors.of(context);
+                    return GlassControl(
+                      radius: 999,
+                      tint: sortByLatency ? c.primarySoft : c.fill,
+                      child: SizedBox(
+                        width: 32,
+                        height: 32,
+                        child: PanelIcon('sort', size: 18, color: sortByLatency ? c.selectionInk : c.ink),
+                      ),
+                    );
+                  },
                 ),
               ),
             ],
             if (providers) ...[
               const SizedBox(width: 8),
-              Builder(
-                builder: (_) {
+              GlassControlBuilder(
+                builder: (context) {
+                  final c = SingboardColors.of(context);
                   final hasUpdatable = _updatableProviderNames().isNotEmpty;
                   final progress = updatingAllProviders;
                   final spinning = progress != null;
@@ -3947,7 +3964,7 @@ class _RuleDetailState extends State<_RuleDetail> {
               ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [Text(error), TextButton(onPressed: load, child: const Text('重试'))]))
               : shown.isEmpty ? Center(child: Text(entries.isEmpty ? '这个规则提供商没有规则' : query.isNotEmpty ? '没有包含“$query”的条目' : '没有符合条件的条目'))
               : Container(
-                  decoration: BoxDecoration(color: c.fill, borderRadius: BorderRadius.circular(12)),
+                  decoration: BoxDecoration(color: c.fill, borderRadius: BorderRadius.circular(14)),
                   padding: const EdgeInsets.all(4),
                   child: ListView.builder(
                     itemCount: shown.length,
@@ -3960,7 +3977,7 @@ class _RuleDetailState extends State<_RuleDetail> {
                       return Container(
                         decoration: groupBreak ? BoxDecoration(border: Border(top: BorderSide(color: c.hairline, width: 0.75))) : null,
                         child: InkWell(
-                          borderRadius: BorderRadius.circular(7),
+                          borderRadius: BorderRadius.circular(10),
                           onTap: () {
                             Clipboard.setData(ClipboardData(text: value));
                             showGlassToast(context, '已复制 $value', error: false);
@@ -4224,7 +4241,7 @@ class _RuleInspectDialogState extends State<_RuleInspectDialog> {
                           ),
                           decoration: BoxDecoration(
                             color: c.fill,
-                            borderRadius: BorderRadius.circular(12),
+                            borderRadius: BorderRadius.circular(14),
                           ),
                           child: Row(
                             children: [
@@ -4277,7 +4294,7 @@ class _RuleInspectDialogState extends State<_RuleInspectDialog> {
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
                           color: c.fill,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(14),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,

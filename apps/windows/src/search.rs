@@ -333,7 +333,7 @@ impl Render for Search {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         let entity = cx.entity();
-        let palette = crate::theme::Palette::get(cx);
+        let palette = crate::glass::toolbar_palette(crate::theme::Palette::get(cx), cx);
         let active = focus.is_focused(window);
         let byte = self.bytes(self.selection.clone());
         let reversed = self.reversed;

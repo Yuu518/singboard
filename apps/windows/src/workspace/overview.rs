@@ -848,7 +848,7 @@ impl Workspace {
                 .when(!narrow, |d| d.flex_1())
                 .min_w_0()
                 .cursor_pointer()
-                .rounded(px(12.))
+                .rounded(px(14.))
                 .px(px(10.))
                 .py(px(6.))
                 .mx(px(-10.))
@@ -924,7 +924,7 @@ impl Workspace {
         let hero_rates = div()
             .id("hero-rates")
             .cursor_pointer()
-            .rounded(px(12.))
+            .rounded(px(14.))
             .px(px(10.))
             .py(px(6.))
             .mx(px(-10.))
@@ -1370,7 +1370,7 @@ impl Workspace {
                                     palette.control_rim()
                                 })
                                 .cursor_pointer()
-                                .child(crate::glass::control_layer(
+                                .child(crate::glass::inset_layer(
                                     palette,
                                     px(999.),
                                     !self.show_ip,
@@ -1404,7 +1404,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(palette.control_rim())
                                 .cursor_pointer()
-                                .child(crate::glass::control_layer(palette, px(999.), true))
+                                .child(crate::glass::inset_layer(palette, px(999.), true))
                                 .child(
                                     div()
                                         .relative()
@@ -1643,7 +1643,7 @@ impl Workspace {
                             .gap_3()
                             .min_w_0()
                             .child(
-                                crate::glass::backdrop_pill("网络", false, palette, cx)
+                                crate::glass::section_heading("网络", palette, cx)
                                     .flex_none()
                                     .text_size(crate::theme::text_px(15.))
                                     .line_height(crate::theme::text_px(22.5))
@@ -1707,9 +1707,9 @@ impl Workspace {
 
         let topo_slider = self.segment_slider("overview-topo");
         topo_slider.prepare(2);
-        let topo_sel = crate::glass::nav_selection_style(palette, self.glass_tint, cx);
+        let (tools, topo_sel) = crate::glass::floating_tabs(cx);
         let view_seg = topo_slider
-            .track_element(usize::from(!self.chart), true, topo_sel, palette)
+            .track_element(usize::from(!self.chart), true, topo_sel, tools)
             .child(
                 div()
                     .id("topo-view-chart")
@@ -1726,7 +1726,7 @@ impl Workspace {
                         None,
                         self.chart,
                         topo_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chart = true;
@@ -1749,7 +1749,7 @@ impl Workspace {
                         None,
                         !self.chart,
                         topo_sel.ink,
-                        palette,
+                        tools,
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.chart = false;
@@ -1757,7 +1757,7 @@ impl Workspace {
                     })),
             );
 
-        let pause_btn = playback_button("topology-pause", topo_paused, true, palette, cx)
+        let pause_btn = playback_button("topology-pause", topo_paused, true, tools, cx)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.frozen_topology = if this.frozen_topology.is_some() {
                     None
@@ -1782,7 +1782,7 @@ impl Workspace {
                     .items_center()
                     .gap_3()
                     .child(
-                        crate::glass::backdrop_pill("连接拓扑", false, palette, cx)
+                        crate::glass::section_heading("连接拓扑", tools, cx)
                             .flex_none()
                             .text_size(crate::theme::text_px(15.))
                             .font_weight(FontWeight::SEMIBOLD),
@@ -1792,7 +1792,7 @@ impl Workspace {
                             crate::glass::backdrop_pill(
                                 node_label(topo_summary_text),
                                 true,
-                                palette,
+                                tools,
                                 cx,
                             )
                             .min_w_0()

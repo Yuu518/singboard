@@ -186,7 +186,7 @@ class _SetupWizardOverlayState extends State<SetupWizardOverlay> {
     height: 32,
     decoration: BoxDecoration(
       color: c.fill,
-      borderRadius: BorderRadius.circular(11),
+      borderRadius: BorderRadius.circular(10),
       border: Border.all(color: c.hairline, width: 0.6),
     ),
     child: TextField(
@@ -364,7 +364,7 @@ class _SetupWizardOverlayState extends State<SetupWizardOverlay> {
                               Container(
                                 decoration: BoxDecoration(
                                   color: c.fill,
-                                  borderRadius: BorderRadius.circular(11),
+                                  borderRadius: BorderRadius.circular(10),
                                   border: Border.all(
                                     color: c.hairline,
                                     width: 0.6,

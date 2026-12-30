@@ -334,14 +334,14 @@ impl Render for TrayMenu {
                     .child(
                         item(2, "打开面板")
                             .h(crate::theme::text_px(28.))
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .hover(|s| s.bg(p.hover()))
                             .child("打开面板"),
                     )
                     .child(
                         item(3, "退出")
                             .h(crate::theme::text_px(28.))
-                            .rounded(px(12.))
+                            .rounded(px(14.))
                             .text_color(p.danger())
                             .hover(|s| s.bg(p.danger_soft()))
                             .child("退出"),

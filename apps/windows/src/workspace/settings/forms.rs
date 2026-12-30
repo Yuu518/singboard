@@ -944,8 +944,8 @@ impl Workspace {
                                     }),
                             )
                             .child(
-                                pill_switch("toggle-svc-autostart", autostart, p)
-                                    .when(toggle_disabled, |el| el.opacity(0.45).cursor_default())
+                                pill_switch("toggle-svc-autostart", autostart, !toggle_disabled, p)
+                                    .when(toggle_disabled, |el| el.opacity(0.45))
                                     .when(!toggle_disabled, |el| {
                                         el.on_click(cx.listener(move |v, _, _, cx| {
                                             let next = !autostart;
@@ -2120,7 +2120,7 @@ impl Workspace {
             .child(setting_row(
                 "IPv6 连通性测试",
                 "测速时额外检查节点的 IPv6 可用性。",
-                pill_switch("set-ipv6", ipv6, p)
+                pill_switch("set-ipv6", ipv6, true, p)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.edit_preferences(
                             |p| {
@@ -2659,7 +2659,7 @@ impl Workspace {
             .child(setting_row(
                 "启动时自动检查",
                 "打开面板后静默检查是否有新版本。",
-                pill_switch("auto-check", auto, p)
+                pill_switch("auto-check", auto, true, p)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.edit_preferences(
                             |p| {

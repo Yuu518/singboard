@@ -163,23 +163,61 @@ pub struct Wallpaper {
     dark: Option<bool>,
     clear: RgbaImage,
     thumb: Option<Arc<RenderImage>>,
-    tone_light: bool,
-    header_tone_light: bool,
-    contrast: bool,
-    busy: bool,
-    adaptive_ink: Option<crate::theme::AdaptiveInk>,
-    modal_ink: Option<crate::theme::AdaptiveInk>,
+    ink: Option<WallpaperInk>,
     nav_backdrop: [f32; 3],
 }
 
-const MODAL_BLUR: f32 = 8.;
+const SOLID_FLOOR: f32 = 0.88;
+const SOLID_ALPHA_MAX: f32 = 0.96;
 
-#[derive(Clone, Copy)]
-struct BackdropMetrics {
-    tone_light: bool,
-    header_tone_light: bool,
-    contrast: bool,
-    busy: bool,
+fn glass_surface(backdrop: [f32; 3], wash: gpui::Rgba, dark: bool) -> [f32; 3] {
+    let u = ((wash.a - 0.82) / 0.06).clamp(0., 1.);
+    let scatter = (if dark { 0.07 } else { 0.14 }) * (1. - u * u * (3. - 2. * u));
+    let level = 0.2126 * backdrop[0] + 0.7152 * backdrop[1] + 0.0722 * backdrop[2];
+    let transmission = if dark { 1. - 0.16 * (level + wash.a) } else { 1. };
+    let pigment = [wash.r, wash.g, wash.b];
+    std::array::from_fn(|i| {
+        let diffuse = mix(pigment[i], 2. * backdrop[i] - level, scatter).clamp(0., 1.);
+        mix(backdrop[i] * transmission, diffuse, wash.a)
+    })
+}
+
+fn lift_alpha(alpha: f32, base: f32, floor: f32, max: f32) -> f32 {
+    if floor <= base || alpha >= max {
+        return alpha;
+    }
+    max - (max - alpha) * (max - floor) / (max - base)
+}
+
+fn legible_wash(
+    wash: gpui::Rgba,
+    palette: crate::theme::Palette,
+    cx: &App,
+) -> gpui::Rgba {
+    if !solid_glass(cx) {
+        return wash;
+    }
+    let base = palette.card_tinted(true, 0.).a;
+    gpui::Rgba {
+        a: lift_alpha(wash.a, base, SOLID_FLOOR, SOLID_ALPHA_MAX),
+        ..wash
+    }
+}
+
+pub fn solid_glass(cx: &App) -> bool {
+    cx.try_global::<crate::theme::Appearance>()
+        .is_some_and(|appearance| appearance.accessibility.solid())
+}
+
+fn solid_wash(wash: gpui::Rgba, cx: &App) -> gpui::Rgba {
+    if solid_glass(cx) {
+        gpui::Rgba {
+            a: wash.a.max(SOLID_FLOOR),
+            ..wash
+        }
+    } else {
+        wash
+    }
 }
 
 fn night_tone_map(rgb: [f32; 3]) -> [f32; 3] {
@@ -194,65 +232,36 @@ fn night_tone_map(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn card_glass_alpha(dark: bool, tint: f32) -> f32 {
-    let t = tint.clamp(0., 1.);
-    if dark {
-        0.14 + 0.22 * t + 0.46 * t * t
-    } else {
-        0.05 + 0.16 * t + 0.59 * t * t
+struct WallpaperInk {
+    sample: [f32; 3],
+    light: crate::theme::AdaptiveInk,
+    modal: crate::theme::AdaptiveInk,
+}
+
+impl WallpaperInk {
+    fn card(&self, tint: f32) -> crate::theme::AdaptiveInk {
+        if self.modal.light {
+            return self.modal;
+        }
+        let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, None));
+        let wash = palette.card_tinted(true, tint);
+        let rgb = glass_surface(self.sample, wash, false);
+        if relative_luminance(rgb) < 0.18 { self.light } else { self.modal }
     }
 }
 
-fn compute_modal_ink(sample: &RgbaImage, dark: bool) -> crate::theme::AdaptiveInk {
-    let total = (sample.width() * sample.height()) as usize;
-    if total == 0 {
-        return crate::theme::AdaptiveInk {
-            light: dark,
-            rgb: if dark { 0xf3f5fa } else { 0x1c1c1e },
-        };
-    }
-    let mut sr = 0.0f32;
-    let mut sg = 0.0f32;
-    let mut sb = 0.0f32;
-    for p in sample.pixels() {
-        sr += f32::from(p[0]) / 255.;
-        sg += f32::from(p[1]) / 255.;
-        sb += f32::from(p[2]) / 255.;
-    }
-    let avg = [sr / total as f32, sg / total as f32, sb / total as f32];
-    let (h, s, _) = rgb_to_hsl(avg);
-    let out = if dark {
-        hsl_to_rgb(h, (s * 0.18).min(0.12), 0.968)
-    } else {
-        hsl_to_rgb(h, (s * 0.30).min(0.22), 0.105)
-    };
-    let to_u8 = |v: f32| (v * 255.).round().clamp(0., 255.) as u32;
-    let rgb = (to_u8(out[0]) << 16) | (to_u8(out[1]) << 8) | to_u8(out[2]);
-    crate::theme::AdaptiveInk { light: dark, rgb }
-}
-
-fn compute_adaptive_ink(sample: &RgbaImage, dark: bool) -> crate::theme::AdaptiveInk {
+fn compute_adaptive_ink(sample: &RgbaImage, dark: bool) -> Option<WallpaperInk> {
     let w = sample.width();
     let h = sample.height();
     let total = (w * h) as usize;
     if total == 0 {
-        return crate::theme::AdaptiveInk {
-            light: dark,
-            rgb: if dark { 0xf3f5fa } else { 0x1c1c1e },
-        };
+        return None;
     }
-    let ta = card_glass_alpha(dark, 0.25);
-    let (tr, tg, tb) = if dark {
-        (0.055f32, 0.067, 0.102)
-    } else {
-        (1.0f32, 1.0, 1.0)
-    };
     let cx0 = w * 18 / 100;
     let cx1 = (w * 95 / 100).max(cx0 + 1).min(w);
     let cy0 = h * 8 / 100;
     let cy1 = (h * 94 / 100).max(cy0 + 1).min(h);
     let mut lumas = Vec::with_capacity(total * 2);
-    let mut sum = 0.0f32;
     let mut sr = 0.0f32;
     let mut sg = 0.0f32;
     let mut sb = 0.0f32;
@@ -266,106 +275,32 @@ fn compute_adaptive_ink(sample: &RgbaImage, dark: bool) -> crate::theme::Adaptiv
             sr += r;
             sg += g;
             sb += b;
-            let cr = r * (1. - ta) + tr * ta;
-            let cg = g * (1. - ta) + tg * ta;
-            let cb = b * (1. - ta) + tb * ta;
-            let l = relative_luminance([cr, cg, cb]);
+            let l = relative_luminance([r, g, b]);
             let weight = if in_y && x >= cx0 && x < cx1 { 2 } else { 1 };
             for _ in 0..weight {
-                lumas.push(l);
-                sum += l;
+                lumas.push((l, [r, g, b]));
             }
         }
     }
     let count = lumas.len();
-    let mean = sum / count as f32;
-    lumas.sort_by(|a, b| a.total_cmp(b));
-    let p30 = lumas[(count * 30 / 100).min(count - 1)];
-    let p80 = lumas[(count * 80 / 100).min(count - 1)];
-    let light = if !dark {
-        mean <= 0.34 || p30 < 0.22 || (p30 < 0.30 && (p80 - p30) >= 0.24)
-    } else {
-        true
-    };
+    let (_, p30, _) = lumas.select_nth_unstable_by(count * 30 / 100, |a, b| a.0.total_cmp(&b.0));
     let avg = [sr / total as f32, sg / total as f32, sb / total as f32];
     let (h, s, _) = rgb_to_hsl(avg);
-    let out = if light {
-        hsl_to_rgb(h, (s * 0.18).min(0.12), if dark { 0.968 } else { 0.975 })
-    } else {
-        hsl_to_rgb(h, (s * 0.30).min(0.22), 0.105)
-    };
-    let to_u8 = |v: f32| (v * 255.).round().clamp(0., 255.) as u32;
-    let rgb = (to_u8(out[0]) << 16) | (to_u8(out[1]) << 8) | to_u8(out[2]);
-    crate::theme::AdaptiveInk { light, rgb }
-}
-
-fn analyze_backdrop(sample: &RgbaImage, dark: bool) -> BackdropMetrics {
-    let w = sample.width();
-    let h = sample.height();
-    let total = (w * h) as usize;
-    if total == 0 {
-        return BackdropMetrics {
-            tone_light: !dark,
-            header_tone_light: !dark,
-            contrast: false,
-            busy: false,
+    let color = |light| {
+        let out = if light {
+            hsl_to_rgb(h, (s * 0.18).min(0.12), if dark { 0.968 } else { 0.975 })
+        } else {
+            hsl_to_rgb(h, (s * 0.30).min(0.22), 0.105)
         };
-    }
-    let mut lumas = Vec::with_capacity(total);
-    let mut sum = 0.0f32;
-    for p in sample.pixels() {
-        let l = relative_luminance([
-            f32::from(p[0]) / 255.,
-            f32::from(p[1]) / 255.,
-            f32::from(p[2]) / 255.,
-        ]);
-        lumas.push(l);
-        sum += l;
-    }
-    let mean = sum / total as f32;
-    let var = lumas
-        .iter()
-        .map(|&l| {
-            let d = l - mean;
-            d * d
-        })
-        .sum::<f32>()
-        / total as f32;
-    let std_dev = var.sqrt();
-    lumas.sort_by(|a, b| a.total_cmp(b));
-    let p20 = lumas[(total * 20 / 100).min(total - 1)];
-    let p80 = lumas[(total * 80 / 100).min(total - 1)];
-
-    let hx0 = (w * 18 / 100).min(w - 1);
-    let hx1 = (w * 60 / 100).clamp(hx0 + 1, w);
-    let hy0 = (h * 2 / 100).min(h - 1);
-    let hy1 = (h * 20 / 100).clamp(hy0 + 1, h);
-    let mut header_sum = 0.0f32;
-    let mut header_count = 0u32;
-    for y in hy0..hy1 {
-        for x in hx0..hx1 {
-            let p = sample.get_pixel(x, y);
-            header_sum += relative_luminance([
-                f32::from(p[0]) / 255.,
-                f32::from(p[1]) / 255.,
-                f32::from(p[2]) / 255.,
-            ]);
-            header_count += 1;
-        }
-    }
-    let header_mean = header_sum / header_count.max(1) as f32;
-
-    let tone_light = mean > 0.179;
-    let header_tone_light = header_mean > 0.179;
-    let contrast = tone_light == dark;
-    let high_spread = (p80 - p20) >= 0.16 || std_dev >= 0.11;
-    let opposing_patch = if dark { p80 > 0.24 } else { p20 < 0.28 };
-    BackdropMetrics {
-        tone_light,
-        header_tone_light,
-        contrast,
-        busy: high_spread || opposing_patch,
-    }
+        let to_u8 = |v: f32| (v * 255.).round().clamp(0., 255.) as u32;
+        let rgb = (to_u8(out[0]) << 16) | (to_u8(out[1]) << 8) | to_u8(out[2]);
+        crate::theme::AdaptiveInk { light, rgb }
+    };
+    Some(WallpaperInk {
+        sample: p30.1,
+        light: color(true),
+        modal: color(dark),
+    })
 }
 
 impl Wallpaper {
@@ -387,12 +322,7 @@ impl Wallpaper {
             dark: None,
             clear: RgbaImage::default(),
             thumb: None,
-            tone_light: true,
-            header_tone_light: true,
-            contrast: false,
-            busy: false,
-            adaptive_ink: None,
-            modal_ink: None,
+            ink: None,
             nav_backdrop: [0.91, 0.94, 0.99],
         };
         wallpaper.set_dark(false);
@@ -400,11 +330,11 @@ impl Wallpaper {
     }
 
     pub fn modal_ink(&self) -> Option<crate::theme::AdaptiveInk> {
-        self.modal_ink
+        self.ink.as_ref().map(|ink| ink.modal)
     }
 
-    pub fn adaptive_ink(&self) -> Option<crate::theme::AdaptiveInk> {
-        self.adaptive_ink
+    pub fn adaptive_ink(&self, tint: f32, solid: bool) -> Option<crate::theme::AdaptiveInk> {
+        self.ink.as_ref().map(|ink| if solid { ink.modal } else { ink.card(tint) })
     }
 
     pub fn set_dark(&mut self, dark: bool) -> bool {
@@ -429,11 +359,10 @@ impl Wallpaper {
                         255,
                     ])
                 } else {
-                    let alpha = a * 0.91;
                     Rgba([
-                        (f32::from(src[0]) * alpha + 255. * (1. - alpha)).round() as u8,
-                        (f32::from(src[1]) * alpha + 255. * (1. - alpha)).round() as u8,
-                        (f32::from(src[2]) * alpha + 255. * (1. - alpha)).round() as u8,
+                        (f32::from(src[0]) * a + 255. * (1. - a)).round() as u8,
+                        (f32::from(src[1]) * a + 255. * (1. - a)).round() as u8,
+                        (f32::from(src[2]) * a + 255. * (1. - a)).round() as u8,
                         255,
                     ])
                 }
@@ -442,20 +371,7 @@ impl Wallpaper {
         };
         let sample = image::imageops::thumbnail(&self.clear, 32, 32);
         self.nav_backdrop = sample_region_rgb(&sample, 0, (sample.width() * 22 / 100).max(1), sample.height() * 8 / 100, (sample.height() * 65 / 100).max(1));
-        if self.custom {
-            let metrics = analyze_backdrop(&sample, dark);
-            self.tone_light = metrics.tone_light;
-            self.header_tone_light = metrics.header_tone_light;
-            self.contrast = metrics.contrast;
-            self.busy = metrics.busy;
-        } else {
-            self.tone_light = !dark;
-            self.header_tone_light = !dark;
-            self.contrast = false;
-            self.busy = false;
-        }
-        self.adaptive_ink = Some(compute_adaptive_ink(&sample, dark));
-        self.modal_ink = Some(compute_modal_ink(&sample, dark));
+        self.ink = compute_adaptive_ink(&sample, dark);
         self.thumb = self.source.as_ref().map(|src| {
             let preview = image::imageops::resize(
                 src,
@@ -476,21 +392,12 @@ impl Wallpaper {
 #[derive(Default)]
 pub struct CardBackdrop {
     thumb: Option<Arc<RenderImage>>,
-    owner: Option<AnyWindowHandle>,
     custom: bool,
-    tone_light: bool,
-    header_tone_light: bool,
-    contrast: bool,
-    busy: bool,
     nav_backdrop: [f32; 3],
     tint: f32,
 }
 
 impl Global for CardBackdrop {}
-
-struct GlassGrain(bool);
-
-impl Global for GlassGrain {}
 
 struct GlassPointer {
     pos: Option<Point<Pixels>>,
@@ -523,23 +430,37 @@ pub fn update_pointer(position: Option<Point<Pixels>>, cx: &mut App) -> bool {
     changed
 }
 
+fn light_proximity(dx: f32, dy: f32) -> f32 {
+    let t = (1. - dx.hypot(dy) / 144.).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+const CARD_LIGHT: [f32; 2] = [-0.62, -0.78];
+
 fn pointer_light_dir(bounds: Bounds<Pixels>, cx: &App) -> [f32; 2] {
-    let base = (-0.62f32, -0.78f32);
+    pointer_light(bounds, cx).0
+}
+
+fn pointer_light(bounds: Bounds<Pixels>, cx: &App) -> ([f32; 2], f32) {
+    let [base_x, base_y] = CARD_LIGHT;
+    if cx.reduce_motion() {
+        return (CARD_LIGHT, 0.);
+    }
     let Some(pos) = cx.try_global::<GlassPointer>().and_then(|p| p.pos) else {
-        return [base.0, base.1];
+        return (CARD_LIGHT, 0.);
     };
-    let cx_p = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-    let cy_p = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-    let hw = (f32::from(bounds.size.width) * 0.5).max(80.);
-    let hh = (f32::from(bounds.size.height) * 0.5).max(80.);
-    let dx = ((f32::from(pos.x) - cx_p) / (hw * 1.8)).clamp(-1., 1.);
-    let dy = ((f32::from(pos.y) - cy_p) / (hh * 1.8)).clamp(-1., 1.);
-    let dist2 = dx * dx + dy * dy;
-    let influence = (1. - dist2 * 0.35).clamp(0.15, 1.) * 0.28;
-    let lx = base.0 + dx * influence;
-    let ly = base.1 + dy * influence * 0.50;
+    let hw = f32::from(bounds.size.width) * 0.5;
+    let hh = f32::from(bounds.size.height) * 0.5;
+    let x = f32::from(pos.x - bounds.origin.x) - hw;
+    let y = f32::from(pos.y - bounds.origin.y) - hh;
+    let dx = (x / hw.max(64.)).clamp(-1., 1.);
+    let dy = (y / hh.max(64.)).clamp(-1., 1.);
+    let proximity = light_proximity((x.abs() - hw).max(0.), (y.abs() - hh).max(0.));
+    let influence = 0.28 * proximity;
+    let lx = base_x + dx * influence;
+    let ly = base_y + dy * influence * 0.50;
     let len = (lx * lx + ly * ly).sqrt().max(0.001);
-    [lx / len, ly / len]
+    ([lx / len, ly / len], proximity)
 }
 
 fn lens_strength(tint: f32) -> f32 {
@@ -547,13 +468,31 @@ fn lens_strength(tint: f32) -> f32 {
     1. - t * (0.35 + 0.30 * t)
 }
 
+fn glass_depth(short_side: f32, floating: bool) -> f32 {
+    let thickness = (short_side / 240.).clamp(0., 1.);
+    if floating {
+        0.22 + 0.14 * thickness
+    } else {
+        0.065 + 0.065 * thickness
+    }
+}
+
+fn glass_clarity(tint: f32) -> f32 {
+    let u = (1. - tint * 4.).clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+
+fn surface_clarity(tint: f32, cx: &App) -> f32 {
+    if solid_glass(cx) { 0. } else { glass_clarity(tint) }
+}
+
 fn card_blur_sigma(tint: f32) -> f32 {
     let t = tint.clamp(0., 1.);
-    0.8 + t * (2. + t * (6.4 + 4.8 * t))
+    0.8 + t * (2. + t * (6.4 + 4.8 * t)) - 0.40 * glass_clarity(t)
 }
 
 fn floating_blur_sigma(tint: f32) -> f32 {
-    0.28 + 0.82 * card_blur_sigma(tint)
+    0.28 + 0.82 * card_blur_sigma(tint) - 0.10 * glass_clarity(tint)
 }
 
 fn glass_saturation(tint: f32) -> f32 {
@@ -580,14 +519,6 @@ impl crate::Overview {
         cx: &mut Context<Self>,
     ) {
         let tint = self.workspace.read(cx).glass_tint.clamp(0., 1.);
-        let grain = tint >= 0.65;
-        if cx
-            .try_global::<GlassGrain>()
-            .is_none_or(|current| current.0 != grain)
-        {
-            cx.set_global(GlassGrain(grain));
-        }
-        let owner = window.window_handle();
         let current = cx.try_global::<CardBackdrop>();
         let same_source = current.is_some_and(|c| match (&c.thumb, &self.wallpaper.thumb) {
             (None, None) => true,
@@ -598,12 +529,7 @@ impl crate::Overview {
             let stale_thumb = current.and_then(|c| c.thumb.clone());
             cx.set_global(CardBackdrop {
                 thumb: self.wallpaper.thumb.clone(),
-                owner: Some(owner),
                 custom: self.wallpaper.custom,
-                tone_light: self.wallpaper.tone_light,
-                header_tone_light: self.wallpaper.header_tone_light,
-                contrast: self.wallpaper.contrast,
-                busy: self.wallpaper.busy,
                 nav_backdrop: self.wallpaper.nav_backdrop,
                 tint,
             });
@@ -613,212 +539,258 @@ impl crate::Overview {
         } else if current.is_some_and(|b| {
             (b.tint - tint).abs() > 1e-4
                 || b.custom != self.wallpaper.custom
-                || b.tone_light != self.wallpaper.tone_light
-                || b.header_tone_light != self.wallpaper.header_tone_light
-                || b.contrast != self.wallpaper.contrast
-                || b.busy != self.wallpaper.busy
                 || b.nav_backdrop != self.wallpaper.nav_backdrop
         }) {
             let backdrop = cx.global_mut::<CardBackdrop>();
             backdrop.tint = tint;
             backdrop.thumb = self.wallpaper.thumb.clone();
             backdrop.custom = self.wallpaper.custom;
-            backdrop.tone_light = self.wallpaper.tone_light;
-            backdrop.header_tone_light = self.wallpaper.header_tone_light;
-            backdrop.contrast = self.wallpaper.contrast;
-            backdrop.busy = self.wallpaper.busy;
             backdrop.nav_backdrop = self.wallpaper.nav_backdrop;
         }
     }
 }
 
-pub fn card_shadows(dark: bool) -> Vec<BoxShadow> {
-    if dark {
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.34),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(8.),
-                spread_radius: px(-2.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.56),
-                offset: point(px(0.), px(12.)),
-                blur_radius: px(28.),
-                spread_radius: px(-10.),
-                inset: false,
-            },
-        ]
-    } else {
-        vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.13),
-            offset: point(px(0.), px(8.)),
-            blur_radius: px(22.),
-            spread_radius: px(-10.),
-            inset: false,
-        }]
-    }
+pub fn card_shadows(palette: crate::theme::Palette) -> Vec<BoxShadow> {
+    card_hover_shadows(palette, 0.)
 }
 
 pub fn card_hover_rim(palette: crate::theme::Palette, hover: f32) -> gpui::Rgba {
     let h = hover.clamp(0., 1.);
-    if palette.0 {
-        rgba(0xffffff00 | (0x22 + (28. * h).round() as u32))
-    } else if palette.uses_light_ink() {
-        rgba(0xffffff00 | (0x36 + (30. * h).round() as u32))
-    } else {
-        rgba(0x00000000 | (0x10 + (10. * h).round() as u32))
+    let mut rim = palette.card_rim();
+    if !palette.0 {
+        rim.a = (rim.a + h * 0.045).min(1.);
     }
+    rim
 }
 
-pub fn card_hover_shadows(dark: bool, hover: f32) -> Vec<BoxShadow> {
+pub fn card_hover_shadows(palette: crate::theme::Palette, hover: f32) -> Vec<BoxShadow> {
     let h = hover.clamp(0., 1.);
-    if h <= 0.001 {
-        return card_shadows(dark);
-    }
-    if dark {
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.34 + 0.16 * h),
-                offset: point(px(0.), px(2. + 1. * h)),
-                blur_radius: px(8. + 4. * h),
-                spread_radius: px(-2.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.56 + 0.22 * h),
-                offset: point(px(0.), px(12. + 8. * h)),
-                blur_radius: px(28. + 14. * h),
-                spread_radius: px(-10. - 2. * h),
-                inset: false,
-            },
-        ]
-    } else {
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.05 * h),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(4.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.13 + 0.11 * h),
-                offset: point(px(0.), px(8. + 8. * h)),
-                blur_radius: px(22. + 10. * h),
-                spread_radius: px(-10. - 2. * h),
-                inset: false,
-            },
-        ]
-    }
-}
-
-fn hover_glow_sprite() -> &'static Arc<RenderImage> {
-    static SPRITE: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    SPRITE.get_or_init(|| {
-        const SIZE: u32 = 256;
-        let half = (SIZE - 1) as f32 * 0.5;
-        let image = RgbaImage::from_fn(SIZE, SIZE, |x, y| {
-            let dx = (x as f32 - half) / half;
-            let dy = (y as f32 - half) / half;
-            let r = (dx * dx + dy * dy).sqrt().min(1.);
-            let alpha = if r < 0.45 {
-                let t = r / 0.45;
-                let s = t * t * (3. - 2. * t);
-                1.0 - 0.65 * s
-            } else {
-                let t = (r - 0.45) / 0.55;
-                let s = t * t * (3. - 2. * t);
-                0.35 * (1.0 - s)
-            };
-            Rgba([255, 255, 255, (alpha * 255.).round().clamp(0., 255.) as u8])
+    let density = palette.dark_mix();
+    let mut shadows = Vec::with_capacity(2);
+    if h > 0.001 {
+        shadows.push(BoxShadow {
+            color: hsla(0., 0., 0., h * (0.05 + 0.11 * density)),
+            offset: point(px(0.), px(2. + h * density)),
+            blur_radius: px(4. + (4. + 4. * h) * density),
+            spread_radius: px(-2. * density),
+            inset: false,
         });
-        render_image(image)
-    })
+    }
+    shadows.push(BoxShadow {
+        color: hsla(0., 0., 0., 0.08 + 0.11 * density + h * (0.11 + 0.11 * density)),
+        offset: point(px(0.), px(8. + 4. * density + 8. * h)),
+        blur_radius: px(22. + 6. * density + h * (10. + 4. * density)),
+        spread_radius: px(-12. - 2. * h),
+        inset: false,
+    });
+    shadows
 }
 
-pub fn hover_glow_layer(
-    pointer: Option<Point<Pixels>>,
-    glow: f32,
+pub const PAGE_EDGE_HEIGHT: f32 = 24.;
+
+struct PageBackdrop {
+    image: Arc<RenderImage>,
+    prev: Option<Arc<RenderImage>>,
+    progress: f32,
+    viewport: Size<Pixels>,
+    toolbar: ControlTone,
+    section: ControlTone,
+    tint: f32,
     dark: bool,
-    radius: Pixels,
-) -> AnyElement {
-    let g = glow.clamp(0., 1.);
-    if g <= 0.005 {
+}
+
+impl Global for PageBackdrop {}
+
+pub fn sync_page_backdrop(
+    image: &Arc<RenderImage>,
+    prev: Option<&Arc<RenderImage>>,
+    progress: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let viewport = window.viewport_size();
+    let dark = crate::theme::Palette::get(cx).0;
+    let tint = current_tint(cx);
+    let previous = cx.try_global::<PageBackdrop>();
+    let current = previous.is_some_and(|b| {
+        Arc::ptr_eq(&b.image, image)
+            && b.prev.as_ref().map(Arc::as_ptr) == prev.map(Arc::as_ptr)
+            && b.progress == progress
+            && b.viewport == viewport
+            && b.dark == dark
+            && b.tint == tint
+    });
+    let mut toolbar = previous.map(|b| b.toolbar).unwrap_or_default();
+    let mut section = previous.map(|b| b.section).unwrap_or_default();
+    if !current && viewport.width > px(216.) && viewport.height > px(0.) {
+        section.update(section_sample(image, prev, progress, viewport), dark);
+        let bounds = Bounds::new(point(px(216.), px(8.)), size(viewport.width - px(216.), px(72.)));
+        let sample = backdrop_sample(image, prev, progress, viewport, bounds);
+        let wash = crate::theme::Palette::get(cx).floating(tint);
+        toolbar.update(glass_surface(sample, wash, dark), dark);
+    }
+    if !current {
+        cx.set_global(PageBackdrop {
+            image: image.clone(),
+            prev: prev.cloned(),
+            progress,
+            viewport,
+            toolbar,
+            section,
+            tint,
+            dark,
+        });
+    }
+}
+
+fn section_sample(
+    image: &RenderImage,
+    prev: Option<&Arc<RenderImage>>,
+    progress: f32,
+    viewport: Size<Pixels>,
+) -> [f32; 3] {
+    let content = Bounds::new(point(px(216.), px(0.)), size(viewport.width - px(216.), viewport.height));
+    backdrop_sample(image, prev, progress, viewport, content)
+}
+
+fn backdrop_sample(
+    image: &RenderImage,
+    prev: Option<&Arc<RenderImage>>,
+    progress: f32,
+    viewport: Size<Pixels>,
+    bounds: Bounds<Pixels>,
+) -> [f32; 3] {
+    let rgb = sample_cover(image, viewport, bounds);
+    let Some(prev) = prev else { return rgb };
+    let old = sample_cover(prev, viewport, bounds);
+    std::array::from_fn(|i| mix(old[i], rgb[i], progress))
+}
+
+fn sample_cover(image: &RenderImage, viewport: Size<Pixels>, bounds: Bounds<Pixels>) -> [f32; 3] {
+    let size = image.size(0);
+    let cover = ObjectFit::Cover.get_bounds(Bounds::new(Point::default(), viewport), size);
+    let bytes = image.as_bytes(0).unwrap();
+    let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+    let left = (bounds.left() - cover.left()) / cover.size.width;
+    let top = (bounds.top() - cover.top()) / cover.size.height;
+    let dx = bounds.size.width / cover.size.width / 12.;
+    let dy = bounds.size.height / cover.size.height / 4.;
+    let mut sum = [0.; 3];
+    for y in 0..4 {
+        let v = top + dy * (y as f32 + 0.5);
+        let row = ((v * h as f32) as usize).min(h - 1);
+        for x in 0..12 {
+            let u = left + dx * (x as f32 + 0.5);
+            let col = ((u * w as f32) as usize).min(w - 1);
+            let index = (row * w + col) * 4;
+            for i in 0..3 {
+                sum[i] += f32::from(bytes[index + 2 - i]);
+            }
+        }
+    }
+    sum.map(|value| value / (48. * 255.))
+}
+
+#[derive(Clone, Copy, Default)]
+struct ControlTone {
+    sample: Option<[f32; 3]>,
+    light_ink: bool,
+}
+
+impl ControlTone {
+    fn update(&mut self, sample: [f32; 3], dark: bool) {
+        let luma = relative_luminance(sample);
+        let threshold = match (dark, self.sample) {
+            (true, None) => 0.29,
+            (true, Some(_)) if self.light_ink => 0.32,
+            (true, Some(_)) => 0.26,
+            (false, None) => 0.20,
+            (false, Some(_)) if self.light_ink => 0.26,
+            (false, Some(_)) => 0.16,
+        };
+        self.light_ink = luma < threshold;
+        self.sample = Some(sample);
+    }
+}
+
+pub fn toolbar_palette(palette: crate::theme::Palette, cx: &App) -> crate::theme::Palette {
+    match cx.try_global::<PageBackdrop>() {
+        Some(b) if b.toolbar.sample.is_some() && !solid_glass(cx) => {
+            palette.control(b.toolbar.light_ink)
+        }
+        _ => palette,
+    }
+}
+
+fn page_edge_alpha(depth: f32) -> f32 {
+    let t = depth.clamp(0., 1.);
+    1. - t * t * (3. - 2. * t)
+}
+
+fn window_image_slice(image: Arc<RenderImage>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+            let image_bounds = gpui::ObjectFit::Cover.get_bounds(viewport, image.size(0));
+            let _ = window.paint_image(
+                bounds,
+                image_bounds,
+                Corners::all(px(0.)),
+                image.clone(),
+                0,
+                false,
+            );
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+pub fn page_edge_layer(scrolled: f32, palette: crate::theme::Palette, cx: &App) -> AnyElement {
+    let reveal = (scrolled / PAGE_EDGE_HEIGHT).clamp(0., 1.);
+    if reveal <= 0.002 {
         return div().into_any_element();
     }
-    let glow_alpha = g * if dark { 0.13 } else { 0.22 };
-    div()
-        .absolute()
-        .inset_0()
-        .size_full()
-        .overflow_hidden()
-        .rounded(radius)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .size_full()
-                .opacity(glow_alpha)
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let center = pointer.unwrap_or_else(|| {
-                                point(
-                                    bounds.origin.x + bounds.size.width * 0.5,
-                                    bounds.origin.y + bounds.size.height * 0.5,
-                                )
-                            });
-                            let r = px(200.);
-                            let sprite_bounds = Bounds::new(
-                                point(center.x - r, center.y - r),
-                                size(r * 2., r * 2.),
-                            );
-                            let _ = window.paint_image(
-                                sprite_bounds,
-                                sprite_bounds,
-                                Corners::all(px(0.)),
-                                hover_glow_sprite().clone(),
-                                0,
-                                false,
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-        )
-        .into_any_element()
-}
-
-pub fn float_shadows(dark: bool) -> Vec<BoxShadow> {
-    if dark {
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.32),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(8.),
-                spread_radius: px(-2.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., 0.52),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(26.),
-                spread_radius: px(-10.),
-                inset: false,
-            },
-        ]
-    } else {
-        vec![BoxShadow {
-            color: hsla(0., 0., 0., 0.14),
-            offset: point(px(0.), px(8.)),
-            blur_radius: px(22.),
-            spread_radius: px(-10.),
-            inset: false,
-        }]
+    let edge = div().absolute().top_0().left_0().right_0();
+    if cx.global::<crate::theme::Appearance>().accessibility.high_contrast {
+        return edge
+            .h(px(1.))
+            .bg(palette.line())
+            .opacity(reveal)
+            .into_any_element();
     }
+    let Some(backdrop) = cx.try_global::<PageBackdrop>() else {
+        return div().into_any_element();
+    };
+    let mut images = Vec::new();
+    if let Some(prev) = &backdrop.prev {
+        images.push((prev.clone(), 1. - backdrop.progress));
+        images.push((backdrop.image.clone(), backdrop.progress));
+    } else {
+        images.push((backdrop.image.clone(), 1.));
+    }
+    images.retain(|(_, weight)| *weight > 0.002);
+    let steps = PAGE_EDGE_HEIGHT as usize;
+    edge.h(px(PAGE_EDGE_HEIGHT))
+        .children((0..steps).flat_map(|step| {
+            let alpha = reveal * page_edge_alpha((step as f32 + 0.5) / steps as f32);
+            images
+                .iter()
+                .map(move |(image, weight)| {
+                    div()
+                        .absolute()
+                        .top(px(step as f32))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .opacity(alpha * weight)
+                        .child(window_image_slice(image.clone()))
+                })
+                .collect::<Vec<_>>()
+        }))
+        .into_any_element()
 }
 
 pub fn modal_shadows(dark: bool) -> Vec<BoxShadow> {
@@ -983,118 +955,27 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     [hue(h + 1. / 3.), hue(h), hue(h - 1. / 3.)]
 }
 
-fn make_rgba(rgb: [f32; 3], a: f32) -> gpui::Rgba {
-    gpui::Rgba {
-        r: rgb[0].clamp(0., 1.),
-        g: rgb[1].clamp(0., 1.),
-        b: rgb[2].clamp(0., 1.),
-        a: a.clamp(0., 1.),
-    }
-}
-
-pub fn compute_nav_selection(
-    backdrop_rgb: [f32; 3],
+fn compute_nav_selection(
+    backdrop: [f32; 3],
     surface: gpui::Rgba,
     dark: bool,
 ) -> NavSelectionStyle {
-    let surface_rgb = alpha_blend_rgb(surface, backdrop_rgb);
-    let luma = relative_luminance(surface_rgb);
-    let (h, s, _) = rgb_to_hsl(surface_rgb);
-    let tint_s = if s < 0.08 { 0. } else { (s * 0.30).min(0.18) };
-
-    let (bg, border) = if !dark {
-        if luma >= 0.68 {
-            let base = hsl_to_rgb(h, (s * 0.42).min(0.22), 0.24);
-            let alpha = 0.11 + 0.05 * ((luma - 0.68) / 0.32).clamp(0., 1.);
-            (make_rgba(base, alpha), make_rgba(base, alpha * 1.45))
-        } else {
-            let base = hsl_to_rgb(h, tint_s, 0.96);
-            let darkness = ((0.68 - luma) / 0.68).clamp(0., 1.);
-            let alpha = 0.56 + 0.26 * darkness;
-            (make_rgba(base, alpha), make_rgba([1., 1., 1.], 0.42 + 0.30 * darkness))
-        }
-    } else if luma < 0.42 {
-        let base = hsl_to_rgb(h, (s * 0.35).min(0.20), 0.88);
-        let alpha = 0.18 + 0.10 * (1. - (luma / 0.42).clamp(0., 1.));
-        (make_rgba(base, alpha), make_rgba(base, (alpha + 0.12).min(0.42)))
+    let (bg, border) = if dark {
+        (rgba(0x00000099), rgba(0xffffff38))
     } else {
-        let base = hsl_to_rgb(h, tint_s, 0.12);
-        let lightness = ((luma - 0.42) / 0.58).clamp(0., 1.);
-        let alpha = 0.66 + 0.20 * lightness;
-        (make_rgba(base, alpha), make_rgba([1., 1., 1.], 0.26 + 0.12 * lightness))
+        (rgba(0xd6d6e099), rgba(0x35353b26))
     };
-
-    let pill_rgb = alpha_blend_rgb(bg, surface_rgb);
-    let dark_ink = if tint_s > 0.01 {
-        hsl_to_rgb(h, (s * 0.35).min(0.24), 0.11)
+    let pill = alpha_blend_rgb(bg, alpha_blend_rgb(surface, backdrop));
+    let light = contrast_ratio([1.; 3], pill) > contrast_ratio([0.; 3], pill);
+    let ink = if light { rgba(0xf9fafeff) } else { rgba(0x121318ff) };
+    let ink = if contrast_ratio([ink.r, ink.g, ink.b], pill) >= 7. {
+        ink
+    } else if light {
+        rgba(0xffffffff)
     } else {
-        [0.09, 0.10, 0.12]
+        rgba(0x000000ff)
     };
-    let light_ink = if tint_s > 0.01 {
-        hsl_to_rgb(h, (s * 0.22).min(0.14), 0.97)
-    } else {
-        [0.98, 0.98, 0.99]
-    };
-    let dark_cr = contrast_ratio(dark_ink, pill_rgb);
-    let light_cr = contrast_ratio(light_ink, pill_rgb);
-    let ink_rgb = if dark_cr >= light_cr {
-        if dark_cr >= 7.0 {
-            dark_ink
-        } else {
-            [0.06, 0.07, 0.09]
-        }
-    } else if light_cr >= 7.0 {
-        light_ink
-    } else {
-        [1., 1., 1.]
-    };
-
-    NavSelectionStyle {
-        bg,
-        border,
-        ink: make_rgba(ink_rgb, 1.),
-    }
-}
-
-fn ensure_pill_contrast(
-    ink: gpui::Rgba,
-    light_ink: bool,
-    surface_rgb: [f32; 3],
-    h: f32,
-    s: f32,
-    mut bg: gpui::Rgba,
-    mut border: gpui::Rgba,
-) -> (gpui::Rgba, gpui::Rgba) {
-    let ink_rgb = [ink.r, ink.g, ink.b];
-    let pill_rgb = alpha_blend_rgb(bg, surface_rgb);
-    if contrast_ratio(ink_rgb, pill_rgb) >= 7.0 {
-        return (bg, border);
-    }
-    let tint_s = if s < 0.08 { 0. } else { (s * 0.28).min(0.18) };
-    let target = if light_ink {
-        hsl_to_rgb(h, tint_s, 0.10)
-    } else {
-        hsl_to_rgb(h, tint_s, 0.96)
-    };
-    let mut lo = 0.0f32;
-    let mut hi = 1.0f32;
-    for _ in 0..10 {
-        let mid = (lo + hi) * 0.5;
-        let cand = make_rgba(target, mid);
-        let blended = alpha_blend_rgb(cand, surface_rgb);
-        if contrast_ratio(ink_rgb, blended) >= 7.0 {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    bg = make_rgba(target, hi.clamp(0.45, 0.94));
-    border = if light_ink {
-        make_rgba([1., 1., 1.], 0.30 + 0.14 * hi)
-    } else {
-        make_rgba([1., 1., 1.], 0.45 + 0.30 * hi)
-    };
-    (bg, border)
+    NavSelectionStyle { bg, border, ink }
 }
 
 pub fn nav_selection_style(
@@ -1102,14 +983,6 @@ pub fn nav_selection_style(
     tint: f32,
     cx: &App,
 ) -> NavSelectionStyle {
-    let ink = palette.ink();
-    if !palette.0 && palette.uses_light_ink() {
-        return NavSelectionStyle {
-            bg: rgba(0xffffff24),
-            border: rgba(0xffffff66),
-            ink,
-        };
-    }
     let fallback = if palette.0 {
         [0.06, 0.08, 0.15]
     } else {
@@ -1118,84 +991,31 @@ pub fn nav_selection_style(
     let backdrop = cx
         .try_global::<CardBackdrop>()
         .map_or(fallback, |b| b.nav_backdrop);
-    let surface = palette.floating(tint);
-    let dark = palette.0;
-    let base = compute_nav_selection(backdrop, surface, dark);
-    let surface_rgb = alpha_blend_rgb(surface, backdrop);
-    let (h, s, _) = rgb_to_hsl(surface_rgb);
-    let (bg, border) = ensure_pill_contrast(
-        ink,
-        dark,
-        surface_rgb,
-        h,
-        s,
-        base.bg,
-        base.border,
-    );
-    NavSelectionStyle { bg, border, ink }
+    let surface = legible_wash(palette.floating(tint), palette, cx);
+    compute_nav_selection(backdrop, surface, palette.0)
 }
 
-pub fn compute_chip_selection(
-    backdrop_rgb: [f32; 3],
+pub fn floating_tabs(cx: &App) -> (crate::theme::Palette, NavSelectionStyle) {
+    let palette = toolbar_palette(crate::theme::Palette::get(cx), cx);
+    let sample = cx.try_global::<PageBackdrop>().and_then(|b| b.toolbar.sample).filter(|_| !solid_glass(cx));
+    let tint = current_tint(cx);
+    let style = match sample {
+        Some(rgb) => compute_nav_selection(rgb, gpui::Rgba::default(), palette.0),
+        None => nav_selection_style(palette, tint, cx),
+    };
+    (palette, style)
+}
+
+fn compute_chip_selection(
+    backdrop: [f32; 3],
     surface: gpui::Rgba,
     dark: bool,
 ) -> ChipSelectionStyle {
-    let surface_rgb = alpha_blend_rgb(surface, backdrop_rgb);
-    let luma = relative_luminance(surface_rgb);
-    let (h, s, _) = rgb_to_hsl(surface_rgb);
-    let tint_s = if s < 0.08 { 0. } else { (s * 0.36).min(0.24) };
-
-    let (tint, border) = if !dark {
-        if luma >= 0.34 {
-            let base = hsl_to_rgb(h, (s * 0.48).min(0.28), 0.22);
-            let alpha = 0.16 + 0.06 * ((luma - 0.34) / 0.66).clamp(0., 1.);
-            (make_rgba(base, alpha), make_rgba(base, (alpha * 1.65).min(0.42)))
-        } else {
-            let base = hsl_to_rgb(h, tint_s, 0.94);
-            let darkness = ((0.34 - luma) / 0.34).clamp(0., 1.);
-            let alpha = 0.44 + 0.22 * darkness;
-            (make_rgba(base, alpha), make_rgba([1., 1., 1.], 0.44 + 0.26 * darkness))
-        }
-    } else if luma < 0.42 {
-        let base = hsl_to_rgb(h, (s * 0.40).min(0.24), 0.88);
-        let alpha = 0.17 + 0.08 * (1. - (luma / 0.42).clamp(0., 1.));
-        (make_rgba(base, alpha), make_rgba(base, (alpha + 0.14).min(0.44)))
-    } else {
-        let base = hsl_to_rgb(h, tint_s, 0.12);
-        let lightness = ((luma - 0.42) / 0.58).clamp(0., 1.);
-        let alpha = 0.66 + 0.20 * lightness;
-        (make_rgba(base, alpha), make_rgba([1., 1., 1.], 0.30 + 0.14 * lightness))
-    };
-
-    let pill_rgb = alpha_blend_rgb(tint, surface_rgb);
-    let dark_ink = if tint_s > 0.01 {
-        hsl_to_rgb(h, (s * 0.35).min(0.24), 0.11)
-    } else {
-        [0.09, 0.10, 0.12]
-    };
-    let light_ink = if tint_s > 0.01 {
-        hsl_to_rgb(h, (s * 0.22).min(0.14), 0.97)
-    } else {
-        [0.98, 0.98, 0.99]
-    };
-    let dark_cr = contrast_ratio(dark_ink, pill_rgb);
-    let light_cr = contrast_ratio(light_ink, pill_rgb);
-    let ink_rgb = if dark_cr >= light_cr {
-        if dark_cr >= 7.0 {
-            dark_ink
-        } else {
-            [0.06, 0.07, 0.09]
-        }
-    } else if light_cr >= 7.0 {
-        light_ink
-    } else {
-        [1., 1., 1.]
-    };
-
+    let style = compute_nav_selection(backdrop, surface, dark);
     ChipSelectionStyle {
-        tint,
-        border,
-        ink: make_rgba(ink_rgb, 1.),
+        tint: style.bg,
+        border: style.border,
+        ink: style.ink,
     }
 }
 
@@ -1203,14 +1023,6 @@ pub fn adaptive_selection_chip(
     palette: crate::theme::Palette,
     cx: &App,
 ) -> ChipSelectionStyle {
-    let ink = palette.ink();
-    if !palette.0 && palette.uses_light_ink() {
-        return ChipSelectionStyle {
-            tint: rgba(0xffffff24),
-            border: rgba(0xffffff66),
-            ink,
-        };
-    }
     let fallback = if palette.0 {
         [0.06, 0.08, 0.15]
     } else {
@@ -1219,25 +1031,8 @@ pub fn adaptive_selection_chip(
     let (backdrop, tint) = cx
         .try_global::<CardBackdrop>()
         .map_or((fallback, 0.5), |b| (b.nav_backdrop, b.tint));
-    let surface = palette.card_tinted(true, tint);
-    let dark = palette.0;
-    let base = compute_chip_selection(backdrop, surface, dark);
-    let surface_rgb = alpha_blend_rgb(surface, backdrop);
-    let (h, s, _) = rgb_to_hsl(surface_rgb);
-    let (bg, border) = ensure_pill_contrast(
-        ink,
-        dark,
-        surface_rgb,
-        h,
-        s,
-        base.tint,
-        base.border,
-    );
-    ChipSelectionStyle {
-        tint: bg,
-        border,
-        ink,
-    }
+    let surface = legible_wash(palette.card_tinted(true, tint), palette, cx);
+    compute_chip_selection(backdrop, surface, palette.0)
 }
 
 pub fn adaptive_pill_layer(
@@ -1253,22 +1048,9 @@ pub fn adaptive_pill_layer(
                 .min(bounds.size.width * 0.5)
                 .min(bounds.size.height * 0.5)
                 .max(px(0.));
-            let backdrop = cx
-                .try_global::<CardBackdrop>()
-                .filter(|b| b.owner == Some(window.window_handle()));
-            let tint = backdrop.map_or(0.25, |b| b.tint).clamp(0., 1.);
-            let smoked = !palette.0 && palette.uses_light_ink();
-            let extra = if backdrop.is_some_and(|b| b.contrast) {
-                0.04 * tint
-            } else {
-                0.
-            } + if smoked && backdrop.is_some_and(|b| b.busy) {
-                0.04 * (1. - 0.5 * tint)
-            } else {
-                0.
-            };
+            let tint = current_tint(cx).clamp(0., 1.);
             let dm = palette.dark_mix();
-            let wash = palette.adaptive_pill_glass(tint, extra);
+            let wash = solid_wash(palette.adaptive_pill_glass(tint), cx);
             let lens = lens_strength(tint);
             let rf = floating_refract_factor(lens);
             let df = floating_disp_factor(lens);
@@ -1287,9 +1069,10 @@ pub fn adaptive_pill_layer(
                 depth: 0.25 * rf,
                 specular: sf,
                 saturation: glass_saturation(tint),
+                clarity: surface_clarity(tint, cx),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
-                dark: dm >= 0.5,
+                dark_mix: dm,
             });
             if let Some(overlay) = tint_overlay {
                 window.paint_quad(quad(
@@ -1320,67 +1103,8 @@ pub fn backdrop_ink(palette: crate::theme::Palette, _cx: &App) -> gpui::Rgba {
     palette.ink()
 }
 
-pub fn backdrop_header_ink(palette: crate::theme::Palette, _cx: &App) -> gpui::Rgba {
-    palette.ink()
-}
-
 pub fn backdrop_muted(palette: crate::theme::Palette, _cx: &App) -> gpui::Rgba {
     palette.muted()
-}
-
-fn backdrop_scrim_sprite(light: bool) -> &'static Arc<RenderImage> {
-    static LIGHT: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    static DARK: OnceLock<Arc<RenderImage>> = OnceLock::new();
-    let slot = if light { &LIGHT } else { &DARK };
-    slot.get_or_init(|| {
-        const W: u32 = 128;
-        const H: u32 = 64;
-        let cx = (W - 1) as f32 * 0.5;
-        let cy = (H - 1) as f32 * 0.5;
-        let (rgb, peak) = if light {
-            ([255u8, 255, 255], 0.52f32)
-        } else {
-            ([12u8, 14, 22], 0.46f32)
-        };
-        let image = RgbaImage::from_fn(W, H, |x, y| {
-            let dx = (x as f32 - cx) / cx;
-            let dy = (y as f32 - cy) / cy;
-            let r2 = dx * dx + dy * dy;
-            let alpha = if r2 >= 1.0 {
-                0.0
-            } else {
-                let t = 1.0 - r2;
-                t * t * t * peak
-            };
-            Rgba([rgb[0], rgb[1], rgb[2], (alpha * 255.).round().clamp(0., 255.) as u8])
-        });
-        render_image(image)
-    })
-}
-
-fn heading_scrim_layer(light: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let pad_x = px(24.);
-            let pad_y = px(10.);
-            let sprite_bounds = Bounds::new(
-                point(bounds.origin.x - pad_x, bounds.origin.y - pad_y),
-                size(bounds.size.width + pad_x * 2., bounds.size.height + pad_y * 2.),
-            );
-            let _ = window.paint_image(
-                sprite_bounds,
-                sprite_bounds,
-                Corners::all(px(0.)),
-                backdrop_scrim_sprite(light).clone(),
-                0,
-                false,
-            );
-        },
-    )
-    .absolute()
-    .inset_0()
-    .size_full()
 }
 
 fn pill_shadows(dark: bool) -> Vec<BoxShadow> {
@@ -1409,18 +1133,8 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
         move |bounds, _, window, cx| {
             let backdrop = cx.try_global::<CardBackdrop>();
             let tint = backdrop.map_or(0.25, |b| b.tint).clamp(0., 1.);
-            let smoked = !palette.0 && palette.uses_light_ink();
-            let extra = if backdrop.is_some_and(|b| b.contrast || b.busy) {
-                0.04 * tint
-            } else {
-                0.
-            } + if smoked && backdrop.is_some_and(|b| b.busy) {
-                0.05 * (1. - 0.5 * tint)
-            } else {
-                0.
-            };
             let dm = palette.dark_mix();
-            let wash = palette.backdrop_pill_glass(tint, extra);
+            let wash = solid_wash(palette.backdrop_pill_glass(tint), cx);
             let r = (bounds.size.width * 0.5)
                 .min(bounds.size.height * 0.5)
                 .max(px(0.));
@@ -1440,9 +1154,10 @@ fn pill_layer(palette: crate::theme::Palette) -> impl IntoElement {
                 depth: 0.28 * rf,
                 specular: sf,
                 saturation: glass_saturation(tint),
+                clarity: surface_clarity(tint, cx),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
-                dark: dm >= 0.5,
+                dark_mix: dm,
             });
         },
     )
@@ -1498,7 +1213,14 @@ pub fn backdrop_title_pill(
     palette: crate::theme::Palette,
     cx: &App,
 ) -> Div {
-    build_backdrop_pill(content, false, px(12.), px(4.), palette, cx)
+    let content = content.into_any_element();
+    let title = BackdropLabel {
+        key: "page-title".into(),
+        surface: LabelSurface::Title,
+        palette,
+        build: Box::new(move |p| div().min_w_0().text_color(p.ink()).child(content)),
+    };
+    build_backdrop_pill(title, false, px(12.), px(4.), palette, cx)
 }
 
 pub fn backdrop_text(
@@ -1510,23 +1232,127 @@ pub fn backdrop_text(
     backdrop_pill(content, muted, palette, cx)
 }
 
+#[derive(Clone, Copy)]
+enum LabelSurface {
+    Sidebar,
+    Title,
+    Wallpaper,
+}
+
+impl LabelSurface {
+    fn sample(self, page: &PageBackdrop, mut rect: Bounds<Pixels>, palette: crate::theme::Palette) -> [f32; 3] {
+        match self {
+            Self::Wallpaper => rect.origin.y = rect.top().max(px(48.)),
+            Self::Title => rect.origin.y = (px(48.) - rect.size.height) * 0.5,
+            Self::Sidebar => {}
+        }
+        let rgb = backdrop_sample(&page.image, page.prev.as_ref(), page.progress, page.viewport, rect);
+        match self {
+            Self::Wallpaper => rgb,
+            Self::Title => glass_surface(rgb, palette.backdrop_pill_glass(page.tint), page.dark),
+            Self::Sidebar => glass_surface(rgb, palette.floating(page.tint), page.dark),
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct BackdropLabel {
+    key: ElementId,
+    surface: LabelSurface,
+    palette: crate::theme::Palette,
+    build: Box<dyn FnOnce(crate::theme::Palette) -> Div>,
+}
+
+impl RenderOnce for BackdropLabel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if solid_glass(cx) || !cx.try_global::<CardBackdrop>().is_some_and(|b| b.custom) {
+            return (self.build)(self.palette);
+        }
+        let tone = window.use_keyed_state(
+            (self.key, "backdrop-label"),
+            cx,
+            |_, _| ControlTone::default(),
+        );
+        let current = *tone.read(cx);
+        let palette = if current.sample.is_some() {
+            self.palette.control(current.light_ink)
+        } else {
+            self.palette
+        };
+        (self.build)(palette)
+            .on_children_prepainted(move |bounds, _, cx| {
+                let Some(rect) = bounds.into_iter().reduce(|a, b| a.union(&b)) else { return };
+                let Some(page) = cx.try_global::<PageBackdrop>() else { return };
+                if rect.size.width <= px(0.) || rect.size.height <= px(0.)
+                    || !Bounds::new(Point::default(), page.viewport).contains(&rect.center())
+                {
+                    return;
+                }
+                let rgb = self.surface.sample(page, rect, self.palette);
+                if current.sample != Some(rgb) {
+                    let dark = page.dark;
+                    tone.update(cx, |state, cx| {
+                        state.update(rgb, dark);
+                        if current.sample.is_none() || current.light_ink != state.light_ink {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+    }
+}
+
+pub fn sidebar_label(
+    key: impl Into<ElementId>,
+    palette: crate::theme::Palette,
+    build: impl FnOnce(crate::theme::Palette) -> Div + 'static,
+) -> impl IntoElement {
+    BackdropLabel {
+        key: key.into(),
+        surface: LabelSurface::Sidebar,
+        palette,
+        build: Box::new(build),
+    }
+}
+
+pub fn section_heading(text: &'static str, palette: crate::theme::Palette, cx: &App) -> Div {
+    let custom = cx.try_global::<CardBackdrop>().is_some_and(|b| b.custom);
+    let palette = match cx.try_global::<PageBackdrop>() {
+        Some(page) if custom && !solid_glass(cx) && page.section.sample.is_some() => {
+            palette.control(page.section.light_ink)
+        }
+        _ => palette,
+    };
+    div()
+        .flex()
+        .items_center()
+        .when(custom, |el| el.py(px(3.)))
+        .text_color(palette.ink())
+        .child(text)
+}
+
 pub fn backdrop_heading(
     text: impl Into<SharedString>,
     palette: crate::theme::Palette,
     cx: &App,
 ) -> Div {
-    let text: SharedString = text.into();
-    let ink = backdrop_header_ink(palette, cx);
-    let scrim = cx
-        .try_global::<CardBackdrop>()
-        .filter(|b| b.custom)
-        .map(|_| !palette.uses_light_ink());
-    div().flex().items_center().child(
-        div()
-            .relative()
-            .when_some(scrim, |el, light| el.child(heading_scrim_layer(light)))
-            .child(div().relative().text_color(ink).child(text)),
-    )
+    let text = text.into();
+    backdrop_plain(text.clone(), text, palette, cx)
+}
+
+pub fn backdrop_plain(
+    key: impl Into<SharedString>,
+    content: impl IntoElement,
+    palette: crate::theme::Palette,
+    cx: &App,
+) -> Div {
+    let content = content.into_any_element();
+    div().flex().items_center().child(BackdropLabel {
+        key: ElementId::from(key.into()),
+        surface: LabelSurface::Wallpaper,
+        palette: toolbar_palette(palette, cx),
+        build: Box::new(move |p| div().text_color(p.ink()).child(content)),
+    })
 }
 
 fn paint_glass_surface(
@@ -1540,63 +1366,65 @@ fn paint_glass_surface(
 ) {
     let backdrop = cx.try_global::<CardBackdrop>();
     let tint = backdrop.map_or(0.25, |b| b.tint).clamp(0., 1.);
-    let contrast = backdrop.is_some_and(|b| b.contrast);
-    let busy = backdrop.is_some_and(|b| b.busy);
     let palette = crate::theme::Palette::get(cx);
-    let smoked = !palette.0 && palette.uses_light_ink();
-    let mut color = wash;
-    if contrast {
-        color.a = (color.a + 0.04 * tint).min(0.84);
-    }
-    if smoked && busy {
-        let boost = if floating { 0.04 } else { 0.05 } * (1. - 0.5 * tint);
-        color.a = (color.a + boost).min(0.84);
-    }
-    let dark = palette.dark_mix() >= 0.5;
+    let color = legible_wash(wash, palette, cx);
     let lens = lens_strength(tint);
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
     let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
-    let clamped = px(r);
+    let short_side = w.min(h);
+    let panel = r >= 18. && r < short_side * 0.5;
+    const PANEL_DIAGONAL_SCALE: f32 = 1.1676;
+    let optical_radius = if panel { r * PANEL_DIAGONAL_SCALE } else { r };
     let rim = if floating {
-        r.min(22.).min(w * 0.28).min(h * 0.28).max(6.)
+        r.min(22.).min(short_side * 0.36).max(6.)
     } else {
-        r.min(16.).min(w * 0.26).min(h * 0.26).max(5.)
+        r.min(if panel { 18. } else { 16. }).min(short_side * 0.26).max(5.)
     };
-    let (blur_sigma, refract_amount, dispersion, specular, depth) = if floating {
+    let reach = if panel {
+        rim.min(if floating { 21. } else { 16. }) * 0.90
+    } else {
+        rim
+    };
+    let depth = glass_depth(short_side, floating);
+    let (light_dir, proximity) = if floating {
+        pointer_light(bounds, cx)
+    } else {
+        (CARD_LIGHT, 0.)
+    };
+    let (blur_sigma, refract_amount, dispersion, specular) = if floating {
         let rf = floating_refract_factor(lens);
         let df = floating_disp_factor(lens);
         let sf = glass_specular(tint, true);
         (
             floating_blur_sigma(tint),
-            (rim * 0.60 * rf).min(15.5 * rf),
+            (reach * 0.60 * rf).min(15.5 * rf),
             0.062 * df,
             sf,
-            0.24 * rf,
         )
     } else {
         (
             card_blur_sigma(tint),
-            (rim * 0.54 * lens).min(9.0 * lens),
+            reach * (0.49 + 0.05 * (short_side / 240.).clamp(0., 1.)) * lens,
             0.055 * (1. - 1.1 * (1. - lens)),
-            glass_specular(tint, false),
-            0.08,
+            glass_specular(tint, false) * 0.81,
         )
     };
     window.paint_liquid_glass(PaintLiquidGlass {
         bounds,
-        corner_radii: clamped.into(),
+        corner_radii: px(optical_radius).into(),
         tint_color: color,
         blur_sigma,
         rim_width: rim,
         refract_amount,
         dispersion,
         depth,
-        specular,
+        specular: specular * (1. + 0.12 * proximity),
         saturation: glass_saturation(tint),
-        light_dir: pointer_light_dir(bounds, cx),
-        squircle_n: 2.0,
-        dark,
+        clarity: surface_clarity(tint, cx),
+        light_dir,
+        squircle_n: if panel { 2.4 } else { 2.0 },
+        dark_mix: palette.dark_mix(),
     });
 }
 
@@ -1627,21 +1455,22 @@ pub fn floating_layer(wash: gpui::Rgba, radius: Pixels, minimum_alpha: f32) -> i
 pub fn modal_backdrop_layer(progress: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| {
+        move |bounds, _, window, cx| {
             window.paint_liquid_glass(PaintLiquidGlass {
                 bounds: bounds.dilate(px(4.)),
                 corner_radii: Corners::all(px(0.)),
                 tint_color: rgba(0x00000000),
-                blur_sigma: MODAL_BLUR * progress,
+                blur_sigma: (4. + 8. * current_tint(cx)) * progress,
                 rim_width: 1.,
                 refract_amount: 0.,
                 dispersion: 0.,
                 depth: 0.,
                 specular: 0.,
                 saturation: 1.,
+                clarity: 0.,
                 light_dir: [0., -1.],
                 squircle_n: 2.0,
-                dark: false,
+                dark_mix: 0.,
             });
         },
     )
@@ -1655,7 +1484,7 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let tint = current_tint(cx);
-            let dark = crate::theme::Palette::get(cx).dark_mix() >= 0.5;
+            let dark_mix = crate::theme::Palette::get(cx).dark_mix();
             let lens = lens_strength(tint);
             let rf = floating_refract_factor(lens);
             let df = floating_disp_factor(lens);
@@ -1663,21 +1492,22 @@ pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
-            let rim = r.min(22.).min(w * 0.28).min(h * 0.28).max(6.);
+            let rim = r.min(22.).min(w.min(h) * 0.36).max(6.);
             window.paint_liquid_glass(PaintLiquidGlass {
                 bounds,
                 corner_radii: px(r).into(),
-                tint_color: wash,
-                blur_sigma: floating_blur_sigma(tint).max(4.8),
+                tint_color: solid_wash(wash, cx),
+                blur_sigma: 0.9 + floating_blur_sigma(tint) * 1.08,
                 rim_width: rim,
                 refract_amount: (rim * 0.60 * rf).min(14.0 * rf),
                 dispersion: 0.058 * df,
-                depth: 0.08 * rf,
+                depth: glass_depth(w.min(h), true) + 0.07,
                 specular: sf,
                 saturation: glass_saturation(tint),
+                clarity: 0.,
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
-                dark,
+                dark_mix,
             });
         },
     )
@@ -1693,9 +1523,47 @@ pub fn paint_slider_thumb(
     window: &mut Window,
     cx: &App,
 ) {
+    paint_glass_thumb(
+        center,
+        size(40. + 8. * press, 26. + 6. * press),
+        1.,
+        (press, flow),
+        palette,
+        window,
+        cx,
+    );
+}
+
+pub fn paint_switch_thumb(
+    center: Point<Pixels>,
+    (press, flow): (f32, f32),
+    palette: crate::theme::Palette,
+    window: &mut Window,
+    cx: &App,
+) {
+    paint_glass_thumb(
+        center,
+        size(18. + 10. * press, 18. + 6. * press),
+        0.72,
+        (press, flow),
+        palette,
+        window,
+        cx,
+    );
+}
+
+fn paint_glass_thumb(
+    center: Point<Pixels>,
+    extent: Size<f32>,
+    scale: f32,
+    (press, flow): (f32, f32),
+    palette: crate::theme::Palette,
+    window: &mut Window,
+    cx: &App,
+) {
     let stretch = 1. + 0.16 * flow.abs();
-    let width = px((40. + 8. * press) * stretch);
-    let height = px((26. + 6. * press) / stretch);
+    let width = px(extent.width * stretch);
+    let height = px(extent.height / stretch);
     let radius = height * 0.5;
     let bounds = Bounds::new(
         point(center.x - width * 0.5, center.y - radius),
@@ -1707,9 +1575,9 @@ pub fn paint_slider_thumb(
         radius.into(),
         &[BoxShadow {
             color: hsla(0., 0., 0., if dark { 0.28 } else { 0.16 }),
-            offset: point(px(0.), px(2.)),
-            blur_radius: px(6. + 2. * press),
-            spread_radius: px(-1.),
+            offset: point(px(0.), px(2. * scale)),
+            blur_radius: px((6. + 2. * press) * scale),
+            spread_radius: px(-scale),
             inset: false,
         }],
     );
@@ -1721,15 +1589,16 @@ pub fn paint_slider_thumb(
             corner_radii: radius.into(),
             tint_color: rgba(0x00000000),
             blur_sigma: 0.,
-            rim_width: 11.,
-            refract_amount: 6.4 * press,
+            rim_width: 11. * scale,
+            refract_amount: 6.4 * scale * press,
             dispersion: 0.09 * press,
             depth: press,
             specular: press,
             saturation: 1. + 0.04 * press,
+            clarity: 0.,
             light_dir: light,
             squircle_n: 2.,
-            dark,
+            dark_mix: palette.dark_mix(),
         });
     }
     let alpha = 1. - (if dark { 0.93 } else { 0.86 }) * press;
@@ -1749,42 +1618,53 @@ pub fn paint_slider_thumb(
     ));
 }
 
+fn navigation_lens(motion: f32, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.;
+    }
+    let m = motion.clamp(0., 1.);
+    m * m * (3. - 2. * m)
+}
+
 pub fn nav_pill_layer(
     bg: gpui::Rgba,
     border: gpui::Rgba,
     radius: Pixels,
     motion: f32,
-    dark: bool,
+    dark_mix: f32,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let tint = current_tint(cx);
             let lens = lens_strength(tint);
-            let m = motion.clamp(0., 1.);
+            let m = navigation_lens(motion, cx.reduce_motion());
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
-            let rim = r.min(14.).max(5.);
-            window.paint_liquid_glass(PaintLiquidGlass {
-                bounds,
-                corner_radii: px(r).into(),
-                tint_color: bg,
-                blur_sigma: (0.4 + 1.4 * tint) * (1. - 0.5 * m),
-                rim_width: rim,
-                refract_amount: ((5.5 + 7.5 * m) * lens.max(0.45)).min(rim * 0.72),
-                dispersion: (0.045 + 0.055 * m) * lens.max(0.45),
-                depth: 0.25 + 0.55 * m,
-                specular: (0.72 + 0.28 * m).min(1.0),
-                saturation: 1.10 + 0.06 * m,
-                light_dir: pointer_light_dir(bounds, cx),
-                squircle_n: 2.0,
-                dark,
-            });
+            if m > 0.001 {
+                let rim = r.clamp(5., 14.);
+                window.paint_liquid_glass(PaintLiquidGlass {
+                    bounds,
+                    corner_radii: px(r).into(),
+                    tint_color: rgba(0x00000000),
+                    blur_sigma: (0.2 + 0.7 * tint) * m,
+                    rim_width: rim,
+                    refract_amount: (13. * lens.max(0.45)).min(rim * 0.72) * m,
+                    dispersion: 0.10 * lens.max(0.45) * m,
+                    depth: 0.80 * m,
+                    specular: m,
+                    saturation: 1. + 0.16 * m,
+                    clarity: 0.,
+                    light_dir: pointer_light_dir(bounds, cx),
+                    squircle_n: 2.0,
+                    dark_mix,
+                });
+            }
             window.paint_quad(quad(
                 bounds,
                 px(r),
-                transparent_black(),
+                bg,
                 px(0.85),
                 border,
                 BorderStyle::Solid,
@@ -1796,43 +1676,87 @@ pub fn nav_pill_layer(
     .size_full()
 }
 
-pub fn capsule_rim_layer(dark: bool, spec: f32) -> impl IntoElement {
+fn inset_fill(
+    radius: Pixels,
+    fills: impl Fn(&App) -> [Option<gpui::Rgba>; 2] + 'static,
+    border: Option<gpui::Rgba>,
+) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            let r = (w * 0.5).min(h * 0.5);
-            if r < 2. {
-                return;
+            let r = radius
+                .min(bounds.size.width * 0.5)
+                .min(bounds.size.height * 0.5)
+                .max(px(0.));
+            for fill in fills(cx).into_iter().flatten() {
+                window.paint_quad(quad(
+                    bounds,
+                    r,
+                    fill,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
             }
-            let rim = (r * 0.65).clamp(4.0, 12.0);
-            let tint = current_tint(cx);
-            let wash = if dark {
-                rgba(0xffffff18)
-            } else {
-                rgba(0xffffff38)
-            };
-            window.paint_liquid_glass(PaintLiquidGlass {
-                bounds,
-                corner_radii: px(r).into(),
-                tint_color: wash,
-                blur_sigma: 0.4 + 1.2 * tint,
-                rim_width: rim,
-                refract_amount: (rim * 0.72).min(9.5),
-                dispersion: 0.075,
-                depth: 0.85,
-                specular: spec.clamp(0.4, 1.0),
-                saturation: 1.12,
-                light_dir: pointer_light_dir(bounds, cx),
-                squircle_n: 2.0,
-                dark,
-            });
+            if let Some(border) = border {
+                window.paint_quad(quad(
+                    bounds,
+                    r,
+                    transparent_black(),
+                    px(0.75),
+                    border,
+                    BorderStyle::Solid,
+                ));
+            }
         },
     )
     .absolute()
     .inset_0()
     .size_full()
+}
+
+pub fn inset_layer(
+    palette: crate::theme::Palette,
+    radius: Pixels,
+    extra_fill: bool,
+) -> impl IntoElement {
+    inset_fill(
+        radius,
+        move |cx| {
+            [
+                Some(palette.control_glass(current_tint(cx))),
+                extra_fill.then(|| palette.control_extra_fill()),
+            ]
+        },
+        None,
+    )
+}
+
+pub fn inset_pill_layer(
+    palette: crate::theme::Palette,
+    radius: Pixels,
+    tint_overlay: Option<gpui::Rgba>,
+    border: gpui::Rgba,
+) -> impl IntoElement {
+    inset_fill(
+        radius,
+        move |cx| {
+            [
+                Some(palette.adaptive_pill_glass(current_tint(cx))),
+                tint_overlay,
+            ]
+        },
+        Some(border),
+    )
+}
+
+pub fn inset_rim_layer(palette: crate::theme::Palette) -> impl IntoElement {
+    let wash = if palette.0 {
+        rgba(0xffffff18)
+    } else {
+        rgba(0xffffff38)
+    };
+    inset_fill(px(999.), move |_| [Some(wash), None], Some(palette.control_rim()))
 }
 
 pub fn control_layer(
@@ -1843,20 +1767,9 @@ pub fn control_layer(
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
-            let backdrop = cx.try_global::<CardBackdrop>();
-            let tint = backdrop.map_or(0.25, |b| b.tint).clamp(0., 1.);
-            let smoked = !palette.0 && palette.uses_light_ink();
-            let extra = if backdrop.is_some_and(|b| b.contrast) {
-                0.04 * tint
-            } else {
-                0.
-            } + if smoked && backdrop.is_some_and(|b| b.busy) {
-                0.04 * (1. - 0.5 * tint)
-            } else {
-                0.
-            };
+            let tint = current_tint(cx).clamp(0., 1.);
             let dm = palette.dark_mix();
-            let wash = palette.control_glass(tint, extra);
+            let wash = solid_wash(palette.control_glass(tint), cx);
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             let r = f32::from(radius).min(w * 0.5).min(h * 0.5).max(0.);
@@ -1873,9 +1786,10 @@ pub fn control_layer(
                 depth: 0.20 * lens,
                 specular: 0.9 * glass_specular(tint, false),
                 saturation: glass_saturation(tint),
+                clarity: surface_clarity(tint, cx),
                 light_dir: pointer_light_dir(bounds, cx),
                 squircle_n: 2.0,
-                dark: dm >= 0.5,
+                dark_mix: dm,
             });
             if extra_fill {
                 window.paint_quad(quad(
@@ -1913,7 +1827,7 @@ pub fn glass_input(
         .flex()
         .items_center()
         .when(mono, |el| el.font_family("Consolas"))
-        .child(control_layer(p, px(9.), true))
+        .child(inset_layer(p, px(9.), true))
         .child(
             div()
                 .relative()
@@ -1946,7 +1860,7 @@ pub fn glass_multiline_input(
         .border_1()
         .border_color(p.control_rim())
         .font_family("Consolas")
-        .child(control_layer(p, px(9.), true))
+        .child(inset_layer(p, px(9.), true))
         .child(
             div()
                 .relative()
@@ -1978,13 +1892,33 @@ fn tiled_grain() -> &'static Arc<RenderImage> {
     })
 }
 
+fn grain_opacity(tint: f32) -> f32 {
+    let u = ((tint - 0.65) / 0.35).clamp(0., 1.);
+    u * u * (3. - 2. * u)
+}
+
+#[derive(IntoElement)]
+struct GrainLayer(Pixels);
+
+impl RenderOnce for GrainLayer {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let opacity = cx.try_global::<CardBackdrop>().map_or(0., |b| grain_opacity(b.tint));
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .when(opacity > 0., |layer| layer.opacity(opacity).child(grain_tile(self.0)))
+    }
+}
+
 pub fn grain_layer(radius: Pixels) -> impl IntoElement {
+    GrainLayer(radius)
+}
+
+fn grain_tile(radius: Pixels) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, cx| {
-            if !cx.try_global::<GlassGrain>().is_some_and(|grain| grain.0) {
-                return;
-            }
+        move |bounds, _, window, _| {
             let tile = tiled_grain();
             let sheet = px(GRAIN_SHEET as f32);
             let r = radius
@@ -2002,8 +1936,6 @@ pub fn grain_layer(radius: Pixels) -> impl IntoElement {
             );
         },
     )
-    .absolute()
-    .inset_0()
     .size_full()
 }
 
@@ -2017,6 +1949,27 @@ pub fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::{GRAIN_SHEET, GRAIN_TILE, Wallpaper, default_backdrop, tiled_grain};
+
+    #[test]
+    fn light_wallpaper_preserves_opaque_colors_outside_glass() {
+        let original = image::Rgba([9, 42, 162, 255]);
+        let wallpaper = Wallpaper::from_source(Some(image::RgbaImage::from_pixel(32, 32, original)));
+        assert_eq!(wallpaper.clear.get_pixel(16, 16), &original);
+    }
+
+    #[test]
+    fn glass_grain_fades_in_continuously_at_higher_tints() {
+        assert_eq!(super::grain_opacity(0.25), 0.);
+        assert_eq!(super::grain_opacity(0.65), 0.);
+        assert!((super::grain_opacity(0.825) - 0.5).abs() < 0.001);
+        assert_eq!(super::grain_opacity(1.), 1.);
+        let mut prev = 0.;
+        for i in 1..=200 {
+            let opacity = super::grain_opacity(i as f32 / 200.);
+            assert!((0.0..=0.022).contains(&(opacity - prev)));
+            prev = opacity;
+        }
+    }
 
     #[test]
     fn grain_repeats_every_160_pixels_without_changing_its_alpha() {
@@ -2061,6 +2014,109 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_headings_stay_stable_while_sidebar_ink_tracks_its_glass() {
+        use super::{ControlTone, LabelSurface, PageBackdrop, section_sample};
+        use crate::theme::{Palette, PaletteBase};
+        use gpui::{Bounds, point, px, size};
+
+        let mut wallpaper = Wallpaper::from_source(Some(image::RgbaImage::from_fn(512, 240, |x, y| {
+            let bright = if x < 216 { y < 120 } else { !(24..48).contains(&y) };
+            let value = if bright { 255 } else { 0 };
+            image::Rgba([value, value, value, 255])
+        })));
+        let label = |x, y| Bounds::new(point(px(x), px(y)), size(px(64.), px(16.)));
+        for dark in [false, true] {
+            wallpaper.set_dark(dark);
+            let mut page = PageBackdrop {
+                image: wallpaper.background(),
+                prev: None,
+                progress: 1.,
+                viewport: size(px(512.), px(240.)),
+                toolbar: ControlTone::default(),
+                section: ControlTone::default(),
+                tint: 0.,
+                dark,
+            };
+            let section = section_sample(&page.image, None, 1., page.viewport);
+            page.section.update(section, dark);
+            assert_eq!(page.section.light_ink, dark);
+            for step in 0..=100 {
+                page.tint = step as f32 / 100.;
+                let ink = wallpaper.adaptive_ink(page.tint, false);
+                let palette = Palette::from_base(PaletteBase(dark, true, ink));
+                for surface in [LabelSurface::Wallpaper, LabelSurface::Title] {
+                    let sample = |y| surface.sample(&page, label(240., y), palette);
+                    assert_eq!(sample(48.), sample(24.));
+                    assert_eq!(sample(16.), sample(22.));
+                }
+                let mut tone = ControlTone::default();
+                for y in [40., 160.] {
+                    let rgb = LabelSurface::Sidebar.sample(&page, label(30., y), palette);
+                    tone.update(rgb, dark);
+                    if step == 0 || step == 100 {
+                        assert_eq!(tone.light_ink, dark || (step == 0 && y > 120.));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn floating_controls_follow_the_visible_backdrop_without_flicker() {
+        let sample = |dark| {
+            let image = super::render_image(image::RgbaImage::from_fn(1200, 200, |x, y| {
+                let majority = (316..950).contains(&x) && y < 80;
+                let value = if majority == dark { 12 } else { 244 };
+                image::Rgba([value, value, value, 255])
+            }));
+            let viewport = gpui::size(gpui::px(1000.), gpui::px(200.));
+            let left = gpui::Bounds::from_corners(
+                gpui::point(gpui::px(237.), gpui::px(44.)),
+                gpui::point(gpui::px(293.), gpui::px(76.)),
+            );
+            let right = left + gpui::point(gpui::px(650.), gpui::px(0.));
+            let mut heading = super::ControlTone::default();
+            heading.update(super::backdrop_sample(&image, None, 1., viewport, left), false);
+            assert_eq!(heading.light_ink, dark);
+            heading.update(super::backdrop_sample(&image, None, 1., viewport, right), false);
+            assert_ne!(heading.light_ink, dark);
+            let toolbar = gpui::Bounds::new(
+                gpui::point(gpui::px(216.), gpui::px(8.)),
+                gpui::size(gpui::px(784.), gpui::px(72.)),
+            );
+            super::backdrop_sample(&image, None, 1., viewport, toolbar)
+        };
+        let mut tone = super::ControlTone::default();
+        tone.update(sample(true), false);
+        assert!(tone.light_ink);
+        let page = crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, None));
+        let dark = page.control(tone.light_ink);
+        assert!(dark.ink().r > 0.95);
+        assert_eq!(dark.dark_mix(), page.dark_mix());
+        assert_eq!(dark.control_glass(0.25), page.control_glass(0.25));
+        let night = crate::theme::Palette::from_base(crate::theme::PaletteBase(true, true, None));
+        let label = night.control(false);
+        assert!(label.ink().r < 0.1);
+        assert_eq!(label.dark_mix(), night.dark_mix());
+        assert_eq!(label.floating(0.25), night.floating(0.25));
+        assert!(!page.uses_light_ink());
+        tone.update([0.50; 3], false);
+        assert!(tone.light_ink);
+        tone.update(sample(false), false);
+        assert!(!tone.light_ink);
+        tone.update([0.49; 3], false);
+        assert!(!tone.light_ink);
+
+        let mut night = super::ControlTone::default();
+        night.update([0.55; 3], true);
+        assert!(night.light_ink);
+        night.update([0.59; 3], true);
+        assert!(night.light_ink);
+        night.update([0.85; 3], true);
+        assert!(!night.light_ink);
+    }
+
+    #[test]
     fn nav_selection_maintains_high_contrast_across_backdrops() {
         let scenarios = [
             ([0.24, 0.27, 0.46], gpui::Rgba { r: 1., g: 1., b: 1., a: 0.18 }, false),
@@ -2071,8 +2127,14 @@ mod tests {
         ];
         for (backdrop, surface, dark) in scenarios {
             let style = super::compute_nav_selection(backdrop, surface, dark);
+            let opposite = super::compute_nav_selection(backdrop.map(|v| 1. - v), surface, dark);
+            assert_eq!(style.bg, opposite.bg);
+            assert_eq!(style.border, opposite.border);
             let surface_rgb = super::alpha_blend_rgb(surface, backdrop);
             let pill_rgb = super::alpha_blend_rgb(style.bg, surface_rgb);
+            if dark {
+                assert!(super::relative_luminance(pill_rgb) < super::relative_luminance(surface_rgb));
+            }
             let cr = super::contrast_ratio([style.ink.r, style.ink.g, style.ink.b], pill_rgb);
             assert!(cr >= 7.0, "contrast ratio {cr} too low for backdrop {backdrop:?} dark={dark}");
         }
@@ -2097,26 +2159,60 @@ mod tests {
     }
 
     #[test]
-    fn analyze_backdrop_flags_busy_split_tone_wallpapers() {
-        let calm_light = image::RgbaImage::from_pixel(32, 32, image::Rgba([230, 236, 246, 255]));
-        let calm = super::analyze_backdrop(&calm_light, false);
-        assert!(calm.tone_light);
-        assert!(calm.header_tone_light);
-        assert!(!calm.contrast);
-        assert!(!calm.busy);
-
-        let split = image::RgbaImage::from_fn(32, 32, |_, y| {
-            if y < 10 {
-                image::Rgba([40, 44, 72, 255])
+    fn glass_cards_reserve_the_outline_for_interaction() {
+        for dark in [false, true] {
+            let palette =
+                crate::theme::Palette::from_base(crate::theme::PaletteBase(dark, true, None));
+            let idle = super::card_hover_rim(palette, 0.);
+            let hover = super::card_hover_rim(palette, 1.);
+            assert_eq!(idle.a, 0.);
+            let plain =
+                crate::theme::Palette::from_base(crate::theme::PaletteBase(dark, false, None));
+            assert!(plain.card_rim().a > 0.);
+            if dark {
+                assert_eq!(hover, idle);
             } else {
-                image::Rgba([235, 238, 248, 255])
+                assert!(hover.a > 0. && hover.a < palette.rim().a);
             }
-        });
-        let mixed = super::analyze_backdrop(&split, false);
-        assert!(mixed.tone_light);
-        assert!(!mixed.header_tone_light);
-        assert!(!mixed.contrast);
-        assert!(mixed.busy);
+            assert_eq!(super::card_hover_rim(palette, -1.), idle);
+            assert_eq!(super::card_hover_rim(palette, 2.), hover);
+        }
+    }
+
+    #[test]
+    fn glass_depth_and_lighting_follow_size_and_distance() {
+        for floating in [false, true] {
+            let small = super::glass_depth(28., floating);
+            let large = super::glass_depth(240., floating);
+            assert!(small > 0. && small < super::glass_depth(90., floating));
+            assert!(super::glass_depth(90., floating) < large);
+            assert_eq!(large, super::glass_depth(600., floating));
+        }
+        assert!(super::glass_depth(28., true) > super::glass_depth(240., false));
+        assert_eq!(super::light_proximity(0., 0.), 1.);
+        assert!((0.0..1.0).contains(&super::light_proximity(18., 0.)));
+        assert_eq!(super::light_proximity(180., 0.), 0.);
+    }
+
+    #[test]
+    fn navigation_lens_fades_out_at_rest_and_with_reduced_motion() {
+        assert_eq!(super::navigation_lens(0., false), 0.);
+        assert_eq!(super::navigation_lens(1., true), 0.);
+        assert!(super::navigation_lens(0.1, false) < super::navigation_lens(0.5, false));
+        assert_eq!(super::navigation_lens(1.2, false), 1.);
+    }
+
+    #[test]
+    fn clear_glass_preserves_detail_and_rejoins_the_default_blur_curve() {
+        assert!(super::card_blur_sigma(0.) < 0.5);
+        assert!(super::floating_blur_sigma(0.) < 0.6);
+        assert!((super::card_blur_sigma(0.25) - 1.775).abs() < 0.00001);
+        assert!((super::floating_blur_sigma(0.25) - 1.7355).abs() < 0.00001);
+        for curve in [super::card_blur_sigma, super::floating_blur_sigma] {
+            let left = curve(0.25) - curve(0.249);
+            let right = curve(0.251) - curve(0.25);
+            assert!((left - right).abs() < 0.0001);
+        }
     }
 
     #[test]
@@ -2142,7 +2238,7 @@ mod tests {
         }
 
         let bright = image::RgbaImage::from_pixel(16, 16, image::Rgba([235, 240, 250, 255]));
-        assert!(!super::compute_adaptive_ink(&bright, false).light);
+        assert!(!super::compute_adaptive_ink(&bright, false).unwrap().card(0.25).light);
         let dark_split = image::RgbaImage::from_fn(16, 16, |x, _| {
             if x < 6 {
                 image::Rgba([24, 18, 40, 255])
@@ -2150,19 +2246,17 @@ mod tests {
                 image::Rgba([240, 232, 245, 255])
             }
         });
-        assert!(super::compute_adaptive_ink(&dark_split, false).light);
-        assert!(!super::compute_modal_ink(&dark_split, false).light);
-        assert!(super::compute_adaptive_ink(&bright, true).light);
+        let colors = super::compute_adaptive_ink(&dark_split, false).unwrap();
+        assert!(colors.card(0.25).light);
+        assert!(!colors.modal.light);
+        assert!(super::compute_adaptive_ink(&bright, true).unwrap().card(0.25).light);
 
-        let smoked_ink = super::compute_adaptive_ink(&dark_split, false);
-        let smoked_palette =
-            crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(smoked_ink)));
-        let smoked_card = smoked_palette.card_tinted(true, 0.25);
-        assert!(smoked_card.r < 0.15 && smoked_card.g < 0.15 && smoked_card.b < 0.20);
-        assert!(smoked_card.a > 0.20 && smoked_card.a < 0.28);
-        let smoked_pill = smoked_palette.backdrop_pill_glass(0.25, 0.);
-        assert!(smoked_pill.r < 0.15 && smoked_pill.a > 0.25 && smoked_pill.a < 0.35);
-        let modal_ink = super::compute_modal_ink(&dark_split, false);
+        let ink = colors.card(0.25);
+        let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(ink)));
+        assert!(palette.ink().r > 0.95);
+        assert_eq!(palette.card_tinted(true, 0.25).r, 1.);
+        assert_eq!(palette.backdrop_pill_glass(0.25).r, 1.);
+        let modal_ink = colors.modal;
         let modal_palette =
             crate::theme::Palette::from_base(crate::theme::PaletteBase(false, true, Some(modal_ink)));
         let modal_pop = modal_palette.popover(0.25);
@@ -2170,7 +2264,7 @@ mod tests {
     }
 
     #[test]
-    fn tint_sweep_preserves_wallpaper_ink_and_glass_polarity() {
+    fn tint_sweep_preserves_glass_theme_when_ink_changes() {
         for dark_width in [0, 16, 32] {
             let source = image::RgbaImage::from_fn(32, 32, |x, _| {
                 if x < dark_width {
@@ -2182,22 +2276,46 @@ mod tests {
             let mut wallpaper = super::Wallpaper::from_source(Some(source));
             for dark in [false, true, false] {
                 wallpaper.set_dark(dark);
-                let ink = wallpaper.adaptive_ink().unwrap();
+                let ink = wallpaper.adaptive_ink(0.25, false).unwrap();
                 assert_eq!(ink.light, dark || dark_width > 0);
                 let mut prev = (0., 0.);
                 for step in 0..=200 {
                     let t = step.min(200 - step) as f32 / 100.;
-                    let current = wallpaper.adaptive_ink();
-                    assert!(current == Some(ink));
+                    let current = wallpaper.adaptive_ink(t, false);
+                    if t <= 0.25 {
+                        assert_eq!(current.unwrap().light, ink.light);
+                        assert_eq!(current.unwrap().rgb, ink.rgb);
+                    }
+                    if t >= 0.8 {
+                        assert_eq!(current.unwrap().light, dark);
+                    }
+                    assert_eq!(wallpaper.adaptive_ink(t, true).unwrap().light, dark);
                     let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(
                         dark, true, current,
                     ));
                     let card = palette.card_tinted(true, t);
                     let float = palette.floating(t);
-                    assert_eq!(card.r < 0.15, ink.light);
-                    assert_eq!(float.r < 0.15, ink.light);
+                    let popup = palette.popover(t).a;
+                    let (base, span, floor) = if dark { (0.14, 0.68, 0.62) } else { (0.05, 0.75, 0.58) };
+                    assert!(((popup - floor) / 0.26 - (card.a - base) / span).abs() < 0.00001);
+                    assert_eq!(card.a, float.a);
+                    assert_eq!(card.a, palette.control_glass(t).a);
+                    assert_eq!(card.a, palette.adaptive_pill_glass(t).a);
+                    assert_eq!(card.a, palette.backdrop_pill_glass(t).a);
+                    let opposite = palette.control(!palette.uses_light_ink());
+                    assert_eq!(card, opposite.card_tinted(true, t));
+                    assert_eq!(float, opposite.floating(t));
+                    assert_eq!(palette.control_glass(t), opposite.control_glass(t));
+                    assert_eq!(palette.adaptive_pill_glass(t), opposite.adaptive_pill_glass(t));
+                    assert_eq!(palette.backdrop_pill_glass(t), opposite.backdrop_pill_glass(t));
+                    assert_eq!(palette.dark_mix(), opposite.dark_mix());
+                    assert_eq!(card.r < 0.15, dark);
+                    assert_eq!(float.r < 0.15, dark);
+                    assert_eq!(palette.control_glass(t).r < 0.15, dark);
+                    assert_eq!(palette.adaptive_pill_glass(t).r < 0.15, dark);
+                    assert_eq!(palette.backdrop_pill_glass(t).r < 0.15, dark);
                     if dark {
-                        assert_eq!(palette.backdrop_pill_glass(t, 0.), float);
+                        assert_eq!(palette.backdrop_pill_glass(t), float);
                     }
                     if step <= 100 {
                         assert!(card.a >= prev.0 && float.a >= prev.1);
@@ -2208,6 +2326,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tint_attenuates_backdrop_contrast_and_retains_color() {
+        for dark in [false, true] {
+            let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(dark, true, None));
+            let mut previous = 1.;
+            for step in 0..=100 {
+                let wash = palette.card_tinted(true, step as f32 / 100.);
+                let cool = super::glass_surface([0.11, 0.20, 0.25], wash, dark);
+                let warm = super::glass_surface([0.94, 0.84, 0.12], wash, dark);
+                let range = warm[1] - cool[1];
+                assert!(range > 0. && range < previous);
+                assert!(warm[0] - warm[2] > if dark { 0.10 } else { 0.25 });
+                previous = range;
+            }
+        }
+    }
+
+    #[test]
+    fn glass_material_layout_has_only_theme_mix_for_appearance() {
+        assert_eq!(std::mem::size_of::<gpui::LiquidGlass>(), 120);
+        assert_eq!(std::mem::offset_of!(gpui::LiquidGlass, dark_mix), 4);
+    }
+
+    #[test]
+    fn foreground_uses_the_current_tint_on_dim_wallpaper() {
+        let sample = image::RgbaImage::from_pixel(32, 32, image::Rgba([74, 78, 82, 255]));
+        let ink = super::compute_adaptive_ink(&sample, false).unwrap();
+        assert!(ink.card(0.).light);
+        assert!(ink.card(0.25).light);
+        assert!(!ink.card(0.5).light);
+        assert!(!ink.card(1.).light);
+    }
+
+    #[test]
+    fn accessibility_preserves_tint_steps_on_both_themes() {
+        for dark in [false, true] {
+            let palette = crate::theme::Palette::from_base(crate::theme::PaletteBase(dark, true, None));
+            let base = palette.card_tinted(true, 0.).a;
+            let mut previous = 0.;
+            for step in 0..=100 {
+                let alpha = palette.card_tinted(true, step as f32 / 100.).a;
+                let lifted = super::lift_alpha(alpha, base, super::SOLID_FLOOR, super::SOLID_ALPHA_MAX);
+                assert!(lifted >= super::SOLID_FLOOR - 0.001 && lifted <= super::SOLID_ALPHA_MAX);
+                assert!(lifted > previous);
+                previous = lifted;
+            }
+        }
+    }
+
+    #[test]
+    fn page_edge_hides_content_at_the_header_and_clears_smoothly() {
+        let alphas: Vec<f32> = (0..=24)
+            .map(|i| super::page_edge_alpha(i as f32 / 24.))
+            .collect();
+        assert_eq!(alphas[0], 1.);
+        assert_eq!(alphas[24], 0.);
+        assert!(alphas.windows(2).all(|w| w[1] < w[0] && w[0] - w[1] < 0.07));
     }
 
     #[test]
@@ -2227,6 +2404,47 @@ mod tests {
         assert!((bright[0] - bright[2]).abs() < 1e-5, "neutral white should stay hue-neutral: {bright:?}");
         let skin = super::night_tone_map([0.96, 0.84, 0.80]);
         assert!(skin[0] > skin[1] && skin[1] > skin[2], "warm skin hue flipped: {skin:?}");
+    }
+
+    #[test]
+    fn painting_text_does_not_change_the_glass_below_it() {
+        use gpui::{ScaledPixels, point, size};
+        let rect = |x, y, w, h| gpui::Bounds::new(
+            point(ScaledPixels(x), ScaledPixels(y)),
+            size(ScaledPixels(w), ScaledPixels(h)),
+        );
+        let bounds = rect(20., 40., 800., 200.);
+        let mut scene = gpui::Scene::default();
+        scene.insert_primitive(gpui::LiquidGlass {
+            bounds,
+            content_mask: gpui::ContentMask { bounds },
+            tint_color: gpui::rgba(0x0e121c44),
+            opacity: 1.,
+            ..Default::default()
+        });
+        let label = |x, y| gpui::MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: gpui::AtlasTile {
+                texture_id: gpui::AtlasTextureId { index: 0, kind: gpui::AtlasTextureKind::Monochrome },
+                tile_id: gpui::TileId(0),
+                padding: 0,
+                bounds: Default::default(),
+            },
+            bounds: rect(x, y, 14., 16.),
+            content_mask: gpui::ContentMask { bounds },
+            color: gpui::white(),
+            transformation: Default::default(),
+        };
+        let material = scene.liquid_glasses[0];
+        scene.insert_primitive(label(50., 65.));
+        scene.insert_primitive(label(790., 65.));
+        scene.insert_primitive(label(450., 205.));
+        scene.finish();
+        let glass = &scene.liquid_glasses[0];
+        assert_eq!(glass.bounds, material.bounds);
+        assert_eq!(glass.tint_color, material.tint_color);
+        assert_eq!(glass.clarity, material.clarity);
     }
 
     #[test]
