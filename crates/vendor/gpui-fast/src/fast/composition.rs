@@ -483,6 +483,7 @@ impl Scene {
     /// Transparent input regions are prepared separately from this scene.
     pub fn is_empty(&self) -> bool {
         self.shadows.is_empty()
+            && self.liquid_glasses.is_empty()
             && self.quads.is_empty()
             && self.paths.is_empty()
             && self.underlines.is_empty()

@@ -45,7 +45,6 @@ struct Overview {
     wallpaper: Wallpaper,
     background: Arc<RenderImage>,
     prev_background: Option<Arc<RenderImage>>,
-    material_busy: bool,
     visible: bool,
     stream: Option<Subscription>,
 }
@@ -147,7 +146,7 @@ impl Render for Overview {
         } else {
             self.modal_fade = modal_target;
         }
-        self.update_card_backdrop(modal_open || self.modal_fade > 0.002, window, cx);
+        self.update_card_backdrop(window, cx);
         let modal_eased = self.modal_fade * self.modal_fade * (3. - 2. * self.modal_fade);
         let font_reveal = if cx.reduce_motion() {
             if cx.global::<theme::Appearance>().font_transition_at.is_some() {
@@ -169,10 +168,6 @@ impl Render for Overview {
         } else {
             1.
         };
-        let content_opacity = (1. - 0.40 * modal_eased) * font_reveal;
-        let blurred_bg = (modal_eased > 0.002)
-            .then(|| glass::backdrop_image(cx))
-            .flatten();
         div()
             .relative()
             .size_full()
@@ -199,22 +194,12 @@ impl Render for Overview {
                     )
                     .child(image_layer(self.background.clone(), ObjectFit::Cover)),
             )
-            .when_some(blurred_bg, |root, image| {
-                root.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .opacity(modal_eased * 0.92)
-                        .child(image_layer(image, ObjectFit::Cover)),
-                )
-            })
             .child(
                 div()
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .when(content_opacity < 0.999, |el| el.opacity(content_opacity))
+                    .when(font_reveal < 0.999, |el| el.opacity(font_reveal))
                     .child(
                         div()
                             .absolute()
@@ -226,6 +211,9 @@ impl Render for Overview {
                     )
                     .child(self.navigation(window, cx)),
             )
+            .when(modal_eased > 0.002, |root| {
+                root.child(glass::modal_backdrop_layer(modal_eased))
+            })
             .children(self.workspace.update(cx, |state, cx| state.page_overlay(window, cx)))
             .child(self.wizard.clone())
             .when(!self.wizard.read(cx).visible, |root| {
@@ -538,7 +526,6 @@ fn run() -> Result<(), String> {
                                         )),
                                         background: wallpaper.background(),
                                         prev_background: None,
-                                        material_busy: false,
                                         visible: !hidden,
                                         wallpaper,
                                         stream,

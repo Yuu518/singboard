@@ -162,7 +162,6 @@ pub struct Wallpaper {
     source: Option<RgbaImage>,
     dark: Option<bool>,
     clear: RgbaImage,
-    material_source: Option<Arc<RgbaImage>>,
     thumb: Option<Arc<RenderImage>>,
     tone_light: bool,
     header_tone_light: bool,
@@ -171,8 +170,9 @@ pub struct Wallpaper {
     adaptive_ink: Option<crate::theme::AdaptiveInk>,
     modal_ink: Option<crate::theme::AdaptiveInk>,
     nav_backdrop: [f32; 3],
-    material_key: Option<(u16, u16)>,
 }
+
+const MODAL_BLUR: f32 = 8.;
 
 #[derive(Clone, Copy)]
 struct BackdropMetrics {
@@ -368,47 +368,6 @@ fn analyze_backdrop(sample: &RgbaImage, dark: bool) -> BackdropMetrics {
     }
 }
 
-fn material_sigma(source: &RgbaImage, tint: f32, viewport: Size<Pixels>) -> (f32, (u16, u16)) {
-    let scale = (f32::from(viewport.width) / source.width() as f32)
-        .max(f32::from(viewport.height) / source.height() as f32)
-        .max(0.01);
-    let css_blur = card_blur_sigma(tint);
-    let sigma = (css_blur / scale).clamp(0.75, 42.);
-    let key = (
-        (tint * 100.).round() as u16,
-        (sigma * 4.).round().max(1.) as u16,
-    );
-    (sigma, key)
-}
-
-fn build_material(source: &RgbaImage, tint: f32, sigma: f32) -> Arc<RenderImage> {
-    let saturate = glass_saturation(tint);
-    let (mut working, eff_sigma) = if tint >= 0.5 && source.width().max(source.height()) > 640 {
-        let down = 640. / source.width().max(source.height()) as f32;
-        let resized = image::imageops::resize(
-            source,
-            (source.width() as f32 * down).round().max(1.) as u32,
-            (source.height() as f32 * down).round().max(1.) as u32,
-            image::imageops::FilterType::Triangle,
-        );
-        (resized, (sigma * down).clamp(0.75, 42.))
-    } else {
-        (source.clone(), sigma)
-    };
-    for pixel in working.pixels_mut() {
-        let y = 0.213 * f32::from(pixel[0])
-            + 0.715 * f32::from(pixel[1])
-            + 0.072 * f32::from(pixel[2]);
-        for channel in &mut pixel.0[..3] {
-            *channel = (y + (f32::from(*channel) - y) * saturate)
-                .round()
-                .clamp(0., 255.) as u8;
-        }
-    }
-    let blurred = image::imageops::blur(&working, eff_sigma);
-    render_image(blurred)
-}
-
 impl Wallpaper {
     pub fn load(file: Option<&Path>) -> Result<Self, String> {
         let source = file
@@ -427,7 +386,6 @@ impl Wallpaper {
             source,
             dark: None,
             clear: RgbaImage::default(),
-            material_source: None,
             thumb: None,
             tone_light: true,
             header_tone_light: true,
@@ -436,7 +394,6 @@ impl Wallpaper {
             adaptive_ink: None,
             modal_ink: None,
             nav_backdrop: [0.91, 0.94, 0.99],
-            material_key: None,
         };
         wallpaper.set_dark(false);
         wallpaper
@@ -483,7 +440,6 @@ impl Wallpaper {
             }),
             None => default_backdrop(dark),
         };
-        self.material_key = None;
         let sample = image::imageops::thumbnail(&self.clear, 32, 32);
         self.nav_backdrop = sample_region_rgb(&sample, 0, (sample.width() * 22 / 100).max(1), sample.height() * 8 / 100, (sample.height() * 65 / 100).max(1));
         if self.custom {
@@ -500,14 +456,6 @@ impl Wallpaper {
         }
         self.adaptive_ink = Some(compute_adaptive_ink(&sample, dark));
         self.modal_ink = Some(compute_modal_ink(&sample, dark));
-        let factor = (1280. / self.clear.width().max(self.clear.height()) as f32).min(1.);
-        let scaled = image::imageops::resize(
-            &self.clear,
-            (self.clear.width() as f32 * factor).round().max(1.) as u32,
-            (self.clear.height() as f32 * factor).round().max(1.) as u32,
-            image::imageops::FilterType::Triangle,
-        );
-        self.material_source = Some(Arc::new(scaled));
         self.thumb = self.source.as_ref().map(|src| {
             let preview = image::imageops::resize(
                 src,
@@ -527,8 +475,6 @@ impl Wallpaper {
 
 #[derive(Default)]
 pub struct CardBackdrop {
-    image: Option<Arc<RenderImage>>,
-    source: Option<Arc<RgbaImage>>,
     thumb: Option<Arc<RenderImage>>,
     owner: Option<AnyWindowHandle>,
     custom: bool,
@@ -630,7 +576,6 @@ fn glass_specular(tint: f32, floating: bool) -> f32 {
 impl crate::Overview {
     pub fn update_card_backdrop(
         &mut self,
-        need_blur: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -642,19 +587,16 @@ impl crate::Overview {
         {
             cx.set_global(GlassGrain(grain));
         }
-        let source = self.wallpaper.material_source.clone();
         let owner = window.window_handle();
         let current = cx.try_global::<CardBackdrop>();
-        let same_source = current.is_some_and(|c| match (&c.source, &source) {
+        let same_source = current.is_some_and(|c| match (&c.thumb, &self.wallpaper.thumb) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         });
         if !same_source {
-            let stale = current.and_then(|c| c.image.clone());
             let stale_thumb = current.and_then(|c| c.thumb.clone());
             cx.set_global(CardBackdrop {
-                source: source.clone(),
                 thumb: self.wallpaper.thumb.clone(),
                 owner: Some(owner),
                 custom: self.wallpaper.custom,
@@ -664,11 +606,7 @@ impl crate::Overview {
                 busy: self.wallpaper.busy,
                 nav_backdrop: self.wallpaper.nav_backdrop,
                 tint,
-                image: None,
             });
-            if let Some(stale) = stale {
-                cx.drop_image(stale, Some(window));
-            }
             if let Some(stale_thumb) = stale_thumb {
                 cx.drop_image(stale_thumb, Some(window));
             }
@@ -691,47 +629,6 @@ impl crate::Overview {
             backdrop.busy = self.wallpaper.busy;
             backdrop.nav_backdrop = self.wallpaper.nav_backdrop;
         }
-        if !need_blur {
-            return;
-        }
-        let Some(source) = source else { return };
-        if self.material_busy {
-            return;
-        }
-        let (sigma, key) = material_sigma(&source, tint, window.viewport_size());
-        if self.wallpaper.material_key == Some(key)
-            && cx.try_global::<CardBackdrop>().is_some_and(|b| b.image.is_some())
-        {
-            return;
-        }
-        self.material_busy = true;
-        self.wallpaper.material_key = Some(key);
-        let original = source.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { build_material(&source, tint, sigma) });
-        cx.spawn_in(window, async move |weak, cx| {
-            let image = job.await;
-            let _ = cx.update(|window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.material_busy = false;
-                    if view
-                        .wallpaper
-                        .material_source
-                        .as_ref()
-                        .is_some_and(|s| Arc::ptr_eq(s, &original))
-                    {
-                        let stale = cx.global_mut::<CardBackdrop>().image.replace(image);
-                        if let Some(stale) = stale {
-                            cx.drop_image(stale, Some(window));
-                        }
-                        window.refresh();
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 }
 
@@ -968,10 +865,6 @@ pub fn current_tint(cx: &App) -> f32 {
 
 pub fn wallpaper_thumb(cx: &App) -> Option<Arc<RenderImage>> {
     cx.try_global::<CardBackdrop>().and_then(|b| b.thumb.clone())
-}
-
-pub fn backdrop_image(cx: &App) -> Option<Arc<RenderImage>> {
-    cx.try_global::<CardBackdrop>().and_then(|b| b.image.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -1731,6 +1624,32 @@ pub fn floating_layer(wash: gpui::Rgba, radius: Pixels, minimum_alpha: f32) -> i
     .size_full()
 }
 
+pub fn modal_backdrop_layer(progress: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.paint_liquid_glass(PaintLiquidGlass {
+                bounds: bounds.dilate(px(4.)),
+                corner_radii: Corners::all(px(0.)),
+                tint_color: rgba(0x00000000),
+                blur_sigma: MODAL_BLUR * progress,
+                rim_width: 1.,
+                refract_amount: 0.,
+                dispersion: 0.,
+                depth: 0.,
+                specular: 0.,
+                saturation: 1.,
+                light_dir: [0., -1.],
+                squircle_n: 2.0,
+                dark: false,
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 pub fn popover_layer(wash: gpui::Rgba, radius: Pixels) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -2308,5 +2227,23 @@ mod tests {
         assert!((bright[0] - bright[2]).abs() < 1e-5, "neutral white should stay hue-neutral: {bright:?}");
         let skin = super::night_tone_map([0.96, 0.84, 0.80]);
         assert!(skin[0] > skin[1] && skin[1] > skin[2], "warm skin hue flipped: {skin:?}");
+    }
+
+    #[test]
+    fn a_scene_with_only_glass_is_not_empty() {
+        use gpui::{ScaledPixels, point, size};
+        let bounds = gpui::Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(64.), ScaledPixels(64.)),
+        );
+        let mut scene = gpui::Scene::default();
+        assert!(scene.is_empty());
+        scene.insert_primitive(gpui::LiquidGlass {
+            bounds,
+            content_mask: gpui::ContentMask { bounds },
+            opacity: 1.,
+            ..Default::default()
+        });
+        assert!(!scene.is_empty());
     }
 }
